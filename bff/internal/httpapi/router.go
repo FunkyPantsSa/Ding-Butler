@@ -1,0 +1,1608 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	analyzerv1 "github.com/ding-butler/mi-butler/api/gen/go/analyzer/v1"
+	commonv1 "github.com/ding-butler/mi-butler/api/gen/go/common/v1"
+	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
+	"github.com/ding-butler/mi-butler/bff/internal/auth"
+	"github.com/ding-butler/mi-butler/bff/internal/config"
+	"github.com/ding-butler/mi-butler/bff/internal/events"
+	"github.com/ding-butler/mi-butler/bff/internal/report"
+	"github.com/ding-butler/mi-butler/bff/internal/rules"
+	"github.com/ding-butler/mi-butler/bff/internal/store"
+	"github.com/ding-butler/mi-butler/bff/internal/stream"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/redis/go-redis/v9"
+)
+
+type Handler struct {
+	cfg              config.Config
+	st               *store.Store
+	rdb              *redis.Client
+	auth             *auth.Manager
+	streamMgr        *stream.Manager
+	consumer         *events.Consumer
+	sse              *events.SSEHub
+	reporter         *report.Generator
+	mediaClient      mediav1.MediaServiceClient
+	analyzerClient   analyzerv1.AnalyzerServiceClient
+	startedAt        time.Time
+	databasePreviews databasePreviewRegistry
+}
+
+func NewRouter(
+	cfg config.Config,
+	st *store.Store,
+	rdb *redis.Client,
+	authMgr *auth.Manager,
+	streamMgr *stream.Manager,
+	consumer *events.Consumer,
+	sse *events.SSEHub,
+	reporter *report.Generator,
+	mediaClient mediav1.MediaServiceClient,
+	analyzerClient analyzerv1.AnalyzerServiceClient,
+) http.Handler {
+	h := &Handler{
+		cfg:            cfg,
+		st:             st,
+		rdb:            rdb,
+		auth:           authMgr,
+		streamMgr:      streamMgr,
+		consumer:       consumer,
+		sse:            sse,
+		reporter:       reporter,
+		mediaClient:    mediaClient,
+		analyzerClient: analyzerClient,
+		startedAt:      time.Now(),
+	}
+
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.Recoverer)
+	r.Use(corsMiddleware)
+
+	r.Get("/healthz", h.handleHealth)
+	r.Get("/metrics", h.handleMetrics)
+
+	r.Route("/api", func(api chi.Router) {
+		api.Get("/health", h.handleHealth)
+		api.Post("/auth/login", h.handleLogin)
+		api.Post("/auth/logout", h.handleLogout)
+		api.Get("/auth/me", h.handleAuthMe)
+
+		api.Group(func(priv chi.Router) {
+			priv.Use(h.requireAuth)
+			priv.Put("/auth/password", h.handleChangePassword)
+
+			priv.Get("/streams", h.handleListStreams)
+			priv.Post("/streams", h.handleCreateStream)
+			priv.Get("/streams/export", h.handleExportStreams)
+			priv.Post("/streams/import", h.handleImportStreams)
+			priv.Get("/streams/{id}", h.handleGetStream)
+			priv.Put("/streams/{id}", h.handleUpdateStream)
+			priv.Delete("/streams/{id}", h.handleDeleteStream)
+			priv.Post("/streams/{id}/reconnect", h.handleReconnectStream)
+			priv.Post("/streams/{id}/ptz", h.handlePTZ)
+			priv.Post("/streams/{id}/mode", h.handleMode)
+			priv.Get("/streams/{id}/presets", h.handleListPresets)
+			priv.Put("/streams/{id}/presets", h.handleUpsertPreset)
+			priv.Delete("/streams/{id}/presets/{preset_id}", h.handleDeletePreset)
+			priv.Post("/streams/{id}/presets/{preset_id}/goto", h.handleGotoPreset)
+			priv.Get("/streams/{id}/live-token", h.handleLiveToken)
+			priv.Get("/streams/{id}/snapshot", h.handleLiveSnapshot)
+			priv.Get("/streams/{id}/segments", h.handleSegments)
+			priv.Get("/streams/{id}/calibration", h.handleGetCalibration)
+			priv.Put("/streams/{id}/calibration", h.handlePutCalibration)
+			priv.Post("/streams/{id}/analysis", h.handleSetAnalysis)
+			priv.Get("/streams/{id}/detections", h.handleStreamDetections)
+			priv.Get("/streams/{id}/calibrations", h.handleStreamCalibrations)
+			priv.Get("/calibrations", h.handleListCalibrations)
+
+			priv.Get("/cameras/discover", h.handleDiscoverCameras)
+			priv.Get("/mi/creds", h.handleProxyMiCreds)
+			priv.Post("/mi/creds", h.handleProxyMiCreds)
+			priv.Delete("/mi/creds", h.handleProxyMiCreds)
+			priv.Get("/mi/devices", h.handleProxyMiDevices)
+			priv.Post("/mi/login/start", h.handleProxyMiLoginStart)
+			priv.Post("/mi/login/send-code", h.handleProxyMiSendCode)
+			priv.Post("/mi/login/verify", h.handleProxyMiVerify)
+
+			priv.Get("/events", h.handleListEvents)
+			priv.Get("/events/stream", h.handleSSE)
+			priv.Get("/events/{id}", h.handleGetEvent)
+			priv.Post("/events/{id}", h.handleUpdateEvent)
+			priv.Post("/events/clear", h.handleClearEvents)
+
+			priv.Get("/outbox", h.handleListOutbox)
+			priv.Post("/outbox/{id}/retry", h.handleRetryOutbox)
+
+			priv.Get("/media/{ref}", h.handleMediaRedirect)
+			priv.Get("/reports/daily", h.handleDailyReport)
+
+			priv.Get("/settings/notifications", h.handleGetSettings)
+			priv.Put("/settings/notifications", h.handlePutSettings)
+			priv.Get("/settings/alerts", h.handleGetAlertSettings)
+			priv.Put("/settings/alerts", h.handlePutAlertSettings)
+			priv.Post("/settings/test-notify", h.handleTestNotify)
+			priv.Get("/system/status", h.handleSystemStatus)
+			priv.Get("/analyzer/status", h.handleAnalyzerStatus)
+			priv.Get("/database", h.handleDatabaseOverview)
+			priv.Get("/database/tables/{table}", h.handleDatabaseRows)
+			priv.Post("/database/cleanup/preview", h.handleDatabaseCleanupPreview)
+			priv.Post("/database/cleanup", h.handleDatabaseCleanup)
+			h.registerStorageAdminRoutes(priv)
+			h.registerRedisAdminRoutes(priv)
+			priv.Get("/analyzer/models", h.handleAnalyzerModels)
+			priv.Post("/analyzer/models/downloads", h.handleAnalyzerModelDownloads)
+			priv.Post("/analyzer/models/reload", h.handleReloadAnalyzerModels)
+		})
+	})
+
+	// Optional static SPA fallback so BFF can also serve web/dist standalone
+	if cfg.WebDistDir != "" {
+		if info, err := os.Stat(cfg.WebDistDir); err == nil && info.IsDir() {
+			r.Get("/*", h.serveSPA(cfg.WebDistDir))
+		}
+	}
+
+	return r
+}
+
+func (h *Handler) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !h.cfg.AuthOptional && h.st != nil {
+			credential, err := h.st.AdminCredential(r.Context())
+			if err == nil {
+				h.auth.SetDatabaseCredential(credential.Username, credential.PasswordHash, credential.Version, credential.MustChangePassword)
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
+				return
+			}
+		}
+		if _, ok := h.auth.VerifyRequest(r); !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if h.auth.MustChangePassword() && r.URL.Path != "/api/auth/password" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "password change required"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"service":    "bff",
+		"uptime_sec": int64(time.Since(h.startedAt).Seconds()),
+	})
+}
+
+func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	var outboxPending int
+	_ = h.st.DB().QueryRow(`SELECT COUNT(*) FROM notification_outbox WHERE status = 'pending'`).Scan(&outboxPending)
+	fmt.Fprintf(w, "bff_uptime_seconds %d\n", int64(time.Since(h.startedAt).Seconds()))
+	fmt.Fprintf(w, "outbox_pending %d\n", outboxPending)
+
+	if streams, err := h.st.ListStreams(r.Context()); err == nil {
+		for _, s := range streams {
+			up := 0
+			if s.Enabled {
+				up = 1
+			}
+			fmt.Fprintf(w, "stream_up{stream_id=%q} %d\n", s.ID, up)
+		}
+	}
+	if rows, err := h.st.DB().Query(`SELECT type, COUNT(*) FROM detection_events GROUP BY type`); err == nil {
+		for rows.Next() {
+			var t string
+			var c int
+			if rows.Scan(&t, &c) == nil {
+				fmt.Fprintf(w, "detection_events_total{type=%q} %d\n", t, c)
+			}
+		}
+		_ = rows.Close()
+	}
+	if rows, err := h.st.DB().Query(`SELECT event_type, COUNT(*) FROM business_events GROUP BY event_type`); err == nil {
+		for rows.Next() {
+			var t string
+			var c int
+			if rows.Scan(&t, &c) == nil {
+				fmt.Fprintf(w, "business_events_total{type=%q} %d\n", t, c)
+			}
+		}
+		_ = rows.Close()
+	}
+	if rows, err := h.st.DB().Query(`SELECT channel, COUNT(*) FROM notification_outbox WHERE status = 'sent' GROUP BY channel`); err == nil {
+		for rows.Next() {
+			var ch string
+			var c int
+			if rows.Scan(&ch, &c) == nil {
+				fmt.Fprintf(w, "notify_success_total{channel=%q} %d\n", ch, c)
+			}
+		}
+		_ = rows.Close()
+	}
+}
+
+func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	valid := false
+	if h.st != nil && !h.cfg.AuthOptional {
+		credential, err := h.st.AdminCredential(r.Context())
+		if err == nil && credential.Username == body.Username && auth.VerifyPassword(credential.PasswordHash, body.Password) {
+			h.auth.SetDatabaseCredential(credential.Username, credential.PasswordHash, credential.Version, credential.MustChangePassword)
+			valid = true
+		}
+	} else {
+		valid = h.auth.CheckCredentials(body.Username, body.Password)
+	}
+	if !valid {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		return
+	}
+	h.auth.IssueSessionCookie(w, body.Username)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"username":             body.Username,
+		"must_change_password": h.auth.MustChangePassword(),
+	})
+}
+
+func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	h.auth.ClearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *Handler) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	if h.st != nil && !h.cfg.AuthOptional {
+		credential, err := h.st.AdminCredential(r.Context())
+		if err == nil {
+			h.auth.SetDatabaseCredential(credential.Username, credential.PasswordHash, credential.Version, credential.MustChangePassword)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
+			return
+		}
+	}
+	user, ok := h.auth.VerifyRequest(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated":        ok,
+		"username":             user,
+		"auth_optional":        h.cfg.AuthOptional,
+		"must_change_password": ok && !h.cfg.AuthOptional && h.auth.MustChangePassword(),
+	})
+}
+
+func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	username, ok := h.auth.VerifyRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	credential, err := h.st.AdminCredential(r.Context())
+	if err != nil || credential.Username != username || !auth.VerifyPassword(credential.PasswordHash, body.CurrentPassword) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password is incorrect"})
+		return
+	}
+	if len(body.NewPassword) < 12 || len(body.NewPassword) > 72 || strings.TrimSpace(body.NewPassword) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new password must be 12 to 72 bytes"})
+		return
+	}
+	if body.CurrentPassword == body.NewPassword {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new password must differ from current password"})
+		return
+	}
+	newHash, err := auth.HashPassword(body.NewPassword)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not update password"})
+		return
+	}
+	version, err := h.st.ChangeAdminPassword(r.Context(), username, credential.PasswordHash, newHash)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "password changed elsewhere; sign in again"})
+		return
+	}
+	h.auth.SetDatabaseCredential(username, newHash, version, false)
+	h.auth.IssueSessionCookie(w, username)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "must_change_password": false})
+}
+
+func (h *Handler) handleUpdateStream(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	cur, err := h.st.GetStream(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "stream not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var body struct {
+		Name            string `json:"name"`
+		MiDeviceID      string `json:"mi_device_id"`
+		InternalRTSPURL string `json:"internal_rtsp_url"`
+		Mode            string `json:"mode"`
+		Enabled         *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.Name != "" {
+		cur.Name = body.Name
+	}
+	if body.MiDeviceID != "" {
+		cur.MiDeviceID = body.MiDeviceID
+	}
+	if body.InternalRTSPURL != "" {
+		cur.InternalRTSPURL = body.InternalRTSPURL
+	}
+	if body.Mode != "" {
+		cur.Mode = body.Mode
+	}
+	if body.Enabled != nil {
+		cur.Enabled = *body.Enabled
+	}
+	if err := h.st.UpsertStream(r.Context(), *cur); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if cur.Enabled {
+		_ = h.streamMgr.StartStream(r.Context(), *cur)
+	} else {
+		h.streamMgr.StopStream(r.Context(), id)
+	}
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (h *Handler) handleDeleteStream(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	h.streamMgr.StopStream(r.Context(), id)
+	if err := h.st.DeleteStream(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "stream not found"})
+		return
+	} else if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
+}
+
+func (h *Handler) handleReconnectStream(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	st, err := h.st.GetStream(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "stream not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := h.streamMgr.StartStream(r.Context(), *st); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stream_id": id})
+}
+
+func (h *Handler) handleExportStreams(w http.ResponseWriter, r *http.Request) {
+	list, err := h.st.ListStreams(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	type exportItem struct {
+		store.Stream
+		Presets []store.StreamPreset `json:"presets,omitempty"`
+	}
+	out := make([]exportItem, 0, len(list))
+	for _, s := range list {
+		presets, _ := h.st.ListPresets(r.Context(), s.ID)
+		out = append(out, exportItem{Stream: s, Presets: presets})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"streams": out, "exported_at": time.Now().UnixMilli()})
+}
+
+func (h *Handler) handleImportStreams(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Streams []struct {
+			ID              string               `json:"id"`
+			Name            string               `json:"name"`
+			MiDeviceID      string               `json:"mi_device_id"`
+			InternalRTSPURL string               `json:"internal_rtsp_url"`
+			Mode            string               `json:"mode"`
+			Enabled         *bool                `json:"enabled"`
+			Presets         []store.StreamPreset `json:"presets"`
+		} `json:"streams"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	for _, item := range body.Streams {
+		if item.ID != "" && item.Name != "" && !validStreamID(item.ID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stream id must contain only letters, digits, underscores or hyphens"})
+			return
+		}
+	}
+	imported := 0
+	for _, item := range body.Streams {
+		if item.ID == "" || item.Name == "" {
+			continue
+		}
+		if item.InternalRTSPURL == "" {
+			item.InternalRTSPURL = "mock://" + item.ID
+		}
+		en := true
+		if item.Enabled != nil {
+			en = *item.Enabled
+		}
+		st := store.Stream{
+			ID:              item.ID,
+			Name:            item.Name,
+			MiDeviceID:      item.MiDeviceID,
+			InternalRTSPURL: item.InternalRTSPURL,
+			Mode:            item.Mode,
+			Enabled:         en,
+		}
+		if err := h.st.UpsertStream(r.Context(), st); err == nil {
+			imported++
+			for _, p := range item.Presets {
+				if p.PresetID > 0 && p.Name != "" {
+					_ = h.st.UpsertPreset(r.Context(), item.ID, p.PresetID, p.Name)
+				}
+			}
+			if en {
+				_ = h.streamMgr.StartStream(r.Context(), st)
+			} else {
+				h.streamMgr.StopStream(r.Context(), st.ID)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "imported": imported})
+}
+
+func (h *Handler) handleListPresets(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	list, err := h.st.ListPresets(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if list == nil {
+		list = []store.StreamPreset{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"presets": list})
+}
+
+func (h *Handler) handleUpsertPreset(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		PresetID     int    `json:"preset_id"`
+		Name         string `json:"name"`
+		CaptureONVIF bool   `json:"capture_onvif"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.PresetID <= 0 || body.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "preset_id (>0) and name are required"})
+		return
+	}
+	if body.CaptureONVIF {
+		_, _, _ = h.streamMgr.MovePTZ(r.Context(), id, "set_preset", int32(body.PresetID), 0)
+	}
+	if err := h.st.UpsertPreset(r.Context(), id, body.PresetID, body.Name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	list, _ := h.st.ListPresets(r.Context(), id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": list})
+}
+
+func (h *Handler) handleDeletePreset(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	pid, err := strconv.Atoi(chi.URLParam(r, "preset_id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid preset_id"})
+		return
+	}
+	_ = h.st.DeletePreset(r.Context(), id, pid)
+	list, _ := h.st.ListPresets(r.Context(), id)
+	if list == nil {
+		list = []store.StreamPreset{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": list})
+}
+
+func (h *Handler) handleGotoPreset(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	pid, err := strconv.Atoi(chi.URLParam(r, "preset_id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid preset_id"})
+		return
+	}
+	ok, msg, err := h.streamMgr.MovePTZ(r.Context(), id, "preset", int32(pid), 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                ok,
+		"message":           msg,
+		"preset_id":         pid,
+		"calibration_stale": h.streamMgr.IsCalibrationStale(r.Context(), id),
+	})
+}
+
+func (h *Handler) handleDiscoverCameras(w http.ResponseWriter, r *http.Request) {
+	h.proxyMediaJSON(w, r, http.MethodGet, "/discover")
+}
+
+func (h *Handler) handleProxyMiCreds(w http.ResponseWriter, r *http.Request) {
+	h.proxyMediaJSON(w, r, r.Method, "/mi/creds")
+}
+
+func (h *Handler) handleProxyMiDevices(w http.ResponseWriter, r *http.Request) {
+	h.proxyMediaJSON(w, r, http.MethodGet, "/mi/devices")
+}
+
+func (h *Handler) handleProxyMiLoginStart(w http.ResponseWriter, r *http.Request) {
+	h.proxyMediaJSON(w, r, http.MethodPost, "/mi/login/start")
+}
+
+func (h *Handler) handleProxyMiSendCode(w http.ResponseWriter, r *http.Request) {
+	h.proxyMediaJSON(w, r, http.MethodPost, "/mi/login/send-code")
+}
+
+func (h *Handler) handleProxyMiVerify(w http.ResponseWriter, r *http.Request) {
+	h.proxyMediaJSON(w, r, http.MethodPost, "/mi/login/verify")
+}
+
+func (h *Handler) handleTestNotify(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UnixMilli()
+	err := h.consumer.MaterializeBusinessEvent(
+		r.Context(),
+		"cam1",
+		&rules.Candidate{
+			EventType: "test_alert",
+			Severity:  "low",
+			Summary:   "Web 控制台测试告警通知（链路正常）",
+			DedupKey:  fmt.Sprintf("test_%d", now),
+		},
+		fmt.Sprintf("de_test_%d", now),
+		now,
+		now,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) proxyMediaJSON(w http.ResponseWriter, r *http.Request, method, path string) {
+	base := h.cfg.MediaInternalBase
+	if base == "" {
+		base = "http://127.0.0.1:8091"
+	}
+	target := strings.TrimRight(base, "/") + path
+	req, err := http.NewRequestWithContext(r.Context(), method, target, r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaSignSecret)
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (h *Handler) handleListOutbox(w http.ResponseWriter, r *http.Request) {
+	items, err := h.st.ListOutbox(r.Context(), 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if items == nil {
+		items = []store.OutboxItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleRetryOutbox(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if err := h.st.RetryOutboxItem(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "outbox item not found"})
+		return
+	} else if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
+func (h *Handler) handleListStreams(w http.ResponseWriter, r *http.Request) {
+	list, err := h.st.ListStreams(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	type streamView struct {
+		store.Stream
+		CalibrationStale   bool `json:"calibration_stale"`
+		CalibrationVersion int  `json:"calibration_version"`
+		AnalysisActive     bool `json:"analysis_active"`
+	}
+	out := make([]streamView, 0, len(list))
+	for _, s := range list {
+		calVer := 0
+		if cal, err := h.st.GetLatestCalibration(r.Context(), s.ID); err == nil {
+			calVer = cal.Version
+		}
+		out = append(out, streamView{
+			Stream:             s,
+			CalibrationStale:   h.streamMgr.IsCalibrationStale(r.Context(), s.ID),
+			CalibrationVersion: calVer,
+			AnalysisActive:     h.streamMgr.AnalysisActive(r.Context(), s.ID),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"streams": out})
+}
+
+func (h *Handler) handleCreateStream(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID              string `json:"id"`
+		Name            string `json:"name"`
+		MiDeviceID      string `json:"mi_device_id"`
+		InternalRTSPURL string `json:"internal_rtsp_url"`
+		Mode            string `json:"mode"`
+		Enabled         *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.ID == "" || body.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id and name are required"})
+		return
+	}
+	if !validStreamID(body.ID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stream id must contain only letters, digits, underscores or hyphens"})
+		return
+	}
+	if body.InternalRTSPURL == "" {
+		body.InternalRTSPURL = "mock://" + body.ID
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	st := store.Stream{
+		ID:              body.ID,
+		Name:            body.Name,
+		MiDeviceID:      body.MiDeviceID,
+		InternalRTSPURL: body.InternalRTSPURL,
+		Mode:            body.Mode,
+		Enabled:         enabled,
+	}
+	if err := h.st.UpsertStream(r.Context(), st); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if enabled {
+		_ = h.streamMgr.StartStream(r.Context(), st)
+	}
+	created, _ := h.st.GetStream(r.Context(), st.ID)
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) handleGetStream(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	st, err := h.st.GetStream(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "stream not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream":            st,
+		"calibration_stale": h.streamMgr.IsCalibrationStale(r.Context(), id),
+	})
+}
+
+func (h *Handler) handlePTZ(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Command     string  `json:"command"`
+		PresetID    int32   `json:"preset_id"`
+		DurationSec float32 `json:"duration_sec"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	ok, msg, err := h.streamMgr.MovePTZ(r.Context(), id, body.Command, body.PresetID, body.DurationSec)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                ok,
+		"message":           msg,
+		"calibration_stale": h.streamMgr.IsCalibrationStale(r.Context(), id),
+	})
+}
+
+func (h *Handler) handleMode(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	switch body.Mode {
+	case "away", "home", "pet", "night":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be away|home|pet|night"})
+		return
+	}
+	if err := h.st.UpdateStreamMode(r.Context(), id, body.Mode); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stream_id": id, "mode": body.Mode})
+}
+
+func (h *Handler) handleSetAnalysis(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.Enabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enabled is required"})
+		return
+	}
+	st, err := h.st.GetStream(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "stream not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !st.Enabled {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stream disabled"})
+		return
+	}
+	if *body.Enabled {
+		if err := h.streamMgr.StartAnalysis(r.Context(), *st); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
+		h.streamMgr.StopAnalysis(r.Context(), id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"stream_id":       id,
+		"analysis_active": h.streamMgr.AnalysisActive(r.Context(), id),
+	})
+}
+
+func (h *Handler) handleStreamDetections(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if r.URL.Query().Has("from") || r.URL.Query().Has("to") || r.URL.Query().Has("cursor") {
+		h.handleHistoricalDetections(w, r, id)
+		return
+	}
+	typeQ := r.URL.Query().Get("type")
+	windowMS := int64(5000)
+	if v := r.URL.Query().Get("window_ms"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			windowMS = n
+		}
+	}
+	limit := 10
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	since := time.Now().UnixMilli() - windowMS
+	confidenceThreshold := h.st.ConfidenceThreshold(r.Context())
+	rows, err := h.st.ListRecentDetections(r.Context(), id, typeQ, since, limit, confidenceThreshold)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	h.writeStreamDetections(w, r, id, rows, confidenceThreshold, nil)
+}
+
+func (h *Handler) writeStreamDetections(w http.ResponseWriter, r *http.Request, id string, rows []store.DetectionEventRow, confidenceThreshold float64, extra map[string]any) {
+	type detItem struct {
+		EventID    string         `json:"event_id"`
+		SessionID  string         `json:"session_id"`
+		Type       string         `json:"type"`
+		Confidence float64        `json:"confidence"`
+		BBox       map[string]any `json:"bbox"`
+		TrackID    string         `json:"track_id"`
+		WallTimeMS int64          `json:"wall_time_ms"`
+		Payload    map[string]any `json:"payload"`
+	}
+	items := make([]detItem, 0, len(rows))
+	for _, row := range rows {
+		var bbox map[string]any
+		if row.BBoxJSON != "" {
+			_ = json.Unmarshal([]byte(row.BBoxJSON), &bbox)
+		}
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(row.PayloadJSON), &payload)
+		items = append(items, detItem{
+			EventID:    row.EventID,
+			SessionID:  row.SessionID,
+			Type:       row.Type,
+			Confidence: row.Confidence,
+			BBox:       bbox,
+			TrackID:    row.TrackID,
+			WallTimeMS: row.WallTimeMS,
+			Payload:    payload,
+		})
+	}
+	response := map[string]any{
+		"detections":           items,
+		"analysis_active":      h.streamMgr.AnalysisActive(r.Context(), id),
+		"confidence_threshold": confidenceThreshold,
+	}
+	for key, value := range extra {
+		response[key] = value
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) handleListCalibrations(w http.ResponseWriter, r *http.Request) {
+	streams, err := h.st.ListStreams(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	type calItem struct {
+		StreamID    string             `json:"stream_id"`
+		StreamName  string             `json:"stream_name"`
+		Stale       bool               `json:"stale"`
+		SnapshotURL *string            `json:"snapshot_url"`
+		Calibration *store.Calibration `json:"calibration"`
+	}
+	items := make([]calItem, 0, len(streams))
+	for _, s := range streams {
+		latest, err := h.st.GetLatestCalibration(r.Context(), s.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			latest = nil
+		} else if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		var snapURL *string
+		if latest != nil {
+			snapURL = snapshotURLPtr(latest.SnapshotRef)
+		}
+		items = append(items, calItem{
+			StreamID:    s.ID,
+			StreamName:  s.Name,
+			Stale:       h.streamMgr.IsCalibrationStale(r.Context(), s.ID),
+			SnapshotURL: snapURL,
+			Calibration: latest,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleStreamCalibrations(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	rows, err := h.st.ListCalibrations(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if rows == nil {
+		rows = []store.Calibration{}
+	}
+	type calVersionItem struct {
+		store.Calibration
+		SnapshotURL *string `json:"snapshot_url"`
+	}
+	items := make([]calVersionItem, 0, len(rows))
+	for _, c := range rows {
+		items = append(items, calVersionItem{
+			Calibration: c,
+			SnapshotURL: snapshotURLPtr(c.SnapshotRef),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) mediaPublicBaseForRequest(r *http.Request) string {
+	base := strings.TrimRight(h.cfg.MediaPublicBase, "/")
+	if base != "" && base != "auto" && !strings.Contains(base, "127.0.0.1") && !strings.Contains(base, "localhost") {
+		return base
+	}
+	port := "8091"
+	if u, err := url.Parse(base); err == nil && u.Port() != "" {
+		port = u.Port()
+	}
+	host := r.Host
+	if hOnly, _, err := net.SplitHostPort(r.Host); err == nil && hOnly != "" {
+		host = hOnly
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + net.JoinHostPort(strings.Trim(host, "[]"), port)
+}
+
+func (h *Handler) handleLiveToken(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	tok, exp := h.auth.IssueLiveToken(id, 60)
+	mediaBase := h.mediaPublicBaseForRequest(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream_id":  id,
+		"token":      tok,
+		"expires_at": exp,
+		"webrtc_url": fmt.Sprintf("%s/webrtc?src=%s&token=%s", mediaBase, id, tok),
+		"mp4_url":    fmt.Sprintf("%s/live/mp4?stream_id=%s&token=%s", mediaBase, id, tok),
+		"mjpeg_url":  fmt.Sprintf("%s/live/mjpeg?stream_id=%s&token=%s", mediaBase, id, tok),
+		"frame_url":  fmt.Sprintf("%s/live/frame?stream_id=%s&token=%s", mediaBase, id, tok),
+	})
+}
+
+func (h *Handler) handleLiveSnapshot(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	purpose := mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_UNSPECIFIED
+	kind := "snapshot"
+	switch r.URL.Query().Get("purpose") {
+	case "", "snapshot":
+	case "calibration":
+		purpose = mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_CALIBRATION
+		kind = "calibration"
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "purpose must be snapshot or calibration"})
+		return
+	}
+	if h.mediaClient == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media client unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	ack, err := h.mediaClient.GetSnapshot(ctx, &mediav1.GetSnapshotRequest{
+		StreamId: id,
+		Pts:      time.Now().UnixMilli(),
+		Purpose:  purpose,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	refID := "ref_snap_" + randHex(5)
+	_ = h.st.InsertMediaRef(r.Context(), store.MediaRef{
+		RefID:     refID,
+		StreamID:  id,
+		Kind:      kind,
+		Path:      ack.Path,
+		CreatedAt: time.Now().UnixMilli(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ref_id":       refID,
+		"snapshot_url": "/api/media/" + refID,
+		"wall_time_ms": ack.WallTimeMs,
+	})
+}
+
+func (h *Handler) handleSegments(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var fromMS, toMS int64
+	for name, value := range map[string]*int64{"from": &fromMS, "to": &toMS} {
+		if raw := r.URL.Query().Get(name); raw != "" {
+			parsed, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || parsed < 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": name + " must be a non-negative Unix timestamp in milliseconds"})
+				return
+			}
+			*value = parsed
+		}
+	}
+	if toMS > 0 && fromMS > toMS {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from must not be after to"})
+		return
+	}
+	if h.mediaClient == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"segments": []any{}})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	res, err := h.mediaClient.QuerySegments(ctx, &mediav1.QuerySegmentsRequest{
+		StreamId:   id,
+		FromWallMs: fromMS,
+		ToWallMs:   toMS,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	type segItem struct {
+		SegmentID   string `json:"segment_id"`
+		StreamID    string `json:"stream_id"`
+		StartWallMS int64  `json:"start_wall_ms"`
+		EndWallMS   int64  `json:"end_wall_ms"`
+		Codec       string `json:"codec"`
+		MIMEType    string `json:"mime_type"`
+		MediaURL    string `json:"media_url"`
+	}
+	items := make([]segItem, 0, len(res.Segments))
+	for _, s := range res.Segments {
+		mimeType := "video/mp4"
+		if s.Codec == "mjpeg-mock" || strings.EqualFold(filepath.Ext(s.Path), ".jpg") || strings.EqualFold(filepath.Ext(s.Path), ".jpeg") {
+			mimeType = "image/jpeg"
+		}
+		refID := "ref_" + s.SegmentId
+		_ = h.st.InsertMediaRef(r.Context(), store.MediaRef{
+			RefID:     refID,
+			StreamID:  s.StreamId,
+			Kind:      "segment",
+			Path:      s.Path,
+			StartPTS:  s.StartPts,
+			EndPTS:    s.EndPts,
+			CreatedAt: time.Now().UnixMilli(),
+		})
+		items = append(items, segItem{
+			SegmentID:   s.SegmentId,
+			StreamID:    s.StreamId,
+			StartWallMS: s.StartWallMs,
+			EndWallMS:   s.EndWallMs,
+			Codec:       s.Codec,
+			MIMEType:    mimeType,
+			MediaURL:    "/api/media/" + refID,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"segments": items})
+}
+
+func (h *Handler) handleGetCalibration(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	cal, err := h.st.GetLatestCalibration(r.Context(), id)
+	stale := h.streamMgr.IsCalibrationStale(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"stream_id":    id,
+			"version":      0,
+			"resolution_w": 640,
+			"resolution_h": 360,
+			"polygons":     map[string]any{},
+			"snapshot_url": nil,
+			"stale":        stale,
+		})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream_id":    cal.StreamID,
+		"version":      cal.Version,
+		"preset_id":    cal.PresetID,
+		"resolution_w": cal.ResolutionW,
+		"resolution_h": cal.ResolutionH,
+		"polygons":     cal.Polygons,
+		"snapshot_url": snapshotURLOrNil(cal.SnapshotRef),
+		"created_at":   cal.CreatedAt,
+		"stale":        stale,
+	})
+}
+
+func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		PresetID    int            `json:"preset_id"`
+		ResolutionW int            `json:"resolution_w"`
+		ResolutionH int            `json:"resolution_h"`
+		Polygons    map[string]any `json:"polygons"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.ResolutionW <= 0 {
+		body.ResolutionW = 640
+	}
+	if body.ResolutionH <= 0 {
+		body.ResolutionH = 360
+	}
+	if body.Polygons == nil {
+		body.Polygons = map[string]any{}
+	}
+	// Try to capture a snapshot from media to store as the base image for this
+	// calibration version. If media is unavailable or fails, snapshotRef stays
+	// empty and the save still proceeds.
+	snapshotRef := ""
+	if h.mediaClient != nil {
+		snapCtx, snapCancel := context.WithTimeout(r.Context(), 5*time.Second)
+		ack, snapErr := h.mediaClient.GetSnapshot(snapCtx, &mediav1.GetSnapshotRequest{
+			StreamId: id,
+			Pts:      time.Now().UnixMilli(),
+			Purpose:  mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_CALIBRATION,
+		})
+		snapCancel()
+		if snapErr == nil && ack.Path != "" {
+			refID := "ref_cal_" + randHex(6)
+			_ = h.st.InsertMediaRef(r.Context(), store.MediaRef{
+				RefID:     refID,
+				StreamID:  id,
+				Kind:      "calibration",
+				Path:      ack.Path,
+				CreatedAt: time.Now().UnixMilli(),
+			})
+			snapshotRef = refID
+		}
+	}
+	cal, err := h.st.SaveCalibration(r.Context(), id, body.PresetID, body.ResolutionW, body.ResolutionH, body.Polygons, snapshotRef)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	h.streamMgr.ClearCalibrationStale(r.Context(), id, cal.Version)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream_id":    cal.StreamID,
+		"version":      cal.Version,
+		"preset_id":    cal.PresetID,
+		"resolution_w": cal.ResolutionW,
+		"resolution_h": cal.ResolutionH,
+		"polygons":     cal.Polygons,
+		"snapshot_url": snapshotURLOrNil(cal.SnapshotRef),
+		"stale":        false,
+	})
+}
+
+func (h *Handler) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	fromMS, _ := strconv.ParseInt(q.Get("from"), 10, 64)
+	toMS, _ := strconv.ParseInt(q.Get("to"), 10, 64)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	evs, err := h.st.ListBusinessEvents(r.Context(), q.Get("stream_id"), q.Get("type"), fromMS, toMS, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if evs == nil {
+		evs = []store.BusinessEvent{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": evs})
+}
+
+func (h *Handler) handleGetEvent(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	ev, err := h.st.GetBusinessEvent(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+func (h *Handler) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if body.Status == "" {
+		body.Status = "acked"
+	}
+	if err := h.st.UpdateBusinessEventStatus(r.Context(), id, body.Status); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if body.Status == "false_positive" {
+		if ev, err := h.st.GetBusinessEvent(r.Context(), id); err == nil {
+			cell := "c0_0"
+			if len(ev.DetectionEventIDs) > 0 {
+				var bboxRaw string
+				_ = h.st.DB().QueryRowContext(r.Context(),
+					`SELECT COALESCE(bbox_json,'') FROM detection_events WHERE event_id = ?`,
+					ev.DetectionEventIDs[0],
+				).Scan(&bboxRaw)
+				var bb rules.BBox
+				if json.Unmarshal([]byte(bboxRaw), &bb) == nil {
+					cell = rules.CellOf(&bb)
+				}
+			}
+			_ = h.st.RecordFalsePositive(r.Context(), ev.StreamID, ev.EventType, cell, ev.ID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "status": body.Status})
+}
+
+func (h *Handler) handleClearEvents(w http.ResponseWriter, r *http.Request) {
+	out, err := h.st.ClearEventsData(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": out})
+}
+
+func (h *Handler) handleSSE(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	ch := h.sse.Subscribe()
+	defer h.sse.Unsubscribe(ch)
+
+	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	if lastID := r.Header.Get("Last-Event-ID"); lastID != "" {
+		for _, rec := range h.sse.ReplayAfter(lastID) {
+			_, _ = fmt.Fprintf(w, "id: %s\nevent: business_event\ndata: %s\n\n", rec.ID, string(rec.Raw))
+		}
+	}
+	flusher.Flush()
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case rec := <-ch:
+			_, _ = fmt.Fprintf(w, "id: %s\nevent: business_event\ndata: %s\n\n", rec.ID, string(rec.Raw))
+			flusher.Flush()
+		case <-heartbeat.C:
+			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+func (h *Handler) handleMediaRedirect(w http.ResponseWriter, r *http.Request) {
+	refID := chi.URLParam(r, "ref")
+	ref, err := h.st.GetMediaRef(r.Context(), refID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "media ref not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if h.mediaClient == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media client unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	signed, err := h.mediaClient.SignMediaURL(ctx, &mediav1.SignMediaURLRequest{
+		Path:       ref.Path,
+		TtlSeconds: 300,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	// S3 presigned URLs are fully self-contained (host + query signature):
+	// redirect straight to them without rewriting the host.
+	if strings.Contains(signed.Url, "X-Amz-") {
+		http.Redirect(w, r, signed.Url, http.StatusFound)
+		return
+	}
+	targetURL := signed.Url
+	if u, err := url.Parse(signed.Url); err == nil {
+		targetURL = h.mediaPublicBaseForRequest(r) + u.RequestURI()
+	}
+	http.Redirect(w, r, targetURL, http.StatusFound)
+}
+
+func (h *Handler) handleDailyReport(w http.ResponseWriter, r *http.Request) {
+	date := r.URL.Query().Get("date")
+	rep, err := h.reporter.Generate(r.Context(), date)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	raw, err := h.st.GetSetting(r.Context(), "notifications")
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"channels": []string{"console"}, "retain_days": 7,
+			"confidence_threshold": store.DefaultConfidenceThreshold,
+		})
+		return
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(raw), &obj) != nil || obj == nil {
+		obj = map[string]any{"channels": []string{"console"}, "retain_days": 7}
+	}
+	threshold := h.st.ConfidenceThreshold(r.Context())
+	if saved, ok := obj["confidence_threshold"].(float64); !ok || !store.ValidConfidenceThreshold(saved) || saved != threshold {
+		obj["confidence_threshold"] = threshold
+	}
+	writeJSON(w, http.StatusOK, obj)
+}
+
+func (h *Handler) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var obj map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&obj); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if obj == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "settings must be a JSON object"})
+		return
+	}
+	if value, ok := obj["retain_days"]; ok {
+		days, validType := value.(float64)
+		if !validType || days < 1 || days > 3650 || days != float64(int(days)) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "retain_days must be an integer between 1 and 3650"})
+			return
+		}
+	}
+	if value, ok := obj["confidence_threshold"]; ok {
+		threshold, validType := value.(float64)
+		if !validType || !store.ValidConfidenceThreshold(threshold) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "confidence_threshold must be a number between 0 and 1"})
+			return
+		}
+	} else {
+		// Preserve the setting for clients that do not yet send this field.
+		obj["confidence_threshold"] = h.st.ConfidenceThreshold(r.Context())
+	}
+	raw, _ := json.Marshal(obj)
+	if err := h.st.PutSetting(ctxOrReq(r), "notifications", string(raw)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	go h.streamMgr.BootstrapStreams(context.Background())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": obj})
+}
+
+func (h *Handler) handleGetAlertSettings(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, rules.CurrentAlertSettings(r.Context(), h.st))
+}
+
+func (h *Handler) handlePutAlertSettings(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not read settings"})
+		return
+	}
+	settings, err := rules.MergeAlertSettings(rules.CurrentAlertSettings(r.Context(), h.st), raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not encode settings"})
+		return
+	}
+	if err := h.st.PutSetting(ctxOrReq(r), "alert_rules", string(encoded)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func ctxOrReq(r *http.Request) context.Context {
+	return r.Context()
+}
+
+func (h *Handler) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	redisOK := false
+	if h.rdb != nil && h.rdb.Ping(ctx).Err() == nil {
+		redisOK = true
+	}
+
+	mediaStatus := map[string]any{"status": "unreachable"}
+	if h.mediaClient != nil {
+		if ack, err := h.mediaClient.Health(ctx, &commonv1.Empty{}); err == nil {
+			mediaStatus = map[string]any{
+				"status":     ack.Status,
+				"uptime_sec": ack.UptimeSec,
+				"details":    ack.Details,
+			}
+		}
+	}
+
+	analyzerStatus := map[string]any{"status": "unreachable"}
+	if h.analyzerClient != nil {
+		if ack, err := h.analyzerClient.Health(ctx, &commonv1.Empty{}); err == nil {
+			analyzerStatus = map[string]any{
+				"status":     ack.Status,
+				"uptime_sec": ack.UptimeSec,
+				"details":    ack.Details,
+			}
+		}
+	}
+
+	status := map[string]any{
+		"bff": map[string]any{
+			"status":     "ok",
+			"uptime_sec": int64(time.Since(h.startedAt).Seconds()),
+		},
+		"media":    mediaStatus,
+		"analyzer": analyzerStatus,
+		"redis": map[string]any{
+			"status":   ternary(redisOK, "ok", "down"),
+			"embedded": h.cfg.EmbeddedRedis,
+			"addr":     h.cfg.RedisAddr,
+		},
+		"database": map[string]any{"status": "ok", "driver": h.st.Driver()},
+	}
+	if h.st.Driver() == "sqlite" {
+		status["sqlite"] = map[string]any{"status": "ok", "path": h.st.DBPath()}
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) serveSPA(distDir string) http.HandlerFunc {
+	fs := http.FileServer(http.Dir(distDir))
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := filepath.Join(distDir, filepath.Clean(r.URL.Path))
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// snapshotURLOrNil returns "/api/media/"+ref when ref is non-empty, else nil
+// (which marshals to JSON null).
+func snapshotURLOrNil(ref string) any {
+	if ref == "" {
+		return nil
+	}
+	return "/api/media/" + ref
+}
+
+// snapshotURLPtr returns a *string holding "/api/media/"+ref when ref is
+// non-empty, else nil (which marshals to JSON null).
+func snapshotURLPtr(ref string) *string {
+	if ref == "" {
+		return nil
+	}
+	u := "/api/media/" + ref
+	return &u
+}
+
+func randHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func validStreamID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func ternary(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+var _ = strings.TrimSpace

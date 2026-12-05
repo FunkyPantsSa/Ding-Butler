@@ -1,0 +1,164 @@
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
+	"github.com/ding-butler/mi-butler/bff/internal/rules"
+	"google.golang.org/grpc"
+)
+
+type archiveMediaClient struct {
+	mediav1.MediaServiceClient
+	export func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error)
+}
+
+func (m *archiveMediaClient) GetSnapshot(context.Context, *mediav1.GetSnapshotRequest, ...grpc.CallOption) (*mediav1.SnapshotAck, error) {
+	return &mediav1.SnapshotAck{Path: "images/events/cam1/snapshot.jpg"}, nil
+}
+
+func (m *archiveMediaClient) ExportClip(ctx context.Context, req *mediav1.ExportClipRequest, _ ...grpc.CallOption) (*mediav1.ClipAck, error) {
+	return m.export(ctx, req)
+}
+
+func TestClipArchiveIsDurableIndependentOfDetectionRequestAndUsesWallTime(t *testing.T) {
+	c, st, _ := setupDurableConsumer(t)
+	occurredAt := time.Now().Add(-time.Minute).UnixMilli()
+	calls := 0
+	c.mediaClient = &archiveMediaClient{export: func(ctx context.Context, req *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+		calls++
+		if req.StartPts != occurredAt || req.EndPts != occurredAt || req.PreMs != 25000 || req.PostMs != 25000 {
+			t.Fatalf("clip request uses incorrect time window: %+v", req)
+		}
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < 80*time.Second {
+			t.Fatal("clip export must have its own deadline sufficient for the post window")
+		}
+		return &mediav1.ClipAck{Path: "videos/clips/cam1/clip.mp4", StartWallMs: occurredAt - 12000, EndWallMs: occurredAt + 25000}, nil
+	}}
+	ch := c.sse.Subscribe()
+	defer c.sse.Unsubscribe(ch)
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	if err := c.MaterializeBusinessEvent(requestCtx, "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "archive_test"}, "det_archive", 1234, occurredAt); err != nil {
+		t.Fatal(err)
+	}
+	cancelRequest()
+	if calls != 0 {
+		t.Fatal("detection handling waited for video export")
+	}
+	var first SSEMessage
+	select {
+	case msg := <-ch:
+		if err := json.Unmarshal(msg.Raw, &first); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("new alert was not broadcast before clip archiving")
+	}
+	if first.ClipStatus != "pending" || first.SnapshotURL == "" || first.ClipURL != "" {
+		t.Fatalf("immediate alert media = %+v", first)
+	}
+	if err := st.UpdateBusinessEventStatus(context.Background(), first.ID, "acked"); err != nil {
+		t.Fatal(err)
+	}
+	// A newly constructed consumer recovers the durable job after the request
+	// (and the original consumer instance) no longer exists.
+	restarted := NewConsumer(st, nil, nil, c.mediaClient, c.sse)
+	job, err := st.ClaimClipJob(context.Background(), time.Now().UnixMilli(), time.Now().Add(100*time.Second).UnixMilli())
+	if err != nil || job == nil {
+		t.Fatalf("recover pending clip: job=%v err=%v", job, err)
+	}
+	restarted.archiveClip(context.Background(), job)
+	if calls != 1 {
+		t.Fatalf("export called %d times", calls)
+	}
+	be, err := st.GetBusinessEvent(context.Background(), first.ID)
+	if err != nil || be.ClipStatus != "ready" || be.ClipMIMEType != "video/mp4" || be.Status != "acked" {
+		t.Fatalf("archived event=%+v err=%v", be, err)
+	}
+	if be.ClipStartWallMS != occurredAt-12000 || be.ClipEndWallMS != occurredAt+25000 {
+		t.Fatalf("actual exported interval lost or replaced by requested pre-roll: %+v", be)
+	}
+	var ready SSEMessage
+	select {
+	case msg := <-ch:
+		_ = json.Unmarshal(msg.Raw, &ready)
+	default:
+		t.Fatal("ready clip was not broadcast")
+	}
+	if ready.Status != "acked" || ready.ClipStatus != "ready" || ready.ClipMIMEType != "video/mp4" {
+		t.Fatalf("archive update lost current state: %+v", ready)
+	}
+	if ready.ClipStartWallMS != be.ClipStartWallMS || ready.ClipEndWallMS != be.ClipEndWallMS {
+		t.Fatalf("SSE lost exported video interval: %+v", ready)
+	}
+	var jobs int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM event_clip_jobs`).Scan(&jobs); err != nil || jobs != 0 {
+		t.Fatalf("completed jobs=%d err=%v", jobs, err)
+	}
+}
+
+func TestClipArchiveRetriesAreBoundedAndExposeFailure(t *testing.T) {
+	c, st, _ := setupConsumer(t)
+	calls := 0
+	c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+		calls++
+		return nil, errors.New("recorder unavailable")
+	}}
+	ctx := context.Background()
+	if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "retry_test"}, "det_retry", 1234, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		now := time.Now().Add(time.Hour)
+		job, err := st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(100*time.Second).UnixMilli())
+		if err != nil || job == nil {
+			t.Fatalf("claim retry: job=%v err=%v", job, err)
+		}
+		c.archiveClip(ctx, job)
+	}
+	job, err := st.ClaimClipJob(ctx, time.Now().Add(2*time.Hour).UnixMilli(), time.Now().Add(3*time.Hour).UnixMilli())
+	if err != nil || job != nil || calls != 5 {
+		t.Fatalf("retries not bounded: job=%v calls=%d err=%v", job, calls, err)
+	}
+	events, err := st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 10)
+	if err != nil || len(events) != 1 || events[0].ClipStatus != "failed" || events[0].ClipURL != "" {
+		t.Fatalf("failed archive state: events=%+v err=%v", events, err)
+	}
+}
+
+func TestClipArchiverCancelsInFlightExportAndRetainsDurableJob(t *testing.T) {
+	c, st, _ := setupDurableConsumer(t)
+	started := make(chan struct{}, 2)
+	c.mediaClient = &archiveMediaClient{export: func(ctx context.Context, _ *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	if err := c.MaterializeBusinessEvent(context.Background(), "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "shutdown_test"}, "det_shutdown", 1, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); c.RunClipArchiver(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not recover due job")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("archiver did not cancel its in-flight export")
+	}
+	var status string
+	var attempts int
+	if err := st.DB().QueryRow(`SELECT status, attempts FROM event_clip_jobs`).Scan(&status, &attempts); err != nil || status != "pending" || attempts != 1 {
+		t.Fatalf("shutdown lost durable work: status=%s attempts=%d err=%v", status, attempts, err)
+	}
+}

@@ -1,0 +1,16 @@
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+COPY go.work ./
+COPY api/gen/go ./api/gen/go
+COPY media/go.mod media/go.sum ./media/
+COPY bff/go.mod bff/go.sum ./bff/
+COPY bff ./bff
+RUN cd bff && CGO_ENABLED=0 go build -o /out/bff ./cmd/bff
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates wget tzdata
+WORKDIR /app
+COPY --from=builder /out/bff /usr/local/bin/bff
+COPY bff/migrations ./migrations
+EXPOSE 8080
+ENTRYPOINT ["bff"]

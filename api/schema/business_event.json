@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mi-butler.local/schema/business_event.json",
+  "title": "BusinessEvent",
+  "type": "object",
+  "required": [
+    "id",
+    "stream_id",
+    "event_type",
+    "severity",
+    "dedup_key",
+    "detection_event_ids",
+    "status",
+    "occurred_at",
+    "created_at"
+  ],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "stream_id": { "type": "string", "minLength": 1 },
+    "event_type": { "type": "string", "minLength": 1 },
+    "severity": { "type": "string", "enum": ["high", "medium", "low"] },
+    "dedup_key": { "type": "string", "minLength": 1 },
+    "detection_event_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "summary": { "type": "string" },
+    "status": { "type": "string", "enum": ["open", "notified", "acked", "false_positive"] },
+    "snapshot_url": { "type": "string" },
+    "clip_url": { "type": "string" },
+    "clip_mime_type": { "type": "string" },
+    "clip_status": { "type": "string", "enum": ["pending", "ready", "failed"] },
+    "clip_start_wall_ms": { "type": "integer", "description": "Actual first-frame wall time; omitted when unavailable." },
+    "clip_end_wall_ms": { "type": "integer", "description": "Actual exported interval end; omitted when unavailable." },
+    "occurred_at": { "type": "integer" },
+    "created_at": { "type": "integer" }
+  }
+}

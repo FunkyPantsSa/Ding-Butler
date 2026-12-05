@@ -1,0 +1,118 @@
+syntax = "proto3";
+
+package media.v1;
+
+import "common/v1/types.proto";
+
+option go_package = "github.com/ding-butler/mi-butler/api/gen/go/media/v1;mediav1";
+
+service MediaService {
+  rpc EnsureStream(EnsureStreamRequest) returns (StreamInfo);
+  rpc RemoveStream(RemoveStreamRequest) returns (common.v1.Empty);
+  rpc PTZ(PTZRequest) returns (PTZAck);
+  rpc GetSnapshot(GetSnapshotRequest) returns (SnapshotAck);
+  rpc ExportClip(ExportClipRequest) returns (ClipAck);
+  rpc QuerySegments(QuerySegmentsRequest) returns (SegmentList);
+  rpc SignMediaURL(SignMediaURLRequest) returns (SignedURL);
+  rpc Health(common.v1.Empty) returns (common.v1.HealthAck);
+}
+
+message EnsureStreamRequest {
+  string stream_id = 1;
+  string name = 2;
+  string source_url = 3;
+  string mi_device_id = 4;
+  string onvif_url = 5;
+}
+
+message RemoveStreamRequest {
+  string stream_id = 1;
+}
+
+message StreamInfo {
+  string stream_id = 1;
+  string internal_rtsp_url = 2;
+  string webrtc_url = 3;
+  string hls_url = 4;
+  bool active = 5;
+  bool mock_mode = 6;
+}
+
+message PTZRequest {
+  string stream_id = 1;
+  string command = 2; // up/down/left/right/home/stop/preset
+  int32 preset_id = 3;
+  float duration_sec = 4;
+  float speed = 5;
+}
+
+message PTZAck {
+  bool ok = 1;
+  string message = 2;
+}
+
+enum SnapshotPurpose {
+  SNAPSHOT_PURPOSE_UNSPECIFIED = 0;
+  SNAPSHOT_PURPOSE_CALIBRATION = 1;
+  SNAPSHOT_PURPOSE_EVENT = 2;
+}
+
+message GetSnapshotRequest {
+  string stream_id = 1;
+  int64 pts = 2;
+  SnapshotPurpose purpose = 3;
+}
+
+message SnapshotAck {
+  string path = 1;
+  int64 wall_time_ms = 2;
+  int64 pts = 3;
+}
+
+message ExportClipRequest {
+  string stream_id = 1;
+  int64 start_pts = 2;
+  int64 end_pts = 3;
+  int64 pre_ms = 4;
+  int64 post_ms = 5;
+}
+
+message ClipAck {
+  string clip_id = 1;
+  string path = 2;
+  int64 ready_at_ms = 3;
+  // Actual recorded video interval. Zero for image previews or older servers.
+  int64 start_wall_ms = 4;
+  int64 end_wall_ms = 5;
+}
+
+message QuerySegmentsRequest {
+  string stream_id = 1;
+  int64 from_wall_ms = 2;
+  int64 to_wall_ms = 3;
+}
+
+message SegmentInfo {
+  string segment_id = 1;
+  string stream_id = 2;
+  string path = 3;
+  int64 start_pts = 4;
+  int64 end_pts = 5;
+  int64 start_wall_ms = 6;
+  int64 end_wall_ms = 7;
+  string codec = 8;
+}
+
+message SegmentList {
+  repeated SegmentInfo segments = 1;
+}
+
+message SignMediaURLRequest {
+  string path = 1;
+  int64 ttl_seconds = 2;
+}
+
+message SignedURL {
+  string url = 1;
+  int64 expires_at_ms = 2;
+}

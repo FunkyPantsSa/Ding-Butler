@@ -1,0 +1,11 @@
+api:
+  listen: "{{ .APIAddr }}"
+rtsp:
+  listen: "{{ .RTSPAddr }}"
+webrtc:
+  listen: "{{ .WebRTCAddr }}"
+streams:
+{{- range $id, $src := .Streams }}
+  {{ $id }}:
+    - {{ $src }}
+{{- end }}

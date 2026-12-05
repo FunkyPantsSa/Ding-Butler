@@ -1,0 +1,841 @@
+openapi: 3.0.3
+info:
+  title: Ding-Butler BFF API
+  version: 1.0.0
+  description: Ding-Butler 对外 HTTP/SSE API 契约
+servers:
+  - url: /api
+paths:
+  /health:
+    get:
+      summary: BFF 健康检查
+      responses:
+        '200':
+          description: OK
+  /auth/login:
+    post:
+      summary: 登录获取会话 Cookie
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        '200': { description: Logged in }
+        '401': { description: Unauthorized }
+  /auth/logout:
+    post:
+      summary: 登出销毁会话
+      responses:
+        '200': { description: Logged out }
+  /streams:
+    get:
+      summary: 获取视频流列表
+      responses:
+        '200': { description: Stream list }
+    post:
+      summary: 新增视频流
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, name, internal_rtsp_url]
+              properties:
+                id: { type: string }
+                name: { type: string }
+                mi_device_id: { type: string }
+                internal_rtsp_url: { type: string }
+                mode: { type: string, enum: [away, home, pet, night] }
+                enabled: { type: boolean }
+      responses:
+        '201': { description: Stream created }
+  /streams/{id}:
+    get:
+      summary: 获取单路流详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Stream detail }
+        '404': { description: Not found }
+  /streams/{id}/ptz:
+    post:
+      summary: 云台控制
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command]
+              properties:
+                command: { type: string, enum: [up, down, left, right, home, stop, preset] }
+                preset_id: { type: integer }
+                duration_sec: { type: number }
+      responses:
+        '200': { description: PTZ executed }
+  /streams/{id}/mode:
+    post:
+      summary: 切换值守模式
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [away, home, pet, night] }
+      responses:
+        '200': { description: Mode updated }
+  /streams/{id}/live-token:
+    get:
+      summary: 获取 WebRTC 短期直播 Token
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Short-lived live token }
+  /streams/{id}/snapshot:
+    get:
+      summary: 获取当前画面快照签名地址
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: purpose
+          in: query
+          description: 快照用途；calibration 将标定底图存入独立底图目录
+          schema: { type: string, enum: [snapshot, calibration], default: snapshot }
+      responses:
+        '200': { description: Snapshot ref }
+        '400': { description: Invalid snapshot purpose }
+  /streams/{id}/segments:
+    get:
+      summary: 查询录像分段列表
+      description: 返回范围内全部已闭片录像；每段含实际起止时间、mime_type 和 media_url，按时间顺序播放。时间单位为 Unix 毫秒。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: to
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+      responses:
+        '200': { description: Segment list }
+        '400': { description: Invalid timestamp or reversed time range }
+  /streams/{id}/analysis:
+    post:
+      summary: 停止/恢复智能分析（停止后不再向分析服务送帧，直播不受影响）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean, description: true=恢复分析，false=停止分析 }
+      responses:
+        '200':
+          description: 分析状态已更新
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  stream_id: { type: string }
+                  analysis_active: { type: boolean }
+        '400': { description: 流已停用或参数非法 }
+        '404': { description: 流不存在 }
+        '502': { description: 分析服务不可用 }
+  /streams/{id}/detections:
+    get:
+      summary: 查询最近或回放时间范围内的检测事件（含归一化 bbox）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string, description: 检测类型，如 PET/PERSON，空为全部 }
+        - name: window_ms
+          in: query
+          schema: { type: integer, default: 5000, description: 实时查询的回溯窗口；提供 from/to 时忽略 }
+        - name: from
+          in: query
+          schema: { type: integer, minimum: 0, description: 回放范围起点，Unix 毫秒时间戳（包含）；必须与 to 同时提供 }
+        - name: to
+          in: query
+          schema: { type: integer, minimum: 0, description: 回放范围终点，Unix 毫秒时间戳（包含）；结果按 wall_time_ms 和 event_id 升序 }
+        - name: cursor
+          in: query
+          schema: { type: string, description: 回放查询上一页的 next_cursor，翻页时保持其他条件一致 }
+        - name: limit
+          in: query
+          schema: { type: integer, description: 实时默认 10、最多 20；回放默认及最多 10000 }
+      responses:
+        '200':
+          description: 检测事件列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detections:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        event_id: { type: string }
+                        session_id: { type: string }
+                        type: { type: string }
+                        confidence: { type: number }
+                        bbox:
+                          type: object
+                          nullable: true
+                          properties:
+                            x: { type: number }
+                            y: { type: number }
+                            w: { type: number }
+                            h: { type: number }
+                        track_id: { type: string }
+                        wall_time_ms: { type: integer }
+                        payload: { type: object }
+                  analysis_active: { type: boolean }
+                  confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 当前全局置信度门槛 }
+                  has_more: { type: boolean, description: 仅回放查询提供，表示仍有下一页 }
+                  next_cursor: { type: string, description: 仅回放查询提供，末页为空字符串 }
+        '400': { description: 回放时间范围、游标或条数参数非法 }
+  /calibrations:
+    get:
+      summary: 列出所有流的最新标定区域（已合并进区域标定页展示）
+      responses:
+        '200':
+          description: 各流最新标定
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        stream_id: { type: string }
+                        stream_name: { type: string }
+                        stale: { type: boolean }
+                        snapshot_url: { type: string, nullable: true, description: 保存标定时的底图快照 /api/media/ 引用 }
+                        calibration:
+                          type: object
+                          nullable: true
+                          properties:
+                            version: { type: integer }
+                            preset_id: { type: integer }
+                            resolution_w: { type: integer }
+                            resolution_h: { type: integer }
+                            polygons: { type: object }
+                            created_at: { type: integer }
+  /streams/{id}/calibrations:
+    get:
+      summary: 获取单流标定历史版本（降序）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 标定版本历史
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        version: { type: integer }
+                        preset_id: { type: integer }
+                        resolution_w: { type: integer }
+                        resolution_h: { type: integer }
+                        polygons: { type: object }
+                        created_at: { type: integer }
+                        snapshot_url: { type: string, nullable: true, description: 该版本保存时的底图快照 }
+  /streams/{id}/calibration:
+    get:
+      summary: 获取流当前标定配置（含保存的底图快照地址）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Calibration detail, content: { application/json: { schema: { type: object, properties: { stream_id: { type: string }, version: { type: integer }, preset_id: { type: integer }, resolution_w: { type: integer }, resolution_h: { type: integer }, polygons: { type: object }, snapshot_url: { type: string, nullable: true }, created_at: { type: integer }, stale: { type: boolean } } } } } }
+    put:
+      summary: 提交新版本归一化多边形标定（自动抓取并保存一张底图快照）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resolution_w, resolution_h, polygons]
+              properties:
+                preset_id: { type: integer }
+                resolution_w: { type: integer }
+                resolution_h: { type: integer }
+                polygons: { type: object }
+      responses:
+        '200': { description: Calibration updated（含 snapshot_url 字段） }
+  /events:
+    get:
+      summary: 查询业务事件时间线
+      parameters:
+        - name: stream_id
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: integer }
+        - name: to
+          in: query
+          schema: { type: integer }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer }
+      responses:
+        '200':
+          description: Event list（每项含 bbox/bbox_type，供前端在告警图片上标注检测位置）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        bbox:
+                          type: object
+                          nullable: true
+                          properties:
+                            x: { type: number }
+                            y: { type: number }
+                            w: { type: number }
+                            h: { type: number }
+                        bbox_type: { type: string, description: 关联检测类型，如 PET/PERSON }
+                        clip_start_wall_ms: { type: integer, description: 已验证的导出视频首帧 Unix 毫秒时间；旧片段或无法验证时省略 }
+                        clip_end_wall_ms: { type: integer, description: 已验证的导出视频区间终点 Unix 毫秒时间；旧片段或无法验证时省略 }
+  /events/{id}:
+    get:
+      summary: 获取单个业务事件详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Event detail（已验证视频时间时含可选 clip_start_wall_ms/clip_end_wall_ms，语义与事件列表一致） }
+    post:
+      summary: 确认事件或反馈误报
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [acked, false_positive, confirmed] }
+      responses:
+        '200': { description: Updated }
+  /events/stream:
+    get:
+      summary: SSE 实时事件流
+      responses:
+        '200': { description: text/event-stream }
+  /events/clear:
+    post:
+      summary: 清空全部事件数据（业务事件/检测事件/媒体引用/通知队列/误报反馈）
+      responses:
+        '200':
+          description: 清空结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  deleted:
+                    type: object
+                    additionalProperties: { type: integer }
+  /media/{ref}:
+    get:
+      summary: 302 重定向到带 HMAC 签名的 media URL
+      parameters:
+        - name: ref
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '302': { description: Redirect to signed media URL }
+        '404': { description: Not found }
+  /reports/daily:
+    get:
+      summary: 获取或生成日报
+      parameters:
+        - name: date
+          in: query
+          schema: { type: string, example: "2026-12-04" }
+      responses:
+        '200': { description: Daily report }
+  /settings/notifications:
+    get:
+      summary: 获取通知与系统配置（含可选 analysis_fps 分析帧率及全局置信度阈值）
+      responses:
+        '200':
+          description: Notification settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  analysis_fps: { type: integer, description: 分析帧率 1-15，默认 5 }
+                  enabled_detectors: { type: array, items: { type: string } }
+                  confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 全局最小置信度，0-1 之间，默认 0.5 }
+    put:
+      summary: 更新通知、检测模型与全局置信度配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 小于此置信度的检测不入库、不展示、不参与告警；仍须满足对应业务规则 }
+      responses:
+        '200': { description: Updated }
+        '400': { description: confidence_threshold must be a number between 0 and 1 }
+  /settings/alerts:
+    get:
+      summary: 获取告警规则、严重级别、冷却时间及规则参数
+      responses:
+        '200':
+          description: Alert rule settings (defaults are returned when none are stored)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rules:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        enabled: { type: boolean }
+                        severity: { type: string, enum: [low, medium, high] }
+                        cooldown_seconds: { type: integer, minimum: 1, maximum: 86400 }
+                        window_seconds: { type: integer, minimum: 0, maximum: 3600 }
+                        min_hits: { type: integer, minimum: 0, maximum: 1000 }
+                        duration_seconds: { type: integer, minimum: 0, maximum: 86400 }
+                        still_seconds: { type: integer, minimum: 0, maximum: 86400 }
+                        lying_seconds: { type: integer, minimum: 0, maximum: 86400 }
+                        min_signals: { type: integer, minimum: 0, maximum: 6 }
+                        energy_threshold: { type: number, minimum: 0, maximum: 1 }
+                        stgcn_threshold: { type: number, minimum: 0, maximum: 1 }
+    put:
+      summary: 部分更新一项或多项告警规则
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rules]
+              properties:
+                rules:
+                  type: object
+                  description: 只需提交变化的规则项与字段；未提交项保留原设置
+                  additionalProperties: { type: object }
+      responses:
+        '200': { description: Updated settings }
+        '400': { description: Unknown rule or a value outside its supported range }
+  /database:
+    get:
+      summary: 数据库类型、占用大小、应用表用途及条数（需登录）
+      description: SQLite 和 PostgreSQL 通用；不返回数据库连接串。时间均为 Unix 毫秒。
+      responses:
+        '200':
+          description: 数据库概览
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  driver: { type: string, enum: [sqlite, postgres] }
+                  size_bytes: { type: integer, format: int64 }
+                  size_kind: { type: string }
+                  retain_days: { type: integer }
+                  notes: { type: array, items: { type: string } }
+                  tables:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        label: { type: string }
+                        description: { type: string }
+                        row_count: { type: integer, format: int64 }
+                        oldest_at: { type: integer, format: int64, nullable: true }
+                        newest_at: { type: integer, format: int64, nullable: true }
+        '401': { description: Unauthorized }
+  /database/tables/{table}:
+    get:
+      summary: 分页查看白名单应用表（需登录）
+      description: 只读；连接、配置值、通知载荷等敏感字段脱敏，不支持任意 SQL。
+      parameters:
+        - name: table
+          in: path
+          required: true
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: page_size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      responses:
+        '200':
+          description: 脱敏记录
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  table: { type: string }
+                  columns: { type: array, items: { type: string } }
+                  rows: { type: array, items: { type: object } }
+                  total: { type: integer, format: int64 }
+                  page: { type: integer }
+                  page_size: { type: integer }
+        '400': { description: Invalid pagination }
+        '401': { description: Unauthorized }
+        '404': { description: Unknown table }
+  /database/cleanup/preview:
+    post:
+      summary: 预览清理影响，不修改数据库（需登录）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope, retain_days]
+              properties:
+                scope: { type: string, enum: [detections, history] }
+                retain_days: { type: integer, minimum: 1, maximum: 3650 }
+      responses:
+        '200':
+          description: 固定清理边界及逐表预估条数；当前 BFF 进程内 15 分钟有效、单次使用，重启后须重新预览
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  scope: { type: string }
+                  retain_days: { type: integer }
+                  before_ms: { type: integer, format: int64 }
+                  counts: { type: object, additionalProperties: { type: integer, format: int64 } }
+        '400': { description: Invalid cleanup scope or retention }
+        '401': { description: Unauthorized }
+  /database/cleanup:
+    post:
+      summary: 按预览边界事务清理旧记录（需登录、明确确认）
+      description: 严格早于 before_ms；保留配置、未处理告警及待通知或剪辑数据；不删除实体文件和录像分段索引。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope, retain_days, before_ms, confirm]
+              properties:
+                scope: { type: string, enum: [detections, history] }
+                retain_days: { type: integer, minimum: 1, maximum: 3650 }
+                before_ms: { type: integer, format: int64 }
+                confirm: { type: boolean, enum: [true] }
+      responses:
+        '200':
+          description: 实际删除条数可能因并发新增或自动清理与预览略有差异
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  scope: { type: string }
+                  before_ms: { type: integer, format: int64 }
+                  deleted: { type: object, additionalProperties: { type: integer, format: int64 } }
+        '400': { description: Invalid confirmation, scope, retention or expired boundary }
+        '401': { description: Unauthorized }
+  /system/status:
+    get:
+      summary: 聚合四服务与中间件健康及指标状态
+      responses:
+        '200': { description: System status }
+  /storage:
+    get:
+      summary: 查看当前本地或 S3 对象存储范围的统计（需登录）
+      description: 只查看配置的媒体存储，partial 为 true 时统计不代表全部对象。凭据不返回浏览器。
+      responses:
+        '200': { description: Storage driver, bucket, prefix, object counts, bytes and protection counts }
+        '401': { description: Unauthorized }
+        '502': { description: Media unavailable or invalid upstream reply }
+        '503': { description: Storage administration or service credentials unavailable }
+  /storage/objects:
+    get:
+      summary: 分页浏览当前存储范围内的对象元数据（需登录）
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 50 }
+      responses:
+        '200': { description: Objects with size, modification time, kind, protected and referenced flags; empty next_cursor ends pagination }
+        '400': { description: Invalid cursor or page limit }
+        '401': { description: Unauthorized }
+        '502': { description: Media unavailable or invalid upstream reply }
+  /storage/cleanup/preview:
+    post:
+      summary: 预览过期且未引用的实体媒体清理（需登录）
+      description: 标定底图、环形录像、未知文件和数据库仍引用的对象保留。数据库检查失败时不放行。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [retain_days]
+              additionalProperties: false
+              properties:
+                retain_days: { type: integer, minimum: 1, maximum: 3650 }
+                cursor: { type: string, description: 使用上一批返回的 next_cursor 继续扫描 }
+      responses:
+        '200': { description: Five-minute single-use preview_token, expires_at, candidate count, bytes, protected count, candidate sample, next_cursor and partial flag; at most 1000 objects scanned per preview }
+        '400': { description: Invalid retention }
+        '401': { description: Unauthorized }
+        '503': { description: Storage or reference verification unavailable }
+  /storage/cleanup:
+    post:
+      summary: 确认执行当前媒体存储预览清理（需登录）
+      description: 执行前重新检查文件元数据和数据库引用，只处理本次候选；变化对象跳过。S3 模式不同时删除本地副本。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceCleanupConfirmation' }
+      responses:
+        '200': { description: deleted_count, skipped_count, failed_count, freed_bytes and partial }
+        '400': { description: Missing confirmation or invalid preview }
+        '401': { description: Unauthorized }
+        '409': { description: Expired or already consumed preview; preview again }
+  /redis:
+    get:
+      summary: 查看 Redis 当前 DB 及项目键分布（需登录）
+      responses:
+        '200': { description: Availability, embedded or external mode, DB, total_keys, categories, scan_complete and warnings }
+        '401': { description: Unauthorized }
+        '503': { description: Redis unavailable }
+  /redis/keys:
+    get:
+      summary: 按字面前缀分页查看项目 Redis 键元数据（需登录）
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string, default: '0' }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 50 }
+        - name: prefix
+          in: query
+          schema: { type: string }
+      responses:
+        '200': { description: items with key, type, ttl_ms, length, category, protected; next_cursor equal to zero ends pagination }
+        '400': { description: Invalid cursor, prefix or page limit }
+        '401': { description: Unauthorized }
+        '503': { description: Redis unavailable }
+  /redis/key:
+    get:
+      summary: 查看项目键详情（需登录，原值隐藏）
+      parameters:
+        - name: key
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Key metadata, redacted value_preview and redacted flag }
+        '401': { description: Unauthorized }
+        '404': { description: Invalid or non-project key, or key no longer exists }
+  /redis/cleanup/preview:
+    post:
+      summary: 预览项目规则与近期检测缓存清理（需登录）
+      description: 每批最多 200 个键，保留事件流、运行锁、stream 状态和非应用缓存键。清理将重置短期规则窗口。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope]
+              additionalProperties: false
+              properties:
+                scope: { type: string, enum: [cache] }
+                prefix: { type: string }
+                cursor: { type: string, default: '0', description: 原样回传清理预览返回的 next_cursor；服务端续扫令牌五分钟有效，不使用键浏览的游标 }
+      responses:
+        '200': { description: Five-minute single-use preview_token, RFC3339 expires_at, candidate keys, count, next_cursor, truncated and warnings }
+        '400': { description: Invalid cleanup scope, prefix or cursor }
+        '401': { description: Unauthorized }
+        '409': { description: Continuation cursor expired or belongs to a different user or prefix; restart preview }
+        '503': { description: Redis unavailable }
+  /redis/cleanup:
+    post:
+      summary: 确认清理预览中的 Redis 项目缓存（需登录）
+      description: 原子校验内容及到期时间，变化键跳过。不执行任意 Redis 命令或整库清空。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceCleanupConfirmation' }
+      responses:
+        '200': { description: deleted, skipped, deleted_keys, skipped_keys and any error_count or warnings }
+        '400': { description: Missing confirmation, expired, consumed or invalid preview }
+        '401': { description: Unauthorized }
+  /analyzer/models:
+    get:
+      summary: 获取 Analyzer 主机环境、平台权重清单、安装状态和后台下载进度（需登录）
+      parameters:
+        - name: profile
+          in: query
+          schema: { type: string, enum: [auto, macos, linux, windows, fp32], default: auto }
+      responses:
+        '200': { description: Model catalog, profiles, environment and jobs }
+        '400': { description: Unknown platform profile }
+        '401': { description: Unauthorized }
+        '502': { description: Analyzer unavailable or invalid upstream response }
+        '503': { description: Analyzer model management internal credentials not configured }
+  /analyzer/models/downloads:
+    post:
+      summary: 将选定平台的权重下载到 Analyzer 的模型目录（需登录）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile, model_ids]
+              properties:
+                profile: { type: string, enum: [auto, macos, linux, windows, fp32] }
+                model_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 2
+                  uniqueItems: true
+                  items: { type: string, enum: [person_pet, pose] }
+                force:
+                  type: boolean
+                  default: false
+                  description: 已有文件默认跳过；显式确认替换后设为 true，校验通过才原子替换
+      responses:
+        '202': { description: Background download jobs accepted }
+        '400': { description: Invalid model IDs or profile }
+        '401': { description: Unauthorized }
+        '409': { description: A conflicting download is already running }
+        '413': { description: Request exceeds 16 KiB }
+        '502': { description: Analyzer unavailable or invalid upstream response }
+        '503': { description: Analyzer model management internal credentials not configured }
+  /analyzer/models/reload:
+    post:
+      summary: 同步重载当前已开启分析的流以应用已下载权重，保留关闭状态且不重启媒体
+      responses:
+        '200':
+          description: Reload result; ok is false when one or more streams failed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, reloaded, failed]
+                properties:
+                  ok: { type: boolean }
+                  reloaded: { type: integer, minimum: 0 }
+                  failed:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        stream_id: { type: string }
+                        error: { type: string }
+        '401': { description: Unauthorized }
+        '503': { description: Analyzer client unavailable }
+components:
+  schemas:
+    ResourceCleanupConfirmation:
+      type: object
+      required: [preview_token, confirm]
+      additionalProperties: false
+      properties:
+        preview_token: { type: string, minLength: 1 }
+        confirm: { type: boolean, enum: [true] }

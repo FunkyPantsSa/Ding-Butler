@@ -1,0 +1,90 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b1120;
+  --panel: #131c31;
+  --panel-alt: #1b2742;
+  --border: #263554;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+#app { min-width: 0; min-height: 100vh; min-height: 100dvh; }
+h2 { font-size: clamp(20px, 2vw, 24px); line-height: 1.4; }
+h3, h4 { overflow-wrap: anywhere; }
+img, video { max-width: 100%; }
+a { color: inherit; text-decoration: none; }
+button, input, select, textarea {
+  font: inherit;
+  color: var(--text);
+}
+:where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  min-width: 0;
+  max-width: 100%;
+}
+:where(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.btn {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 14px;
+  cursor: pointer;
+  transition: 0.15s;
+  flex-shrink: 0;
+  min-height: 40px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  touch-action: manipulation;
+}
+.btn:hover { border-color: var(--accent); }
+.btn-primary {
+  background: #0284c7;
+  border-color: #0ea5e9;
+  color: #fff;
+}
+.btn-danger {
+  background: #991b1b;
+  border-color: #ef4444;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.badge-high { background: rgba(239,68,68,.2); color: #fca5a5; }
+.badge-medium { background: rgba(245,158,11,.2); color: #fcd34d; }
+.badge-low { background: rgba(56,189,248,.2); color: #7dd3fc; }
+.badge-ok { background: rgba(34,197,94,.2); color: #86efac; }
+
+@media (pointer: coarse), (max-width: 640px) {
+  .btn, :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) { min-height: 44px; }
+}
+
+@media (max-width: 640px) {
+  .card { padding: 14px; }
+  input, select, textarea { font-size: 16px; }
+}

@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package analyzer.v1;
+
+import "common/v1/types.proto";
+
+option go_package = "github.com/ding-butler/mi-butler/api/gen/go/analyzer/v1;analyzerv1";
+
+service AnalyzerService {
+  rpc OpenSession(OpenSessionRequest) returns (SessionAck);
+  rpc CloseSession(CloseSessionRequest) returns (common.v1.Empty);
+  rpc ResetSession(ResetSessionRequest) returns (common.v1.Empty);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatAck);
+  rpc StreamDetections(StreamDetectionsRequest) returns (stream common.v1.DetectionEvent);
+  rpc Health(common.v1.Empty) returns (common.v1.HealthAck);
+}
+
+message OpenSessionRequest {
+  string session_id = 1;
+  string stream_id = 2;
+  string internal_rtsp_url = 3;
+  int32 calibration_version = 4;
+  int32 target_fps = 5;
+  repeated string enabled_detectors = 6; // person,pet,pose,fire,smoke,audio,stgcn
+  bytes detector_config_json = 7;
+}
+
+message SessionAck {
+  string session_id = 1;
+  string analyzer_instance = 2;
+  repeated string loaded_detectors = 3;
+  string model_version = 4;
+  bool degraded = 5;
+}
+
+message CloseSessionRequest {
+  string session_id = 1;
+  string stream_id = 2;
+}
+
+message ResetSessionRequest {
+  string session_id = 1;
+  string stream_id = 2;
+  int32 calibration_version = 3;
+}
+
+message HeartbeatRequest {
+  string session_id = 1;
+  string stream_id = 2;
+}
+
+message HeartbeatAck {
+  string session_id = 1;
+  string status = 2;
+  float decode_fps = 3;
+  int64 frames_processed = 4;
+  bool degraded = 5;
+}
+
+message StreamDetectionsRequest {
+  string session_id = 1;
+  string stream_id = 2;
+}

@@ -1,0 +1,265 @@
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/ding-butler/mi-butler/bff/internal/miniredis"
+	"github.com/ding-butler/mi-butler/bff/internal/rules"
+	"github.com/ding-butler/mi-butler/bff/internal/store"
+	"github.com/redis/go-redis/v9"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func setupConsumer(t *testing.T) (*Consumer, *store.Store, *redis.Client) {
+	t.Helper()
+	return setupConsumerAt(t, ":memory:")
+}
+
+// Cancellation can cause database/sql to replace an interrupted SQLite
+// connection. Lifecycle tests need a file-backed database so a replacement
+// connection observes the same durable state, as it does in production.
+func setupDurableConsumer(t *testing.T) (*Consumer, *store.Store, *redis.Client) {
+	t.Helper()
+	return setupConsumerAt(t, filepath.Join(t.TempDir(), "events.db"))
+}
+
+func setupConsumerAt(t *testing.T, dbPath string) (*Consumer, *store.Store, *redis.Client) {
+	t.Helper()
+	mini, err := miniredis.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	migration, err := os.ReadFile("../../migrations/001_init.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dbPath, string(migration))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close(); rdb.Close(); mini.Close() })
+	if err := rdb.XGroupCreateMkStream(context.Background(), "detection.events", "bff", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	return NewConsumer(st, rdb, rules.NewDefaultEngine(rdb, st), nil, NewSSEHub()), st, rdb
+}
+
+func enqueuePending(t *testing.T, rdb *redis.Client, raw string) redis.XMessage {
+	t.Helper()
+	ctx := context.Background()
+	if err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: "detection.events", Values: map[string]any{"data": raw}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{Group: "bff", Consumer: "bff-1", Streams: []string{"detection.events", ">"}, Block: -1}).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return batch[0].Messages[0]
+}
+
+func pending(t *testing.T, rdb *redis.Client) int {
+	t.Helper()
+	batch, err := rdb.XReadGroup(context.Background(), &redis.XReadGroupArgs{Group: "bff", Consumer: "bff-1", Streams: []string{"detection.events", "0"}, Block: -1}).Result()
+	if err == redis.Nil {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(batch[0].Messages)
+}
+
+func assertAlertCount(t *testing.T, st *store.Store, want int) {
+	t.Helper()
+	alerts, err := st.ListBusinessEvents(context.Background(), "cam1", "", 0, 0, 100)
+	if err != nil || len(alerts) != want {
+		t.Fatalf("alerts=%d want=%d err=%v", len(alerts), want, err)
+	}
+	outbox, err := st.ListOutbox(context.Background(), 100)
+	if err != nil || len(outbox) != want {
+		t.Fatalf("outbox=%d want=%d err=%v", len(outbox), want, err)
+	}
+}
+
+func TestDatabaseFailureRemainsPendingAndRetriesWithoutCooldownLoss(t *testing.T) {
+	c, st, rdb := setupConsumer(t)
+	ctx := context.Background()
+	raw, _ := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	msg := enqueuePending(t, rdb, raw)
+	if _, err := st.DB().Exec(`CREATE TRIGGER fail_outbox BEFORE INSERT ON notification_outbox BEGIN SELECT RAISE(ABORT,'temporary write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(ctx, msg)
+	if pending(t, rdb) != 1 {
+		t.Fatal("failed transaction was acknowledged")
+	}
+	assertAlertCount(t, st, 0)
+	if _, err := st.DB().Exec(`DROP TRIGGER fail_outbox`); err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(ctx, msg)
+	if pending(t, rdb) != 0 {
+		t.Fatal("successful retry was not acknowledged")
+	}
+	assertAlertCount(t, st, 1)
+	c.handleMessage(ctx, msg)
+	assertAlertCount(t, st, 1)
+}
+
+func TestDetectionPersistenceFailureIsNotIgnored(t *testing.T) {
+	c, st, rdb := setupConsumer(t)
+	raw, _ := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	msg := enqueuePending(t, rdb, raw)
+	if _, err := st.DB().Exec(`CREATE TRIGGER fail_detection BEFORE INSERT ON detection_events BEGIN SELECT RAISE(ABORT,'temporary write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(context.Background(), msg)
+	if pending(t, rdb) != 1 {
+		t.Fatal("failed detection insert was acknowledged")
+	}
+	assertAlertCount(t, st, 0)
+	if _, err := st.DB().Exec(`DROP TRIGGER fail_detection`); err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(context.Background(), msg)
+	assertAlertCount(t, st, 1)
+}
+
+func TestInvalidAndDeletedStreamMessagesAreAcknowledged(t *testing.T) {
+	c, _, rdb := setupConsumer(t)
+	for _, raw := range []string{"not-json", `{}`, `{"stream_id":"deleted","type":"CRY","confidence":0.9}`} {
+		msg := enqueuePending(t, rdb, raw)
+		c.handleMessage(context.Background(), msg)
+		if pending(t, rdb) != 0 {
+			t.Fatalf("unrecoverable message pending: %s", raw)
+		}
+	}
+}
+
+func TestCanceledContextDoesNotAcknowledge(t *testing.T) {
+	c, _, rdb := setupConsumer(t)
+	raw, _ := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	msg := enqueuePending(t, rdb, raw)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.handleMessage(ctx, msg)
+	if pending(t, rdb) != 1 {
+		t.Fatal("canceled work was acknowledged")
+	}
+}
+
+func TestRunRecoversPendingMessageAfterConsumerRestart(t *testing.T) {
+	c, st, rdb := setupDurableConsumer(t)
+	raw, _ := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	enqueuePending(t, rdb, raw)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); c.Run(ctx) }()
+	deadline := time.After(3 * time.Second)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for pending(t, rdb) > 0 {
+		select {
+		case <-deadline:
+			t.Fatal("startup did not recover pending")
+		case <-ticker.C:
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("consumer did not stop")
+	}
+	assertAlertCount(t, st, 1)
+}
+
+func TestMissingEventIDIsStableAcrossRedelivery(t *testing.T) {
+	c, st, _ := setupConsumer(t)
+	raw, _ := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "event_id")
+	encoded, _ := json.Marshal(fields)
+	for i := 0; i < 2; i++ {
+		if err := c.HandleRawDetection(context.Background(), string(encoded)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	detections, err := st.ListDetectionsBetween(context.Background(), 0, time.Now().Add(time.Second).UnixMilli())
+	if err != nil || len(detections) != 1 {
+		t.Fatalf("detections=%d err=%v", len(detections), err)
+	}
+	assertAlertCount(t, st, 1)
+}
+
+func TestMissingTimestampRedeliveryCannotCreateAnotherBusinessEvent(t *testing.T) {
+	c, st, rdb := setupConsumer(t)
+	raw := `{"stream_id":"cam1","type":"CRY","confidence":0.9}`
+	if err := c.HandleRawDetection(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	// The original message lacked both a stable event id and timestamp. Force a
+	// retry past its old cooldown/bucket; the business identity must stay stable.
+	cooldown := rules.CurrentAlertSettings(context.Background(), st).Rules["cry"].CooldownSeconds
+	if err := rdb.Del(context.Background(), fmt.Sprintf("rules:cooldown:cry:cam1:%d", cooldown)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE business_events SET dedup_key='previous_bucket'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HandleRawDetection(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	assertAlertCount(t, st, 1)
+}
+
+func TestSimulatedDetectionsHaveUniqueIDsWithinSameMillisecond(t *testing.T) {
+	ids := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		raw, err := BuildSimulatedDetectionJSON("cam1", "fire", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event rawDetectionPayload
+		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			t.Fatal(err)
+		}
+		if ids[event.EventID] {
+			t.Fatalf("duplicate simulated event id: %s", event.EventID)
+		}
+		ids[event.EventID] = true
+	}
+}
+
+func TestSettingsReadFailureDoesNotDropDetectionUsingLowerThreshold(t *testing.T) {
+	c, st, rdb := setupConsumer(t)
+	ctx := context.Background()
+	if err := st.PutSetting(ctx, "notifications", `{"confidence_threshold":0.3,"channels":["console"]}`); err != nil {
+		t.Fatal(err)
+	}
+	msg := enqueuePending(t, rdb, `{"event_id":"low_confidence_retry","stream_id":"cam1","type":"CRY","confidence":0.4}`)
+	if _, err := st.DB().Exec(`ALTER TABLE settings RENAME TO settings_unavailable`); err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(ctx, msg)
+	if pending(t, rdb) != 1 {
+		t.Fatal("settings read failure caused detection to be dropped")
+	}
+	if _, err := st.DB().Exec(`ALTER TABLE settings_unavailable RENAME TO settings`); err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(ctx, msg)
+	if pending(t, rdb) != 0 {
+		t.Fatal("successful settings retry was not acknowledged")
+	}
+	assertAlertCount(t, st, 1)
+}

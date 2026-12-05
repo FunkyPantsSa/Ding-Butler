@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mi-butler.local/schema/media_ref.json",
+  "title": "MediaRef",
+  "type": "object",
+  "required": ["ref_id", "stream_id", "kind", "path", "created_at"],
+  "properties": {
+    "ref_id": { "type": "string", "minLength": 1 },
+    "business_event_id": { "type": "string" },
+    "stream_id": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "enum": ["snapshot", "clip", "segment"] },
+    "path": { "type": "string", "minLength": 1 },
+    "start_pts": { "type": "integer" },
+    "end_pts": { "type": "integer" },
+    "start_wall_ms": { "type": "integer" },
+    "end_wall_ms": { "type": "integer" },
+    "expires_at": { "type": "integer" },
+    "created_at": { "type": "integer" }
+  }
+}

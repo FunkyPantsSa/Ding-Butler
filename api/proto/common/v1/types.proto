@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package common.v1;
+
+option go_package = "github.com/ding-butler/mi-butler/api/gen/go/common/v1;commonv1";
+
+message Empty {}
+
+// Normalized 0..1 bounding box
+message BBox {
+  float x = 1;
+  float y = 2;
+  float w = 3;
+  float h = 4;
+}
+
+// Unified media timestamp
+message Pts {
+  int64 value = 1;
+  string timebase = 2;
+}
+
+enum DetectionType {
+  DETECTION_TYPE_UNSPECIFIED = 0;
+  PERSON = 1;
+  PET = 2;
+  POSE = 3;
+  FIRE = 4;
+  SMOKE = 5;
+  AUDIO_ALARM = 6;
+  GLASS_BREAK = 7;
+  CRY = 8;
+  SCREAM = 9;
+  PET_VOCAL = 10;
+}
+
+message DetectionEvent {
+  string event_id = 1;
+  string session_id = 2;
+  string stream_id = 3;
+  DetectionType type = 4;
+  float confidence = 5;
+  BBox bbox = 6;
+  string track_id = 7;
+  Pts pts = 8;
+  int64 wall_time_ms = 9;
+  int32 calibration_version = 10;
+  string model_version = 11;
+  bytes payload_json = 12;
+  string snapshot_ref = 13;
+}
+
+message HealthAck {
+  string status = 1;
+  string service = 2;
+  string instance_id = 3;
+  int64 uptime_sec = 4;
+  map<string, string> details = 5;
+}

@@ -1,0 +1,125 @@
+package recorder
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "github.com/lib/pq"
+	_ "modernc.org/sqlite"
+)
+
+const segmentSchema = `CREATE TABLE IF NOT EXISTS segments (
+	segment_id TEXT PRIMARY KEY,
+	stream_id TEXT NOT NULL,
+	path TEXT NOT NULL,
+	start_pts INTEGER NOT NULL,
+	end_pts INTEGER NOT NULL,
+	start_wall_ms INTEGER NOT NULL,
+	end_wall_ms INTEGER NOT NULL,
+	codec TEXT DEFAULT 'h264',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_seg_stream_time ON segments(stream_id, start_pts);
+CREATE INDEX IF NOT EXISTS idx_seg_stream_wall_time ON segments(stream_id, start_wall_ms, end_wall_ms);`
+
+func openDatabase(opts DatabaseOptions) (*sql.DB, string, error) {
+	driver := strings.ToLower(strings.TrimSpace(opts.Driver))
+	switch driver {
+	case "", "sqlite", "sqlite3":
+		driver = "sqlite"
+	case "postgres", "postgresql", "pgsql":
+		driver = "postgres"
+	default:
+		return nil, "", fmt.Errorf("unsupported database driver")
+	}
+	dsn := opts.DatabaseURL
+	if driver == "sqlite" {
+		if opts.Path == "" {
+			return nil, "", fmt.Errorf("SQLite database path is required")
+		}
+		if opts.Path != ":memory:" {
+			if err := os.MkdirAll(filepath.Dir(opts.Path), 0o755); err != nil {
+				return nil, "", err
+			}
+		}
+		dsn = opts.Path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	} else if strings.TrimSpace(dsn) == "" {
+		return nil, "", fmt.Errorf("PostgreSQL database URL is required")
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		if driver == "postgres" {
+			err = fmt.Errorf("invalid PostgreSQL connection configuration")
+		}
+		return nil, "", err
+	}
+	if driver == "sqlite" && opts.Path == ":memory:" {
+		db.SetMaxOpenConns(1)
+	}
+	if driver == "postgres" {
+		db.SetMaxOpenConns(10)
+		db.SetMaxIdleConns(5)
+		db.SetConnMaxLifetime(30 * time.Minute)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err = db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		if driver == "postgres" {
+			err = fmt.Errorf("cannot connect to PostgreSQL; check database URL and server availability")
+		}
+		return nil, "", err
+	}
+	if driver == "postgres" {
+		var tx *sql.Tx
+		tx, err = db.BeginTx(ctx, nil)
+		if err == nil {
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(196322551)`)
+			if err == nil {
+				_, err = tx.ExecContext(ctx, strings.ReplaceAll(segmentSchema, "INTEGER", "BIGINT"))
+			}
+			if err == nil {
+				err = tx.Commit()
+			}
+		}
+	} else {
+		_, err = db.ExecContext(ctx, segmentSchema)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, "", fmt.Errorf("segment database migration failed: %w", err)
+	}
+	return db, driver, nil
+}
+
+// Recorder queries contain placeholders only outside SQL string literals.
+func (r *Recorder) bind(query string) string {
+	if r.dbDriver != "postgres" {
+		return query
+	}
+	index := 0
+	var out strings.Builder
+	for _, char := range query {
+		if char == '?' {
+			index++
+			out.WriteByte('$')
+			out.WriteString(strconv.Itoa(index))
+		} else {
+			out.WriteRune(char)
+		}
+	}
+	return out.String()
+}
+func (r *Recorder) exec(query string, args ...any) (sql.Result, error) {
+	return r.db.Exec(r.bind(query), args...)
+}
+func (r *Recorder) query(query string, args ...any) (*sql.Rows, error) {
+	return r.db.Query(r.bind(query), args...)
+}

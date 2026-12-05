@@ -1,0 +1,292 @@
+import io
+import queue
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from analyzer.detectors.pipeline import DetectorPipeline
+from analyzer.detectors.tracker import SimpleTracker
+from analyzer.models.audio import AudioListener
+from analyzer.server import AnalyzerServicer
+from analyzer.session import StreamSession
+from analyzer.pb.analyzer.v1 import analyzer_pb2
+
+
+FRAME = np.zeros((240, 320, 3), dtype=np.uint8)
+PERSON = {"bbox": [50, 50, 150, 100], "score": 0.9, "cls": 0}
+
+
+def pipeline(enabled):
+    return DetectorPipeline("/nonexistent/models", enabled=enabled)
+
+
+def process(pipe, now):
+    return pipe.process_frame(FRAME, "s1", "cam", 1, int(now * 1000), now)
+
+
+def test_pose_detection_works_with_person_events_disabled():
+    pipe = pipeline(["pose"])
+    pipe.det = lambda *_args: [PERSON]
+    events = []
+    for now in [1.0, 1.2, 1.4]:
+        events += process(pipe, now)
+    assert [event["type"] for event in events] == ["POSE"]
+    assert events[0]["payload"]["posture"] == "lie"
+
+
+@pytest.mark.parametrize("enabled,label", [("fire", "smoke"), ("smoke", "fire")])
+def test_disabled_fire_smoke_class_does_not_emit(enabled, label):
+    pipe = pipeline([enabled])
+    pipe.fire = SimpleNamespace(update=lambda *_args: {
+        "label": label, "score": 0.9, "bbox": [0, 0, 30, 30], "hits": 2,
+    })
+    assert process(pipe, 1.0) == []
+
+
+def test_tracker_does_not_revive_expired_identity_after_decode_gap():
+    tracker = SimpleTracker(min_hits=1)
+    first = tracker.update([PERSON], now=1.0)[0].tid
+    assert tracker.update([PERSON], now=10.0)[0].tid != first
+
+
+def test_temporal_state_expires_with_tracks():
+    pipe = pipeline(["person"])
+    pipe.det = lambda *_args: [PERSON]
+    process(pipe, 1.0)
+    process(pipe, 1.2)
+    assert pipe.posture.sm and pipe.mobility.seen
+    pipe.det = lambda *_args: []
+    process(pipe, 4.0)
+    assert not pipe.tracker.tracks
+    assert not pipe.posture.sm
+    assert not pipe.mobility.seen
+
+
+class DummyPublisher:
+    def __init__(self):
+        self.events = []
+
+    def publish_detection(self, event):
+        self.events.append(event)
+        return "1-0"
+
+    def release_lease(self, *_args):
+        pass
+
+
+def session():
+    return StreamSession("s1", "cam", "rtsp://fixture", 1, 5, ["person"],
+                         "/nonexistent/models", 1, DummyPublisher(), False)
+
+
+def test_camera_snapshot_excludes_synthetic_and_stale_frames():
+    sess = session()
+    sess._update_latest_jpeg(FRAME, is_synthetic=True)
+    assert sess.get_latest_jpeg() is not None
+    assert sess.get_latest_camera_jpeg() is None
+
+    sess._update_latest_jpeg(FRAME, is_synthetic=False)
+    assert sess.get_latest_camera_jpeg() is not None
+    sess._last_frame_ts -= 6
+    assert sess.get_latest_camera_jpeg() is None
+
+
+def test_inference_continues_after_one_bad_frame():
+    sess = session()
+    calls = []
+
+    def process_frame(**kwargs):
+        calls.append(kwargs["pts_ms"])
+        if len(calls) == 1:
+            raise RuntimeError("bad frame")
+        sess._stop.set()
+        return []
+
+    sess.pipeline.process_frame = process_frame
+    sess.frame_queue.put((FRAME, 1, 1.0, 0))
+    sess.frame_queue.put((FRAME, 2, 1.2, 0))
+    sess._infer_loop()
+    assert calls == [1, 2]
+    assert sess.frames_processed == 1
+
+
+def test_reset_discards_frame_that_was_decoding_before_reset():
+    sess = session()
+    sess.reset(2)
+    calls = []
+
+    def process_frame(**kwargs):
+        calls.append((kwargs["pts_ms"], kwargs["calibration_version"]))
+        sess._stop.set()
+        return []
+
+    sess.pipeline.process_frame = process_frame
+    sess.frame_queue.put((FRAME, 1, 1.0, 0))
+    sess.frame_queue.put((FRAME, 2, 1.2, 1))
+    sess._infer_loop()
+    assert calls == [(2, 2)]
+
+
+def test_reset_waits_for_inflight_inference():
+    sess = session()
+    entered = threading.Event()
+    release = threading.Event()
+    reset_started = threading.Event()
+    reset_done = threading.Event()
+
+    def process_frame(**kwargs):
+        entered.set()
+        assert release.wait(2)
+        return []
+
+    def reset_session():
+        reset_started.set()
+        sess.reset(2)
+        reset_done.set()
+
+    sess.pipeline.process_frame = process_frame
+    sess.frame_queue.put((FRAME, 1, 1.0, 0))
+    infer_thread = threading.Thread(target=sess._infer_loop)
+    reset_thread = threading.Thread(target=reset_session)
+    infer_thread.start()
+    try:
+        assert entered.wait(2)
+        reset_thread.start()
+        assert reset_started.wait(2)
+        assert not reset_done.wait(0.05)
+    finally:
+        sess._stop.set()
+        release.set()
+        infer_thread.join(2)
+        reset_thread.join(2)
+    assert reset_done.is_set()
+    assert sess.calibration_version == 2
+
+
+def test_network_capture_gets_open_timeouts_and_is_released(monkeypatch):
+    from analyzer import session as session_module
+    sess = session()
+    args = []
+    released = []
+
+    class Capture:
+        def isOpened(self):
+            sess._stop.set()
+            return False
+
+        def release(self):
+            released.append(True)
+
+    def capture(*capture_args):
+        args.append(capture_args)
+        return Capture()
+
+    monkeypatch.setattr(session_module.cv2, "VideoCapture", capture)
+    sess._decode_loop()
+    assert len(args[0]) == 3
+    assert args[0][2] == [session_module.cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000,
+                          session_module.cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000]
+    assert released == [True]
+    assert sess._cap_ref["cap"] is None
+
+
+def test_stopped_session_cannot_publish_late_detection():
+    sess = session()
+    sess.stop()
+    sess._publish_detection({"confidence": 0.9})
+    assert sess.publisher.events == []
+
+
+def test_stale_session_rpc_does_not_close_or_reset_replacement():
+    svc = AnalyzerServicer(SimpleNamespace(), DummyPublisher())
+    stopped, reset = [], []
+    svc.sessions["cam"] = SimpleNamespace(session_id="replacement", stop=lambda: stopped.append(True),
+                                           reset=lambda *_args: reset.append(True))
+    svc.CloseSession(analyzer_pb2.CloseSessionRequest(stream_id="cam", session_id="old"), None)
+    svc.ResetSession(analyzer_pb2.ResetSessionRequest(stream_id="cam", session_id="old"), None)
+    hb = svc.Heartbeat(analyzer_pb2.HeartbeatRequest(stream_id="cam", session_id="old"), None)
+    assert stopped == [] and reset == []
+    assert "cam" in svc.sessions
+    assert hb.status == "missing"
+    svc.CloseSession(analyzer_pb2.CloseSessionRequest(stream_id="cam"), None)
+    assert stopped == [True]
+
+
+def test_detection_subscription_filters_session_id():
+    svc = AnalyzerServicer(SimpleNamespace(), DummyPublisher())
+    q = queue.Queue()
+    for session_id in ["old", "current"]:
+        q.put({"session_id": session_id, "stream_id": "cam", "event_id": session_id,
+               "type": "PERSON", "confidence": 0.9})
+    unsubscribed = []
+    svc.publisher.subscribe = lambda: q
+    svc.publisher.unsubscribe = lambda subscription: unsubscribed.append(subscription)
+    context = SimpleNamespace(is_active=lambda: True)
+    detections = svc.StreamDetections(
+        analyzer_pb2.StreamDetectionsRequest(stream_id="cam", session_id="current"), context)
+    assert next(detections).session_id == "current"
+    detections.close()
+    assert unsubscribed == [q]
+
+
+def test_audio_reconnect_reaps_previous_ffmpeg_process(monkeypatch):
+    from analyzer.models import audio
+    listener = AudioListener("fixture", SimpleNamespace(), lambda _event: None)
+    calls = []
+
+    class Process:
+        stdout = io.BytesIO(b"")
+
+        def kill(self):
+            calls.append("kill")
+
+        def wait(self, timeout):
+            calls.append("wait")
+            listener._stop_event.set()
+
+    monkeypatch.setattr(audio.subprocess, "Popen", lambda *_args, **_kwargs: Process())
+    listener.run()
+    assert calls == ["kill", "wait"]
+    assert listener.proc is None
+    assert Process.stdout.closed
+
+
+def test_audio_thread_can_be_joined_after_stop():
+    listener = AudioListener("fixture", SimpleNamespace(), lambda _event: None)
+    listener.stop()
+    listener.start()
+    listener.join(timeout=2)
+    assert not listener.is_alive()
+
+
+def test_explicit_empty_detectors_survive_protobuf_defaults():
+    from analyzer.server import enabled_detectors_from_request
+    disabled = analyzer_pb2.OpenSessionRequest(detector_config_json=b'{"enabled_detectors":[]}')
+    assert enabled_detectors_from_request(disabled) == []
+    omitted = analyzer_pb2.OpenSessionRequest()
+    assert "person" in enabled_detectors_from_request(omitted)
+    explicit = analyzer_pb2.OpenSessionRequest(enabled_detectors=["pose"])
+    assert enabled_detectors_from_request(explicit) == ["pose"]
+
+
+def test_explicit_empty_detectors_emit_no_real_or_mock_events(monkeypatch):
+    from analyzer.models.person_pet import YoloOnnx
+
+    def unexpected_load(*_args, **_kwargs):
+        raise AssertionError("Disabled detectors must not load models")
+
+    monkeypatch.setattr(YoloOnnx, "try_load", unexpected_load)
+    pipe = pipeline([])
+    assert pipe.enabled == set()
+    assert process(pipe, 1.0) == []
+    sess = StreamSession("s1", "cam", "mock://fixture", 1, 5, [],
+                         "/nonexistent/models", 1, DummyPublisher())
+    sess._infer_frame(FRAME, 1000, 1.0)
+    assert sess.frames_processed == 1
+    assert sess.publisher.events == []

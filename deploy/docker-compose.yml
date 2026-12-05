@@ -1,0 +1,131 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  media:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.media
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      MEDIA_HTTP_ADDR: 0.0.0.0:8091
+      MEDIA_GRPC_ADDR: 0.0.0.0:9091
+      MEDIA_DB_DRIVER: ${MEDIA_DB_DRIVER:-sqlite}
+      MEDIA_DB_PATH: /data/mibutler.db
+      MEDIA_DATABASE_URL: ${MEDIA_DATABASE_URL:-}
+      MEDIA_RECORD_DIR: /data/segments
+      MEDIA_SNAPSHOT_DIR: /data/snapshots
+      MEDIA_CLIP_DIR: /data/clips
+      MEDIA_PUBLIC_BASE: ${MEDIA_PUBLIC_BASE:-http://127.0.0.1:8091}
+      MEDIA_ANALYZER_HTTP: http://analyzer:8092
+      MEDIA_ADVERTISED_RTSP_BASE: rtsp://media:8554
+      MEDIA_GO2RTC_BIN: /usr/local/bin/go2rtc
+      MEDIA_GO2RTC_API: 127.0.0.1:1984
+      MEDIA_INTERNAL_RTSP: :8554
+      MEDIA_WEBRTC_ADDR: :8555
+      MEDIA_FFMPEG_BIN: /usr/bin/ffmpeg
+      MEDIA_SIGN_SECRET: ${MEDIA_SIGN_SECRET:?Run python3 scripts/init_env.py then use --env-file .env}
+      MEDIA_LIVE_TOKEN_SECRET: ${MEDIA_LIVE_TOKEN_SECRET:?Run python3 scripts/init_env.py then use --env-file .env}
+      MEDIA_MI_CREDS_KEY: ${MEDIA_MI_CREDS_KEY:-}
+      MEDIA_MI_CREDS_PATH: /data/mi_creds.json
+    ports:
+      - "${BUTLER_BIND_HOST:-127.0.0.1}:8091:8091"
+      - "${BUTLER_BIND_HOST:-127.0.0.1}:8555:8555/tcp"
+      - "${BUTLER_BIND_HOST:-127.0.0.1}:8555:8555/udp"
+    volumes:
+      - butler_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8091/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  analyzer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.analyzer
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      ANALYZER_HTTP_ADDR: 0.0.0.0:8092
+      ANALYZER_GRPC_ADDR: 0.0.0.0:9092
+      ANALYZER_REDIS_ADDR: redis:6379
+      ANALYZER_REDIS_PASSWORD: ""
+      ANALYZER_REDIS_DB: "0"
+      ANALYZER_MODEL_DIR: /models
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ../models:/models
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8092/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  bff:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.bff
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      BFF_HTTP_ADDR: 0.0.0.0:8080
+      BFF_DB_DRIVER: ${BFF_DB_DRIVER:-sqlite}
+      BFF_DB_PATH: /data/mibutler.db
+      BFF_DATABASE_URL: ${BFF_DATABASE_URL:-}
+      BFF_REDIS_ADDR: redis:6379
+      BFF_REDIS_PASSWORD: ""
+      BFF_REDIS_DB: "0"
+      BFF_EMBEDDED_REDIS: "false"
+      BFF_MEDIA_GRPC: media:9091
+      BFF_MEDIA_PUBLIC_BASE: ${BFF_MEDIA_PUBLIC_BASE:-auto}
+      BFF_MEDIA_INTERNAL_BASE: http://media:8091
+      BFF_ANALYZER_GRPC: analyzer:9092
+      BFF_ANALYZER_HTTP: http://analyzer:8092
+      BFF_WEB_DIST: ""
+      BFF_MEDIA_SIGN_SECRET: ${BFF_MEDIA_SIGN_SECRET:?Run python3 scripts/init_env.py then use --env-file .env}
+      BFF_LIVE_TOKEN_SECRET: ${BFF_LIVE_TOKEN_SECRET:?Run python3 scripts/init_env.py then use --env-file .env}
+      BFF_SESSION_SECRET: ${BFF_SESSION_SECRET:?Run python3 scripts/init_env.py then use --env-file .env}
+      BFF_ADMIN_USER: ${BFF_ADMIN_USER:-admin}
+    depends_on:
+      redis:
+        condition: service_healthy
+      media:
+        condition: service_healthy
+      analyzer:
+        condition: service_healthy
+    volumes:
+      - butler_data:/data
+    ports:
+      - "${BUTLER_BIND_HOST:-127.0.0.1}:8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+    depends_on:
+      bff:
+        condition: service_healthy
+    ports:
+      - "${BUTLER_BIND_HOST:-127.0.0.1}:80:80"
+
+volumes:
+  butler_data:
