@@ -52,6 +52,7 @@
 **/*.7z
 **/*.log
 **/logs
+**/.gocache
 bin
 dist
 web/dist

@@ -16,7 +16,7 @@ import (
 
 type databasePreviewKey struct {
 	scope  string
-	days   int
+	hours  int
 	before int64
 }
 
@@ -49,13 +49,13 @@ func (p *databasePreviewRegistry) register(preview *store.CleanupPreview) {
 		}
 		delete(p.issued, oldestKey)
 	}
-	p.issued[databasePreviewKey{preview.Scope, preview.RetainDays, preview.BeforeMS}] = now
+	p.issued[databasePreviewKey{preview.Scope, preview.RetainHours, preview.BeforeMS}] = now
 }
 
 func (p *databasePreviewRegistry) consume(request store.CleanupRequest) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key := databasePreviewKey{request.Scope, request.RetainDays, request.BeforeMS}
+	key := databasePreviewKey{request.Scope, request.RetainHours, request.BeforeMS}
 	issued, ok := p.issued[key]
 	if !request.Confirm || !ok || time.Since(issued) > 15*time.Minute {
 		return false
@@ -141,7 +141,7 @@ func (h *Handler) handleDatabaseCleanup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !h.databasePreviews.consume(request) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "confirm is required; preview this scope and retain_days again before cleanup"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "confirm is required; preview this scope and retain_hours again before cleanup"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)

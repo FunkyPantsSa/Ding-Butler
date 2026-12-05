@@ -21,6 +21,10 @@ type databaseTable struct {
 }
 
 var databaseTables = []databaseTable{
+	{"alert_rules", "告警规则", "内置与自定义规则的当前修订；完整定义通过规则管理接口读取。配置受到清理保护。", "updated_at", "updated_at DESC, id ASC", []string{"id", "name", "enabled", "schema_version", "revision", "builtin_key", "created_at", "updated_at", "deleted_at"}},
+	{"alert_rule_revisions", "规则修订", "保留规则变更审计与历史版本；定义内容通过规则接口管理，历史受到清理保护。", "changed_at", "changed_at DESC, rule_id ASC, revision DESC", []string{"rule_id", "revision", "changed_at", "change_source"}},
+	{"rule_runtime_state", "规则临时状态", "区域访问、确认、窗口与冷却的临时进度；过期状态由后台清理。内容隐藏。", "expires_at", "expires_at ASC, state_key ASC", []string{"expires_at"}},
+	{"rule_matches", "待物化告警", "与状态变化在同一事务保存的确认结果；待处理结果受到清理保护，完成记录保留七天。", "created_at", "created_at DESC, id ASC", []string{"id", "rule_id", "stream_id", "detection_event_id", "occurred_at", "created_at", "completed_at"}},
 	{"detection_events", "原始检测", "每个检测结果均会写入，用于检测框和历史回放；高频采样会持续增加记录。原始 payload 已隐藏。", "wall_time_ms", "wall_time_ms DESC, event_id DESC", []string{"event_id", "session_id", "stream_id", "type", "confidence", "bbox_json", "track_id", "pts", "wall_time_ms", "calibration_version", "model_version", "created_at"}},
 	{"business_events", "业务告警", "由检测结果触发的告警与处理状态；自动清理保留这些记录。", "occurred_at", "occurred_at DESC, id DESC", []string{"id", "stream_id", "event_type", "severity", "status", "occurred_at", "created_at"}},
 	{"notification_outbox", "通知队列", "通知投递状态、重试次数；通知正文和错误内容已隐藏。", "created_at", "created_at DESC, id DESC", []string{"id", "business_event_id", "channel", "status", "attempts", "next_attempt_at", "created_at"}},
@@ -164,17 +168,17 @@ func (s *Store) BrowseDatabase(ctx context.Context, name string, page, pageSize 
 }
 
 type CleanupRequest struct {
-	Scope      string `json:"scope"`
-	RetainDays int    `json:"retain_days"`
-	BeforeMS   int64  `json:"before_ms,omitempty"`
-	Confirm    bool   `json:"confirm,omitempty"`
+	Scope       string `json:"scope"`
+	RetainHours int    `json:"retain_hours"`
+	BeforeMS    int64  `json:"before_ms,omitempty"`
+	Confirm     bool   `json:"confirm,omitempty"`
 }
 
 type CleanupPreview struct {
-	Scope      string           `json:"scope"`
-	RetainDays int              `json:"retain_days"`
-	BeforeMS   int64            `json:"before_ms"`
-	Counts     map[string]int64 `json:"counts"`
+	Scope       string           `json:"scope"`
+	RetainHours int              `json:"retain_hours"`
+	BeforeMS    int64            `json:"before_ms"`
+	Counts      map[string]int64 `json:"counts"`
 }
 
 type cleanupOperation struct {
@@ -182,12 +186,30 @@ type cleanupOperation struct {
 	args         []any
 }
 
+// A snapshot may have been promoted to a calibration base map while retaining
+// its original kind/path. Legacy calibrations also stored a URL or direct path.
+// Keep these references (and any owning alert) so later object GC cannot break
+// saved calibration images. Aliases are internal constants, never user input.
+func protectedMediaReference(alias string) string {
+	return fmt.Sprintf(`(%[1]s.kind = 'calibration'
+		OR EXISTS (SELECT 1 FROM calibrations c WHERE c.snapshot_ref = %[1]s.ref_id
+			OR c.snapshot_ref = '/api/media/' || %[1]s.ref_id
+			OR (COALESCE(%[1]s.path, '') <> '' AND c.snapshot_ref = %[1]s.path))
+		OR EXISTS (SELECT 1 FROM segments g WHERE g.path = %[1]s.path))`, alias)
+}
+
+func expiredTemporaryMediaReferences() string {
+	return `created_at < ? AND COALESCE(business_event_id, '') = ''
+		AND (expires_at > 0 AND expires_at < ?)
+		AND NOT ` + protectedMediaReference("media_refs")
+}
+
 func validateCleanupRequest(request CleanupRequest) error {
 	if request.Scope != "detections" && request.Scope != "history" {
 		return fmt.Errorf("%w: scope must be detections or history", ErrCleanupRequest)
 	}
-	if request.RetainDays < 1 || request.RetainDays > 3650 {
-		return fmt.Errorf("%w: retain_days must be 1..3650", ErrCleanupRequest)
+	if request.RetainHours < 1 || request.RetainHours > 3650*24 {
+		return fmt.Errorf("%w: retain_hours must be 1..87600", ErrCleanupRequest)
 	}
 	return nil
 }
@@ -202,11 +224,9 @@ func cleanupOperations(scope string, beforeMS, nowMS int64) []cleanupOperation {
 	targetEvents := `SELECT b.id FROM business_events b
 		WHERE b.occurred_at < ? AND b.status IN ('acked', 'confirmed', 'false_positive')
 		AND NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.business_event_id = b.id AND n.status IN ('pending', 'failed'))
-		AND NOT EXISTS (SELECT 1 FROM event_clip_jobs j WHERE j.business_event_id = b.id AND j.status = 'pending')`
-	oldTemporaryRefs := `created_at < ? AND COALESCE(business_event_id, '') = '' AND kind <> 'calibration'
-		AND (expires_at > 0 AND expires_at < ?)
-		AND NOT EXISTS (SELECT 1 FROM calibrations c WHERE c.snapshot_ref = media_refs.ref_id)
-		AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.path = media_refs.path)`
+		AND NOT EXISTS (SELECT 1 FROM event_clip_jobs j WHERE j.business_event_id = b.id AND j.status = 'pending')
+		AND NOT EXISTS (SELECT 1 FROM media_refs m WHERE m.business_event_id = b.id AND ` + protectedMediaReference("m") + `)`
+	oldTemporaryRefs := expiredTemporaryMediaReferences()
 	return append(ops,
 		cleanupOperation{"media_refs", "business_event_id IN (" + targetEvents + ") OR (" + oldTemporaryRefs + ")", []any{beforeMS, beforeMS, nowMS}},
 		cleanupOperation{"false_positive_feedback", "business_event_id IN (" + targetEvents + ")", []any{beforeMS}},
@@ -221,8 +241,8 @@ func (s *Store) PreviewDatabaseCleanup(ctx context.Context, request CleanupReque
 		return nil, err
 	}
 	now := time.Now()
-	result := &CleanupPreview{Scope: request.Scope, RetainDays: request.RetainDays,
-		BeforeMS: now.Add(-time.Duration(request.RetainDays) * 24 * time.Hour).UnixMilli(), Counts: map[string]int64{}}
+	result := &CleanupPreview{Scope: request.Scope, RetainHours: request.RetainHours,
+		BeforeMS: now.Add(-time.Duration(request.RetainHours) * time.Hour).UnixMilli(), Counts: map[string]int64{}}
 	for _, op := range cleanupOperations(request.Scope, result.BeforeMS, now.UnixMilli()) {
 		var count int64
 		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+op.table+" WHERE "+op.where, op.args...).Scan(&count); err != nil {
@@ -238,11 +258,11 @@ func (s *Store) CleanupDatabase(ctx context.Context, request CleanupRequest) (ma
 		return nil, err
 	}
 	now := time.Now()
-	latestCutoff := now.Add(-time.Duration(request.RetainDays) * 24 * time.Hour).UnixMilli()
+	latestCutoff := now.Add(-time.Duration(request.RetainHours) * time.Hour).UnixMilli()
 	if !request.Confirm || request.BeforeMS <= 0 || request.BeforeMS > latestCutoff || request.BeforeMS < latestCutoff-(15*time.Minute).Milliseconds() {
 		return nil, fmt.Errorf("%w: confirm is required and before_ms must be from a preview made within the last 15 minutes", ErrCleanupRequest)
 	}
-	previewedAt := request.BeforeMS + (time.Duration(request.RetainDays) * 24 * time.Hour).Milliseconds()
+	previewedAt := request.BeforeMS + (time.Duration(request.RetainHours) * time.Hour).Milliseconds()
 	return s.runCleanupOperations(ctx, cleanupOperations(request.Scope, request.BeforeMS, previewedAt))
 }
 
@@ -276,9 +296,6 @@ func (s *Store) PurgeRetentionData(ctx context.Context, beforeMS int64) (map[str
 	return s.runCleanupOperations(ctx, []cleanupOperation{
 		{"detection_events", "wall_time_ms < ?", []any{beforeMS}},
 		{"notification_outbox", "created_at < ? AND status = 'sent'", []any{beforeMS}},
-		{"media_refs", `created_at < ? AND COALESCE(business_event_id, '') = '' AND kind <> 'calibration'
-			AND (expires_at > 0 AND expires_at < ?)
-			AND NOT EXISTS (SELECT 1 FROM calibrations c WHERE c.snapshot_ref = media_refs.ref_id)
-			AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.path = media_refs.path)`, []any{beforeMS, time.Now().UnixMilli()}},
+		{"media_refs", expiredTemporaryMediaReferences(), []any{beforeMS, time.Now().UnixMilli()}},
 	})
 }

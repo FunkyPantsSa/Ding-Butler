@@ -1,28 +1,125 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
 	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+func TestClipArchiveLogsFailureContextWithoutUpstreamSecrets(t *testing.T) {
+	c, st, _ := setupConsumer(t)
+	c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+		return nil, status.Error(codes.Unavailable, "https://test-private-user:test-private-password@example.test/clip?token=test-private-token")
+	}}
+	ctx := context.Background()
+	if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "private_archive_error"}, "det_private_archive", 1234, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	job, err := st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(100*time.Second).UnixMilli())
+	if err != nil || job == nil {
+		t.Fatalf("claim job: job=%v err=%v", job, err)
+	}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
+	c.archiveClip(ctx, job)
+	for _, field := range []string{`stream_id="cam1"`, "attempt=1", "code=Unavailable", "retry_ms=", "elapsed_ms="} {
+		if !strings.Contains(output.String(), field) {
+			t.Errorf("missing %s in log %s", field, output.String())
+		}
+	}
+	for _, secret := range []string{"test-private-user", "test-private-password", "test-private-token", "example.test"} {
+		if strings.Contains(output.String(), secret) {
+			t.Fatalf("archive log exposed upstream secret: %s", output.String())
+		}
+	}
+}
 
 type archiveMediaClient struct {
 	mediav1.MediaServiceClient
-	export func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error)
+	export   func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error)
+	snapshot func(context.Context, *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error)
 }
 
-func (m *archiveMediaClient) GetSnapshot(context.Context, *mediav1.GetSnapshotRequest, ...grpc.CallOption) (*mediav1.SnapshotAck, error) {
+func (m *archiveMediaClient) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotRequest, _ ...grpc.CallOption) (*mediav1.SnapshotAck, error) {
+	if m.snapshot != nil {
+		return m.snapshot(ctx, req)
+	}
 	return &mediav1.SnapshotAck{Path: "images/events/cam1/snapshot.jpg"}, nil
 }
 
 func (m *archiveMediaClient) ExportClip(ctx context.Context, req *mediav1.ExportClipRequest, _ ...grpc.CallOption) (*mediav1.ClipAck, error) {
 	return m.export(ctx, req)
+}
+
+func TestSlowSnapshotCannotRegressArchivedClipOrDuplicateNotifications(t *testing.T) {
+	c, st, _ := setupDurableConsumer(t)
+	ctx := context.Background()
+	snapshotStarted := make(chan struct{})
+	finishSnapshot := make(chan struct{})
+	c.mediaClient = &archiveMediaClient{
+		snapshot: func(ctx context.Context, _ *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
+			close(snapshotStarted)
+			select {
+			case <-finishSnapshot:
+				return &mediav1.SnapshotAck{Path: "images/events/cam1/snapshot.jpg"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+			return &mediav1.ClipAck{Path: "videos/clips/cam1/clip.mp4"}, nil
+		},
+	}
+	ch := c.sse.Subscribe()
+	defer c.sse.Unsubscribe(ch)
+	materialized := make(chan error, 1)
+	go func() {
+		materialized <- c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "slow_snapshot"}, "det_slow_snapshot", 1234, time.Now().Add(-time.Minute).UnixMilli())
+	}()
+	select {
+	case <-snapshotStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("snapshot did not start after event persistence")
+	}
+	now := time.Now()
+	job, err := st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(100*time.Second).UnixMilli())
+	if err != nil || job == nil {
+		t.Fatalf("claim while snapshot is in flight: job=%v err=%v", job, err)
+	}
+	if err := st.UpdateBusinessEventStatus(ctx, job.BusinessEventID, "acked"); err != nil {
+		t.Fatal(err)
+	}
+	c.archiveClip(ctx, job)
+	close(finishSnapshot)
+	if err := <-materialized; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case rec := <-ch:
+			var event SSEMessage
+			if err := json.Unmarshal(rec.Raw, &event); err != nil || event.ClipStatus != "ready" || event.Status != "acked" {
+				t.Fatalf("concurrent publication regressed current state: %s err=%v", rec.Raw, err)
+			}
+		default:
+			t.Fatal("missing archive or materialization update")
+		}
+	}
+	assertAlertCount(t, st, 1)
 }
 
 func TestClipArchiveIsDurableIndependentOfDetectionRequestAndUsesWallTime(t *testing.T) {
@@ -127,6 +224,79 @@ func TestClipArchiveRetriesAreBoundedAndExposeFailure(t *testing.T) {
 	events, err := st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 10)
 	if err != nil || len(events) != 1 || events[0].ClipStatus != "failed" || events[0].ClipURL != "" {
 		t.Fatalf("failed archive state: events=%+v err=%v", events, err)
+	}
+}
+
+func TestClipArchiveUnavailableRecordingFailsImmediatelyAndBroadcasts(t *testing.T) {
+	c, st, _ := setupConsumer(t)
+	calls := 0
+	c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+		calls++
+		return nil, status.Error(codes.FailedPrecondition, "recordings do not cover the requested event window")
+	}}
+	ctx := context.Background()
+	occurredAt := time.Now().Add(-4 * time.Minute).UnixMilli()
+	if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "missing_recording"}, "det_missing_recording", 1234, occurredAt); err != nil {
+		t.Fatal(err)
+	}
+	ch := c.sse.Subscribe()
+	defer c.sse.Unsubscribe(ch)
+	now := time.Now()
+	job, err := st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(100*time.Second).UnixMilli())
+	if err != nil || job == nil {
+		t.Fatalf("claim job: job=%+v err=%v", job, err)
+	}
+	c.archiveClip(ctx, job)
+	if next, err := st.ClaimClipJob(ctx, now.Add(2*time.Hour).UnixMilli(), now.Add(3*time.Hour).UnixMilli()); err != nil || next != nil || calls != 1 {
+		t.Fatalf("unavailable recording retried: job=%+v calls=%d err=%v", next, calls, err)
+	}
+	var attempts int
+	if err := st.DB().QueryRow(`SELECT attempts FROM event_clip_jobs WHERE business_event_id = ?`, job.BusinessEventID).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("actual attempt count lost: attempts=%d err=%v", attempts, err)
+	}
+	event, err := st.GetBusinessEvent(ctx, job.BusinessEventID)
+	if err != nil || event.ClipStatus != "failed" || event.ClipURL != "" || event.OccurredAt != occurredAt {
+		t.Fatalf("historical event lost failed clip state: event=%+v err=%v", event, err)
+	}
+	select {
+	case msg := <-ch:
+		var update SSEMessage
+		if err := json.Unmarshal(msg.Raw, &update); err != nil {
+			t.Fatal(err)
+		}
+		if update.ID != job.BusinessEventID || update.ClipStatus != "failed" {
+			t.Fatalf("incorrect terminal update: %+v", update)
+		}
+	default:
+		t.Fatal("permanent clip failure was not broadcast immediately")
+	}
+}
+
+func TestClipArchiveOtherRPCErrorsRemainRetryable(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unknown, codes.Unavailable, codes.DeadlineExceeded, codes.NotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			c, st, _ := setupConsumer(t)
+			c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+				return nil, status.Error(code, "temporary export failure")
+			}}
+			ctx := context.Background()
+			if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "cry", Severity: "high", DedupKey: "retry_rpc"}, "det_retry_rpc", 1234, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			job, err := st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(100*time.Second).UnixMilli())
+			if err != nil || job == nil {
+				t.Fatalf("claim job: job=%+v err=%v", job, err)
+			}
+			c.archiveClip(ctx, job)
+			event, err := st.GetBusinessEvent(ctx, job.BusinessEventID)
+			if err != nil || event.ClipStatus != "pending" {
+				t.Fatalf("temporary error marked terminal: event=%+v err=%v", event, err)
+			}
+			if next, err := st.ClaimClipJob(ctx, now.Add(time.Hour).UnixMilli(), now.Add(2*time.Hour).UnixMilli()); err != nil || next == nil || next.Attempts != 2 {
+				t.Fatalf("temporary error was not retried: job=%+v err=%v", next, err)
+			}
+		})
 	}
 }
 

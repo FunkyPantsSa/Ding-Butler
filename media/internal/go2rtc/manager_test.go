@@ -3,6 +3,7 @@ package go2rtc
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,9 +22,81 @@ func TestReloadPreservesSourceQueryAndCredentials(t *testing.T) {
 	}))
 	defer srv.Close()
 	m := NewManager("", strings.TrimPrefix(srv.URL, "http://"), ":8554", ":8555", "", true)
-	m.reloadStreamAPI("cam1", source)
+	if err := m.reloadStreamAPI("cam1", source); err != nil {
+		t.Fatal(err)
+	}
 	if !called {
 		t.Fatal("go2rtc API was not called")
+	}
+}
+
+func TestPreferTCPForXiaomiUnlessTransportWasSet(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{
+			name:   "CS2 defaults to TCP",
+			source: "xiaomi://test-user:test-pass@camera?vendor=cs2&did=1",
+			want:   "tcp",
+		},
+		{
+			name:   "model routed to MISS defaults to TCP",
+			source: "xiaomi://test-user:test-pass@camera?did=1&model=camera",
+			want:   "tcp",
+		},
+		{
+			name:   "explicit UDP is preserved",
+			source: "xiaomi://test-user:test-pass@camera?vendor=cs2&transport=udp",
+			want:   "udp",
+		},
+		{
+			name:   "other source is untouched",
+			source: "rtsp://camera/live",
+			want:   "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := preferTCPForXiaomi(tt.source)
+			if tt.want == "" {
+				if got != tt.source {
+					t.Fatalf("unexpected source rewrite")
+				}
+				return
+			}
+			u, err := url.Parse(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := u.Query().Get("transport"); got != tt.want {
+				t.Fatalf("transport=%q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEmptyRelayConfigurationAvoidsGo2RTC110YAMLPatchBug(t *testing.T) {
+	for _, source := range []string{"", "mock://camera", "file:///tmp/camera.mp4"} {
+		t.Run(source, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "go2rtc.yaml")
+			m := NewManager("", ":1984", ":8554", ":8555", path, true)
+			if source != "" {
+				if _, err := m.UpsertStream("cam1", source); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := m.writeConfig(); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "streams: {}") {
+				t.Fatal("empty relay map prevents go2rtc 1.10.0 from saving its first API stream")
+			}
+		})
 	}
 }
 

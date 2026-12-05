@@ -126,3 +126,46 @@ func TestMiCredentialsEncryptionKeyConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestInternalServiceCredentialsAndListeners(t *testing.T) {
+	const shared = "test-shared-secret-0123456789abcdef"
+	for _, key := range []string{"MEDIA_GRPC_ADDR", "MEDIA_HTTP_ADDR", "MEDIA_GO2RTC_API", "MEDIA_INTERNAL_RTSP", "MEDIA_WEBRTC_ADDR", "MEDIA_SERVICE_TOKEN", "MEDIA_ANALYZER_SERVICE_TOKEN", "ANALYZER_SERVICE_TOKEN"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("MEDIA_SIGN_SECRET", shared)
+	t.Setenv("BFF_SESSION_SECRET", shared)
+	cfg := Load()
+	if cfg.MediaServiceTokenValue() != "f7168c740a02c277bca5b1758e4c15849a3ec8fdd5797d52469e6b3e86504249" || cfg.AnalyzerServiceToken != "ca43e1b8828bfbb56aa7659d67b88c24103af653045369367648d99309f5d5cf" {
+		t.Fatal("service token derivation is incompatible with BFF/Analyzer")
+	}
+	if cfg.GRPCAddr != "127.0.0.1:9091" || cfg.HTTPAddr != "127.0.0.1:8091" || cfg.Go2RTCAPI != "127.0.0.1:1984" || cfg.InternalRTSPAddr != "127.0.0.1:8554" || cfg.WebRTCAddr != "127.0.0.1:8555" {
+		t.Fatal("internal listeners must default to loopback")
+	}
+	if len(cfg.MediaServiceTokenValue()) != 64 || len(cfg.AnalyzerServiceToken) != 64 || cfg.MediaServiceTokenValue() == cfg.AnalyzerServiceToken || cfg.MediaServiceTokenValue() == shared {
+		t.Fatal("service tokens were not independently derived")
+	}
+	if (Config{}).MediaServiceTokenValue() != "" {
+		t.Fatal("missing signing key derived a usable service credential")
+	}
+	t.Setenv("MEDIA_SERVICE_TOKEN", "explicit-media-token-0123456789abcdef")
+	t.Setenv("ANALYZER_SERVICE_TOKEN", "explicit-analyzer-token-0123456789abcdef")
+	cfg = Load()
+	if cfg.MediaServiceTokenValue() != "explicit-media-token-0123456789abcdef" || cfg.AnalyzerServiceToken != "explicit-analyzer-token-0123456789abcdef" {
+		t.Fatal("explicit credentials were not loaded")
+	}
+	t.Setenv("MEDIA_ANALYZER_SERVICE_TOKEN", "media-analyzer-override-0123456789abcdef")
+	if Load().AnalyzerServiceToken != "media-analyzer-override-0123456789abcdef" {
+		t.Fatal("media-specific analyzer credential override was ignored")
+	}
+	for _, field := range []string{"media", "analyzer"} {
+		invalid := validTestConfig()
+		if field == "media" {
+			invalid.ServiceToken = "weak"
+		} else {
+			invalid.AnalyzerServiceToken = "weak"
+		}
+		if err := invalid.Validate(); err == nil {
+			t.Fatal("weak service token accepted")
+		}
+	}
+}

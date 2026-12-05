@@ -1,0 +1,75 @@
+package httpapi
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+
+	"github.com/ding-butler/mi-butler/bff/internal/store"
+)
+
+func eventTimeRange(q url.Values) (int64, int64, error) {
+	var from, to int64
+	for key, target := range map[string]*int64{"from": &from, "to": &to} {
+		if !q.Has(key) {
+			continue
+		}
+		value, err := strconv.ParseInt(q.Get(key), 10, 64)
+		if err != nil || value < 0 {
+			return 0, 0, fmt.Errorf("%s must be a nonnegative Unix millisecond timestamp", key)
+		}
+		*target = value
+	}
+	if from > 0 && to > 0 && from > to {
+		return 0, 0, fmt.Errorf("from must not exceed to")
+	}
+	return from, to, nil
+}
+
+func (h *Handler) handleListEventPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, to, err := eventTimeRange(q)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	page, pageSize := 1, 20
+	for key, target := range map[string]*int{"page": &page, "page_size": &pageSize} {
+		if !q.Has(key) {
+			continue
+		}
+		value, err := strconv.Atoi(q.Get(key))
+		if err != nil || value < 1 || (key == "page_size" && value > 100) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": store.ErrEventPagination.Error()})
+			return
+		}
+		*target = value
+	}
+	result, err := h.st.ListBusinessEventPage(r.Context(), q.Get("stream_id"), q.Get("type"), from, to, page, pageSize)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrEventPagination) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleEventStats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, to, err := eventTimeRange(q)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	result, err := h.st.BusinessEventStatistics(r.Context(), q.Get("stream_id"), q.Get("type"), from, to)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}

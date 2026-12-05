@@ -29,14 +29,16 @@ type Store struct {
 }
 
 type Stream struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	MiDeviceID      string `json:"mi_device_id"`
-	InternalRTSPURL string `json:"internal_rtsp_url"`
-	Mode            string `json:"mode"`
-	Enabled         bool   `json:"enabled"`
-	CreatedAt       int64  `json:"created_at"`
-	UpdatedAt       int64  `json:"updated_at"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	MiDeviceID         string `json:"mi_device_id"`
+	InternalRTSPURL    string `json:"internal_rtsp_url"`
+	AnalysisResolution string `json:"analysis_resolution"`
+	AnalysisFPS        int    `json:"analysis_fps"`
+	Mode               string `json:"mode"`
+	Enabled            bool   `json:"enabled"`
+	CreatedAt          int64  `json:"created_at"`
+	UpdatedAt          int64  `json:"updated_at"`
 }
 
 type Calibration struct {
@@ -69,24 +71,28 @@ type DetectionEventRow struct {
 }
 
 type BusinessEvent struct {
-	ID                string   `json:"id"`
-	StreamID          string   `json:"stream_id"`
-	EventType         string   `json:"event_type"`
-	Severity          string   `json:"severity"`
-	DedupKey          string   `json:"dedup_key"`
-	DetectionEventIDs []string `json:"detection_event_ids"`
-	Summary           string   `json:"summary"`
-	Status            string   `json:"status"`
-	SnapshotURL       string   `json:"snapshot_url,omitempty"`
-	ClipURL           string   `json:"clip_url,omitempty"`
-	ClipMIMEType      string   `json:"clip_mime_type,omitempty"`
-	ClipStatus        string   `json:"clip_status,omitempty"`
-	ClipStartWallMS   int64    `json:"clip_start_wall_ms,omitempty"`
-	ClipEndWallMS     int64    `json:"clip_end_wall_ms,omitempty"`
-	BBox              *BBox    `json:"bbox,omitempty"`
-	BBoxType          string   `json:"bbox_type,omitempty"`
-	OccurredAt        int64    `json:"occurred_at"`
-	CreatedAt         int64    `json:"created_at"`
+	ID                string         `json:"id"`
+	StreamID          string         `json:"stream_id"`
+	EventType         string         `json:"event_type"`
+	Severity          string         `json:"severity"`
+	DedupKey          string         `json:"dedup_key"`
+	DetectionEventIDs []string       `json:"detection_event_ids"`
+	Summary           string         `json:"summary"`
+	Status            string         `json:"status"`
+	SnapshotURL       string         `json:"snapshot_url,omitempty"`
+	ClipURL           string         `json:"clip_url,omitempty"`
+	ClipMIMEType      string         `json:"clip_mime_type,omitempty"`
+	ClipStatus        string         `json:"clip_status,omitempty"`
+	ClipStartWallMS   int64          `json:"clip_start_wall_ms,omitempty"`
+	ClipEndWallMS     int64          `json:"clip_end_wall_ms,omitempty"`
+	BBox              *BBox          `json:"bbox,omitempty"`
+	BBoxType          string         `json:"bbox_type,omitempty"`
+	OccurredAt        int64          `json:"occurred_at"`
+	CreatedAt         int64          `json:"created_at"`
+	RuleID            string         `json:"rule_id,omitempty"`
+	RuleName          string         `json:"rule_name,omitempty"`
+	RuleVersion       int            `json:"rule_version,omitempty"`
+	TriggerEvidence   map[string]any `json:"trigger_evidence,omitempty"`
 }
 
 type MediaRef struct {
@@ -184,7 +190,7 @@ func OpenWithOptions(opts Options, migrationSQL string) (*Store, error) {
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		if driver == "postgres" {
-			return nil, fmt.Errorf("cannot connect to PostgreSQL; check database URL and server availability")
+			return nil, fmt.Errorf("cannot connect to PostgreSQL: %s", ConnectionFailureReason(err))
 		}
 		return nil, err
 	}
@@ -205,6 +211,9 @@ func OpenWithOptions(opts Options, migrationSQL string) (*Store, error) {
 			_, err = tx.ExecContext(ctx, `ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS snapshot_ref TEXT DEFAULT ''; ALTER TABLE media_refs ADD COLUMN IF NOT EXISTS start_wall_ms BIGINT; ALTER TABLE media_refs ADD COLUMN IF NOT EXISTS end_wall_ms BIGINT;`)
 		}
 		if err == nil {
+			_, err = tx.ExecContext(ctx, `ALTER TABLE streams ADD COLUMN IF NOT EXISTS analysis_resolution TEXT NOT NULL DEFAULT 'original'; ALTER TABLE streams ADD COLUMN IF NOT EXISTS analysis_fps BIGINT NOT NULL DEFAULT 0;`)
+		}
+		if err == nil {
 			err = tx.Commit()
 		}
 		if err != nil {
@@ -217,11 +226,23 @@ func OpenWithOptions(opts Options, migrationSQL string) (*Store, error) {
 	}
 	s := &Store{db: db, dbPath: opts.Path}
 	if driver == "sqlite" {
+		if err := s.ensureStreamAnalysisSettings(ctx); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 		s.ensureCalibrationSnapshotRef(ctx)
 		if err := s.ensureMediaRefWallTimes(ctx); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
+	}
+	if err := s.ensureBusinessEventRuleEvidence(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.EnsureAlertRuleSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	if err := s.seedDefaults(ctx); err != nil {
 		_ = db.Close()
@@ -229,6 +250,51 @@ func OpenWithOptions(opts Options, migrationSQL string) (*Store, error) {
 	}
 	return s, nil
 }
+
+func (s *Store) ensureStreamAnalysisSettings(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(streams)`)
+	if err != nil {
+		return err
+	}
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return err
+	}
+	if !columns["analysis_resolution"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE streams ADD COLUMN analysis_resolution TEXT NOT NULL DEFAULT 'original'`); err != nil {
+			return err
+		}
+	}
+	if !columns["analysis_fps"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE streams ADD COLUMN analysis_fps INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidAnalysisResolution(value string) bool {
+	switch value {
+	case "", "original", "1080p", "720p", "480p", "360p":
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidAnalysisFPS(value int) bool { return value == 0 || value >= 1 && value <= 15 }
 
 func (s *Store) Driver() string { return s.db.driver }
 func (s *Store) DBPath() string { return s.dbPath }
@@ -347,7 +413,7 @@ func (s *Store) seedDefaults(ctx context.Context) error {
 
 func (s *Store) ListStreams(ctx context.Context) ([]Stream, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, COALESCE(mi_device_id,''), internal_rtsp_url, mode, enabled, created_at, updated_at
+		`SELECT id, name, COALESCE(mi_device_id,''), internal_rtsp_url, COALESCE(analysis_resolution,'original'), COALESCE(analysis_fps,0), mode, enabled, created_at, updated_at
 		 FROM streams ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
@@ -357,7 +423,7 @@ func (s *Store) ListStreams(ctx context.Context) ([]Stream, error) {
 	for rows.Next() {
 		var st Stream
 		var en int
-		if err := rows.Scan(&st.ID, &st.Name, &st.MiDeviceID, &st.InternalRTSPURL, &st.Mode, &en, &st.CreatedAt, &st.UpdatedAt); err != nil {
+		if err := rows.Scan(&st.ID, &st.Name, &st.MiDeviceID, &st.InternalRTSPURL, &st.AnalysisResolution, &st.AnalysisFPS, &st.Mode, &en, &st.CreatedAt, &st.UpdatedAt); err != nil {
 			return nil, err
 		}
 		st.Enabled = en != 0
@@ -370,9 +436,9 @@ func (s *Store) GetStream(ctx context.Context, id string) (*Stream, error) {
 	var st Stream
 	var en int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, COALESCE(mi_device_id,''), internal_rtsp_url, mode, enabled, created_at, updated_at
+		`SELECT id, name, COALESCE(mi_device_id,''), internal_rtsp_url, COALESCE(analysis_resolution,'original'), COALESCE(analysis_fps,0), mode, enabled, created_at, updated_at
 		 FROM streams WHERE id = ?`, id).
-		Scan(&st.ID, &st.Name, &st.MiDeviceID, &st.InternalRTSPURL, &st.Mode, &en, &st.CreatedAt, &st.UpdatedAt)
+		Scan(&st.ID, &st.Name, &st.MiDeviceID, &st.InternalRTSPURL, &st.AnalysisResolution, &st.AnalysisFPS, &st.Mode, &en, &st.CreatedAt, &st.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -389,18 +455,25 @@ func (s *Store) UpsertStream(ctx context.Context, st Stream) error {
 	if st.Mode == "" {
 		st.Mode = "away"
 	}
+	if st.AnalysisResolution == "" {
+		st.AnalysisResolution = "original"
+	}
+	if !ValidAnalysisResolution(st.AnalysisResolution) || !ValidAnalysisFPS(st.AnalysisFPS) {
+		return fmt.Errorf("invalid analysis resolution or FPS")
+	}
 	en := 0
 	if st.Enabled {
 		en = 1
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO streams (id, name, mi_device_id, internal_rtsp_url, mode, enabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO streams (id, name, mi_device_id, internal_rtsp_url, analysis_resolution, analysis_fps, mode, enabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   name=excluded.name, mi_device_id=excluded.mi_device_id,
-		   internal_rtsp_url=excluded.internal_rtsp_url, mode=excluded.mode,
+		   internal_rtsp_url=excluded.internal_rtsp_url, analysis_resolution=excluded.analysis_resolution,
+		   analysis_fps=excluded.analysis_fps, mode=excluded.mode,
 		   enabled=excluded.enabled, updated_at=excluded.updated_at`,
-		st.ID, st.Name, st.MiDeviceID, st.InternalRTSPURL, st.Mode, en, st.CreatedAt, st.UpdatedAt,
+		st.ID, st.Name, st.MiDeviceID, st.InternalRTSPURL, st.AnalysisResolution, st.AnalysisFPS, st.Mode, en, st.CreatedAt, st.UpdatedAt,
 	)
 	return err
 }
@@ -429,10 +502,13 @@ func (s *Store) GetLatestCalibration(ctx context.Context, streamID string) (*Cal
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(c.PolygonsJSON), &c.Polygons)
+	if err := json.Unmarshal([]byte(c.PolygonsJSON), &c.Polygons); err != nil {
+		return nil, fmt.Errorf("invalid stored calibration geometry")
+	}
 	if c.Polygons == nil {
 		c.Polygons = map[string]any{}
 	}
+	normalizeLegacyZones(&c)
 	return &c, nil
 }
 
@@ -451,16 +527,31 @@ func (s *Store) ListCalibrations(ctx context.Context, streamID string) ([]Calibr
 		if err := rows.Scan(&c.ID, &c.StreamID, &c.Version, &c.PresetID, &c.ResolutionW, &c.ResolutionH, &c.PolygonsJSON, &c.SnapshotRef, &c.CreatedAt); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(c.PolygonsJSON), &c.Polygons)
+		if err := json.Unmarshal([]byte(c.PolygonsJSON), &c.Polygons); err != nil {
+			return nil, fmt.Errorf("invalid stored calibration geometry")
+		}
 		if c.Polygons == nil {
 			c.Polygons = map[string]any{}
 		}
+		normalizeLegacyZones(&c)
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) SaveCalibration(ctx context.Context, streamID string, presetID, resW, resH int, polygons map[string]any, snapshotRef string) (*Calibration, error) {
+	previous, err := s.GetLatestCalibration(ctx, streamID)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	version := 1
+	if previous != nil {
+		version = previous.Version + 1
+	}
+	polygons, err = PrepareCalibrationZones(streamID, version, polygons, previous)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(polygons)
 	if err != nil {
 		return nil, err
@@ -536,11 +627,16 @@ func (s *Store) InsertBusinessEventWithOutboxAndClip(ctx context.Context, be Bus
 	}
 	defer tx.Rollback()
 	idsRaw, _ := json.Marshal(be.DetectionEventIDs)
+	evidenceRaw, err := json.Marshal(be.TriggerEvidence)
+	if err != nil {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO business_events
-		 (id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, summary, status, occurred_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		 (id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, summary, status, occurred_at, created_at, rule_id, rule_name, rule_version, trigger_evidence_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
 		be.ID, be.StreamID, be.EventType, be.Severity, be.DedupKey, string(idsRaw), be.Summary, be.Status, be.OccurredAt, be.CreatedAt,
+		be.RuleID, be.RuleName, be.RuleVersion, string(evidenceRaw),
 	)
 	if err != nil {
 		return false, err
@@ -605,53 +701,11 @@ func (s *Store) ListBusinessEvents(ctx context.Context, streamID, eventType stri
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	var conds []string
-	var args []any
-	if streamID != "" {
-		conds = append(conds, "stream_id = ?")
-		args = append(args, streamID)
-	}
-	if eventType != "" {
-		conds = append(conds, "event_type = ?")
-		args = append(args, eventType)
-	}
-	if fromMS > 0 {
-		conds = append(conds, "occurred_at >= ?")
-		args = append(args, fromMS)
-	}
-	if toMS > 0 {
-		conds = append(conds, "occurred_at <= ?")
-		args = append(args, toMS)
-	}
-	q := `SELECT id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, COALESCE(summary,''), status, occurred_at, created_at FROM business_events`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += fmt.Sprintf(" ORDER BY occurred_at DESC LIMIT %d", limit)
-
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	list, err := s.queryBusinessEvents(ctx, streamID, eventType, fromMS, toMS, limit, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var list []BusinessEvent
-	for rows.Next() {
-		var be BusinessEvent
-		var idsRaw string
-		if err := rows.Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(idsRaw), &be.DetectionEventIDs)
-		list = append(list, be)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	_ = rows.Close()
-	for i := range list {
-		s.attachMediaURLs(ctx, &list[i])
-		s.attachDetectionBBox(ctx, &list[i])
-	}
+	s.enrichBusinessEvents(ctx, list)
 	return list, nil
 }
 
@@ -801,15 +855,16 @@ func (s *Store) DeletePreset(ctx context.Context, streamID string, presetID int)
 
 func (s *Store) GetBusinessEvent(ctx context.Context, id string) (*BusinessEvent, error) {
 	var be BusinessEvent
-	var idsRaw string
+	var idsRaw, evidenceRaw string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, COALESCE(summary,''), status, occurred_at, created_at
+		`SELECT id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, COALESCE(summary,''), status, occurred_at, created_at, COALESCE(rule_id,''), COALESCE(rule_name,''), COALESCE(rule_version,0), COALESCE(trigger_evidence_json,'{}')
 		 FROM business_events WHERE id = ?`, id).
-		Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt)
+		Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt, &be.RuleID, &be.RuleName, &be.RuleVersion, &evidenceRaw)
 	if err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(idsRaw), &be.DetectionEventIDs)
+	_ = json.Unmarshal([]byte(evidenceRaw), &be.TriggerEvidence)
 	s.attachMediaURLs(ctx, &be)
 	s.attachDetectionBBox(ctx, &be)
 	return &be, nil

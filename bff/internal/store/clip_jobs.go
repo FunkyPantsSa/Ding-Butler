@@ -66,6 +66,14 @@ func (s *Store) RetryClipJob(ctx context.Context, job *ClipJob, nextMS int64, ca
 	return err
 }
 
+// FailClipJob stops retries when the required recording cannot be recovered.
+// Keep the actual attempt count for diagnostics rather than exhausting it.
+func (s *Store) FailClipJob(ctx context.Context, job *ClipJob, cause string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE event_clip_jobs SET status = 'failed', last_error = ? WHERE business_event_id = ?`,
+		cause, job.BusinessEventID)
+	return err
+}
+
 // CompleteClipJob only attaches the archive while both its event and camera
 // still exist. Clearing events or deleting a camera cannot resurrect references.
 func (s *Store) CompleteClipJob(ctx context.Context, job *ClipJob, ref MediaRef) (bool, error) {

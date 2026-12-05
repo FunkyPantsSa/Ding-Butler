@@ -8,7 +8,7 @@
       <div class="row">
         <span v-if="stale" class="badge badge-medium">⚠️ 需要重新标定</span>
         <span v-if="livePreview" class="badge badge-ok">实时预览中</span>
-        <select v-model="streamId" class="select" @change="load">
+        <select v-model="streamId" class="select" :disabled="saving" @change="selectSavedRegion(streamId)">
           <option v-for="s in store.streams" :key="s.id" :value="s.id">{{ s.name }}</option>
         </select>
         <button v-if="!livePreview" class="btn" @click="refreshSnapshot">刷新底图</button>
@@ -20,9 +20,10 @@
       绘制时以实时画面为准，保存时会自动抓一张底图存档。
     </div>
 
-    <div class="cal-grid">
-      <div class="canvas-wrap" @click="addPoint">
-        <img v-if="livePreview ? frameUrl : snapUrl" :src="livePreview ? frameUrl : snapUrl" class="bg-img" @load="imgLoaded = true" @error="imgLoaded = false" alt="calibration base" />
+    <p v-if="zoneTypesLoadError" class="type-error" role="alert">{{ zoneTypesLoadError }} <button class="btn" @click="loadZoneTypes">重试区域类型</button></p>
+    <div ref="editorRef" class="cal-grid" tabindex="-1" aria-label="当前摄像头区域标定编辑器">
+      <div class="canvas-wrap" :style="{ aspectRatio: `${imageSize.width} / ${imageSize.height}` }" @click="addPoint">
+        <img v-if="livePreview ? frameUrl : snapUrl" :key="streamId" :src="livePreview ? frameUrl : snapUrl" :data-stream-id="streamId" class="bg-img" @load="onBaseImageLoaded" @error="imgLoaded = false" alt="calibration base" />
         <svg viewBox="0 0 1 1" preserveAspectRatio="none" class="overlay-svg">
           <template v-for="(zones, key) in polygons" :key="key">
             <polygon
@@ -54,15 +55,34 @@
 
       <div class="tools-col">
         <label class="muted">区域类型</label>
-        <select v-model="zoneType" class="select">
-          <option value="rest_zones">休息区 (沙发/床)</option>
-          <option value="danger_zones">危险区/禁区 (阳台/灶台)</option>
-          <option value="cat_zones">宠物禁区 (餐桌)</option>
-          <option value="bathroom_zones">卫生间区域 (久滞/倒卧)</option>
-          <option value="bedroom_zones">卧室区域 (夜间离床)</option>
-          <option value="entry_zones">大门区域 (进出判定)</option>
-        </select>
-        <input v-model="zoneName" placeholder="区域名称" class="input" />
+        <div class="row type-picker">
+          <select v-model="zoneType" class="select" aria-label="区域类型">
+            <option v-for="type in zoneTypes" :key="type.key" :value="type.key">{{ type.label }}</option>
+          </select>
+          <button class="btn" @click="openZoneTypeSettings">管理类型</button>
+        </div>
+        <input v-model="zoneName" placeholder="给这个区域命名，例如：客厅沙发" class="input" aria-label="区域名称" />
+        <p class="muted zone-help">区域类型用于分类；名称用于区分同类区域。每个区域有稳定 ID；可在「自定义规则」中选择区域设置进入、离开与驻留告警。</p>
+        <div v-if="showZoneTypeSettings" class="type-settings">
+          <div class="type-settings-head">
+            <div><strong>区域类型设置</strong><div class="muted">预设类型保留告警用途；自定义类型可用于自己的区域分类。</div></div>
+            <button class="btn" @click="closeZoneTypeSettings">关闭</button>
+          </div>
+          <div v-for="type in zoneTypeDraft" :key="type.key" class="type-setting-row">
+            <input v-model="type.label" class="input" :aria-label="`${type.label || '区域类型'}名称`" maxlength="40" />
+            <span v-if="type.builtin" class="muted">预设</span>
+            <button v-else class="btn" :disabled="zoneTypeInUse(type.key)" :title="zoneTypeInUse(type.key) ? '请先删除所有摄像头中属于此类型的区域' : '删除类型'" @click="removeZoneType(type.key)">删除</button>
+          </div>
+          <div class="row add-type-row">
+            <input v-model="newZoneTypeName" class="input" placeholder="新增类型名称，例如：猫砂盆" maxlength="40" @keydown.enter.prevent="addZoneType" />
+            <button class="btn" @click="addZoneType" :disabled="!newZoneTypeName.trim()">添加类型</button>
+          </div>
+          <p v-if="zoneTypeSettingsError" class="type-error" role="alert">{{ zoneTypeSettingsError }}</p>
+          <div class="row type-settings-actions">
+            <button class="btn btn-primary" :disabled="zoneTypesSaving" @click="saveZoneTypeSettings">{{ zoneTypesSaving ? '保存中…' : '保存类型设置' }}</button>
+            <span v-if="zoneTypeSettingsSaved" class="badge badge-ok">已保存</span>
+          </div>
+        </div>
         <div class="row">
           <label class="muted">预置位 ID</label>
           <input type="number" v-model.number="presetId" class="input" style="width:90px" min="0" />
@@ -73,9 +93,9 @@
         </div>
         <hr style="border-color:var(--border);width:100%" />
         <div v-for="(zones, key) in polygons" :key="key" class="zone-group">
-          <strong v-if="zones.length">{{ key }}</strong>
+          <strong v-if="zones.length">{{ zoneLabel(String(key)) }}</strong>
           <div v-for="(z, idx) in zones" :key="idx" class="zone-item">
-            <span>{{ z.name }} ({{ z.points.length }}点)</span>
+            <span>{{ z.name || '未命名区域' }} ({{ z.points.length }}点)</span>
             <button class="btn" @click="zones.splice(idx, 1)">删除</button>
           </div>
         </div>
@@ -90,9 +110,10 @@
 
     <details class="saved-regions">
       <summary>已保存的区域（全部流）</summary>
+      <p class="muted">点击卡片，切换到对应摄像头并在上方编辑已保存的区域。</p>
       <div v-if="!store.streams.length" class="muted">暂无摄像头，请先到摄像头管理页添加</div>
       <div v-else class="reg-grid">
-        <div v-for="s in store.streams" :key="s.id" class="reg-card">
+        <div v-for="s in store.streams" :key="s.id" :class="['reg-card', { selected: s.id === streamId }]" role="button" :tabindex="saving ? -1 : 0" :aria-pressed="s.id === streamId" :aria-disabled="saving" :aria-label="`编辑 ${s.name} 的标定区域`" @click="selectSavedRegion(s.id)" @keydown.enter.prevent="selectSavedRegion(s.id)" @keydown.space.prevent="selectSavedRegion(s.id)">
           <div class="reg-head">
             <strong>{{ s.name }}</strong>
             <span class="muted" style="font-size:12px">({{ s.id }})</span>
@@ -102,10 +123,10 @@
             <div class="muted" style="font-size:12px;margin-bottom:6px">
               v{{ curVersion(s.id) }} · 预置位 #{{ curPreset(s.id) }} · {{ fmtTime(curCreatedAt(s.id)) }}
             </div>
-            <div class="canvas-wrap">
-              <img v-if="snapUrls[s.id]" :src="snapUrls[s.id]" class="bg-img" alt="calibration snapshot" />
+            <div class="canvas-wrap" :style="{ aspectRatio: savedAspectRatio(s.id) }">
+              <img v-if="snapUrls[s.id]" :src="snapUrls[s.id]" class="bg-img" @load="onSavedImageLoaded(s.id, $event)" alt="calibration snapshot" />
               <svg viewBox="0 0 1 1" preserveAspectRatio="none" class="overlay-svg">
-                <template v-for="key in zoneKeys" :key="key">
+                <template v-for="key in savedZoneKeys(s.id)" :key="key">
                   <polygon
                     v-for="(z, idx) in curPolygons(s.id, key)"
                     :key="idx"
@@ -123,36 +144,70 @@
         </div>
       </div>
     </details>
+
+    <CalibrationHistory :stream-id="streamId" :refresh-key="historyRevision" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api/client'
+import CalibrationHistory from '../components/CalibrationHistory.vue'
 import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
 const streamId = ref(store.activeStreamId || 'cam1')
+const editorRef = ref<HTMLElement | null>(null)
+const imageSize = ref({ width: 640, height: 360 })
+const savedImageSizes = ref<Record<string, { width: number; height: number }>>({})
 const snapUrl = ref('')
 const calVersion = ref(1)
 const presetId = ref(0)
 const stale = ref(false)
-const polygons = ref<Record<string, any[]>>({
-  rest_zones: [],
-  danger_zones: [],
-  cat_zones: [],
-  bathroom_zones: [],
-  bedroom_zones: [],
-  entry_zones: [],
-})
+const DEFAULT_ZONE_TYPES = [
+  { key: 'rest_zones', label: '休息区', builtin: true },
+  { key: 'danger_zones', label: '危险区/禁区', builtin: true },
+  { key: 'cat_zones', label: '宠物禁区', builtin: true },
+  { key: 'bathroom_zones', label: '卫生间区域', builtin: true },
+  { key: 'bedroom_zones', label: '卧室区域', builtin: true },
+  { key: 'entry_zones', label: '大门区域', builtin: true },
+]
+const ZONE_TYPES_KEY = 'ding-butler.calibration.zone-types'
+type ZoneType = { key: string; label: string; builtin: boolean }
+function readZoneTypes(): ZoneType[] {
+  try {
+    const parsed = JSON.parse(window.localStorage?.getItem(ZONE_TYPES_KEY) || 'null')
+    if (!Array.isArray(parsed)) return DEFAULT_ZONE_TYPES.map((item) => ({ ...item }))
+    const saved = new Map<string, string>(parsed.filter((item: any) => item && typeof item.key === 'string' && typeof item.label === 'string').map((item: any) => [item.key, item.label.trim()]))
+    const builtins = DEFAULT_ZONE_TYPES.map((item) => ({ ...item, label: saved.get(item.key) || item.label }))
+    const builtinKeys = new Set(DEFAULT_ZONE_TYPES.map((item) => item.key))
+    const custom = parsed
+      .filter((item: any) => item && typeof item.key === 'string' && !builtinKeys.has(item.key) && typeof item.label === 'string' && item.label.trim())
+      .map((item: any) => ({ key: item.key, label: item.label.trim(), builtin: false }))
+    return [...builtins, ...custom.filter((item: ZoneType, index: number, list: ZoneType[]) => list.findIndex((entry) => entry.key === item.key) === index)]
+  } catch {
+    return DEFAULT_ZONE_TYPES.map((item) => ({ ...item }))
+  }
+}
+const zoneTypes = ref<ZoneType[]>(DEFAULT_ZONE_TYPES.map(item => ({ ...item })))
+const zoneTypesLoadError = ref('')
+const zoneTypesSaving = ref(false)
+const zoneKeys = computed(() => zoneTypes.value.map((item) => item.key))
+const polygons = ref<Record<string, any[]>>(emptyPolygons())
 const draftPoints = ref<number[][]>([])
 const zoneType = ref('danger_zones')
-const zoneName = ref('新区域')
+const zoneName = ref('')
+const showZoneTypeSettings = ref(false)
+const zoneTypeDraft = ref<ZoneType[]>([])
+const newZoneTypeName = ref('')
+const zoneTypeSettingsError = ref('')
+const zoneTypeSettingsSaved = ref(false)
 const savedMsg = ref('')
 const loading = ref(false)
 const saving = ref(false)
 const loadedStreamId = ref('')
 const loadError = ref('')
+const historyRevision = ref(0)
 let loadSequence = 0
 let snapshotSequence = 0
 
@@ -172,15 +227,6 @@ let livePreviewSequence = 0
 let mounted = false
 
 // 已保存的区域（全部流）
-const zoneKeys = ['rest_zones', 'danger_zones', 'cat_zones', 'bathroom_zones', 'bedroom_zones', 'entry_zones']
-const zoneLabels: Record<string, string> = {
-  rest_zones: '休息区',
-  danger_zones: '危险区',
-  cat_zones: '宠物禁区',
-  bathroom_zones: '卫生间',
-  bedroom_zones: '卧室',
-  entry_zones: '大门',
-}
 const calItems = ref<Record<string, any>>({})
 const snapUrls = ref<Record<string, string>>({})
 
@@ -191,6 +237,158 @@ function zoneColor(key: string, alpha: number) {
   if (key === 'bedroom_zones') return `rgba(56, 189, 248, ${alpha})`
   if (key === 'entry_zones') return `rgba(236, 72, 153, ${alpha})`
   return `rgba(34, 197, 94, ${alpha})`
+}
+
+function emptyPolygons() {
+  return Object.fromEntries(DEFAULT_ZONE_TYPES.map((item) => [item.key, []])) as Record<string, any[]>
+}
+
+function normalizePolygons(value: Record<string, any[]> | undefined) {
+  const normalized = emptyPolygons()
+  for (const type of zoneTypes.value) normalized[type.key] = Array.isArray(value?.[type.key]) ? [...value[type.key]] : []
+  for (const [key, zones] of Object.entries(value || {})) {
+    if (Array.isArray(zones)) normalized[key] = [...zones]
+  }
+  return normalized
+}
+
+function mergeUnknownZoneTypes(value: Record<string, any[]> | undefined) {
+  const known = new Set(zoneTypes.value.map((item) => item.key))
+  const discovered = Object.entries(value || {})
+    .filter(([key, zones]) => !known.has(key) && Array.isArray(zones))
+    .map(([key]) => ({ key, label: key, builtin: false }))
+  if (discovered.length) zoneTypes.value = [...zoneTypes.value, ...discovered]
+}
+
+function zoneLabel(key: string) {
+  return zoneTypes.value.find((item) => item.key === key)?.label || key
+}
+
+function savedZoneKeys(id: string) {
+  const saved = curCal(id)?.polygons || {}
+  return [...new Set([...zoneKeys.value, ...Object.keys(saved)])]
+}
+
+function openZoneTypeSettings() {
+  zoneTypeDraft.value = zoneTypes.value.map((item) => ({ ...item }))
+  newZoneTypeName.value = ''
+  zoneTypeSettingsError.value = ''
+  zoneTypeSettingsSaved.value = false
+  showZoneTypeSettings.value = true
+}
+
+function closeZoneTypeSettings() {
+  showZoneTypeSettings.value = false
+  zoneTypeSettingsError.value = ''
+}
+
+function addZoneType() {
+  const label = newZoneTypeName.value.trim()
+  if (!label) return
+  if (zoneTypeDraft.value.some((item) => item.label.trim().toLocaleLowerCase() === label.toLocaleLowerCase())) {
+    zoneTypeSettingsError.value = '区域类型名称不能重复。'
+    return
+  }
+  const base = `custom_zones_${Date.now().toString(36)}`
+  let key = base
+  let suffix = 2
+  while (zoneTypeDraft.value.some((item) => item.key === key)) key = `${base}_${suffix++}`
+  zoneTypeDraft.value.push({ key, label, builtin: false })
+  newZoneTypeName.value = ''
+  zoneTypeSettingsError.value = ''
+}
+
+function zoneTypeInUse(key: string) {
+  if ((polygons.value[key] || []).length) return true
+  return Object.values(calItems.value).some((item: any) => (item.calibration?.polygons?.[key] || []).length > 0)
+}
+
+function removeZoneType(key: string) {
+  if (zoneTypeInUse(key)) return
+  zoneTypeDraft.value = zoneTypeDraft.value.filter((item) => item.key !== key)
+}
+
+async function loadZoneTypes() {
+  zoneTypesLoadError.value = ''
+  try {
+    const response = await api.getZoneTypes()
+    if (!mounted) return
+    let types = response.types
+    const serverKeys = new Set(types.map(item => item.key))
+    const legacy = readZoneTypes().filter(item => !item.builtin && !serverKeys.has(item.key))
+    if (legacy.length) {
+      const migrated = await api.putZoneTypes([...types, ...legacy])
+      if (!mounted) return
+      types = migrated.types
+    }
+    zoneTypes.value = types.map(item => ({ ...item }))
+    for (const item of Object.values(calItems.value)) mergeUnknownZoneTypes(item.calibration?.polygons)
+    mergeUnknownZoneTypes(polygons.value)
+    try { window.localStorage?.removeItem?.(ZONE_TYPES_KEY) } catch {}
+  } catch (error: any) {
+    if (mounted) zoneTypesLoadError.value = error?.message || '加载服务端区域类型失败。现有多边形仍可编辑，请重试类型同步。'
+  }
+}
+
+async function saveZoneTypeSettings() {
+  if (zoneTypesSaving.value) return
+  const labels = zoneTypeDraft.value.map((item) => item.label.trim())
+  if (labels.some((label) => !label)) {
+    zoneTypeSettingsError.value = '请填写所有区域类型名称。'
+    return
+  }
+  if (new Set(labels.map((label) => label.toLocaleLowerCase())).size !== labels.length) {
+    zoneTypeSettingsError.value = '区域类型名称不能重复。'
+    return
+  }
+  zoneTypesSaving.value = true
+  zoneTypeSettingsError.value = ''
+  try {
+    const saved = await api.putZoneTypes(zoneTypeDraft.value.map(item => ({ ...item, label: item.label.trim() })))
+    if (!mounted) return
+    zoneTypes.value = saved.types
+    if (!zoneTypes.value.some((item) => item.key === zoneType.value)) zoneType.value = 'danger_zones'
+    polygons.value = normalizePolygons(polygons.value)
+    zoneTypeSettingsSaved.value = true
+    zoneTypesLoadError.value = ''
+    try { window.localStorage?.removeItem?.(ZONE_TYPES_KEY) } catch {}
+  } catch (error: any) {
+    if (mounted) zoneTypeSettingsError.value = error?.message || '服务端未确认保存区域类型，请重试。'
+  } finally {
+    if (mounted) zoneTypesSaving.value = false
+  }
+}
+
+async function selectSavedRegion(id: string) {
+  if (saving.value || !store.streams.some((stream) => stream.id === id)) return
+  streamId.value = id
+  store.activeStreamId = id
+  const request = load()
+  const sequence = loadSequence
+  await request
+  if (!mounted || streamId.value !== id || sequence !== loadSequence) return
+  await nextTick()
+  if (!mounted || streamId.value !== id || sequence !== loadSequence) return
+  editorRef.value?.focus({ preventScroll: true })
+  editorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function onBaseImageLoaded(event: Event) {
+  const image = event.target as HTMLImageElement
+  if (image.dataset.streamId !== streamId.value || !image.naturalWidth || !image.naturalHeight) return
+  imageSize.value = { width: image.naturalWidth, height: image.naturalHeight }
+  imgLoaded.value = true
+}
+
+function onSavedImageLoaded(id: string, event: Event) {
+  const image = event.target as HTMLImageElement
+  if (image.naturalWidth && image.naturalHeight) savedImageSizes.value[id] = { width: image.naturalWidth, height: image.naturalHeight }
+}
+
+function savedAspectRatio(id: string) {
+  const cal = curCal(id)
+  const size = savedImageSizes.value[id]
+  return size ? `${size.width} / ${size.height}` : `${cal?.resolution_w || 640} / ${cal?.resolution_h || 360}`
 }
 
 async function refreshSnapshot() {
@@ -307,6 +505,10 @@ async function load() {
   savedMsg.value = ''
   snapUrl.value = ''
   imgLoaded.value = false
+  calVersion.value = 0
+  presetId.value = 0
+  stale.value = false
+  imageSize.value = { width: 640, height: 360 }
   clearAll()
   if (livePreview.value) resetLiveFrame()
   if (!stream) {
@@ -319,13 +521,10 @@ async function load() {
     calVersion.value = cal.version || 0
     presetId.value = cal.preset_id || 0
     stale.value = Boolean(cal.stale)
+    imageSize.value = { width: cal.resolution_w || 640, height: cal.resolution_h || 360 }
+    mergeUnknownZoneTypes(cal.polygons)
     polygons.value = {
-      rest_zones: cal.polygons?.rest_zones || [],
-      danger_zones: cal.polygons?.danger_zones || [],
-      cat_zones: cal.polygons?.cat_zones || [],
-      bathroom_zones: cal.polygons?.bathroom_zones || [],
-      bedroom_zones: cal.polygons?.bedroom_zones || [],
-      entry_zones: cal.polygons?.entry_zones || [],
+      ...normalizePolygons(cal.polygons),
     }
     if (cal.snapshot_url) {
       // 后端保存标定时的底图快照优先
@@ -364,22 +563,18 @@ function finishPolygon() {
   if (draftPoints.value.length < 3) return
   if (!polygons.value[zoneType.value]) polygons.value[zoneType.value] = []
   polygons.value[zoneType.value].push({
-    name: zoneName.value || zoneType.value,
+    id: `zone_${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`}`,
+    enabled: true,
+    name: zoneName.value.trim() || `${zoneLabel(zoneType.value)} ${polygons.value[zoneType.value].length + 1}`,
     points: [...draftPoints.value],
   })
   draftPoints.value = []
+  zoneName.value = ''
 }
 
 function clearAll() {
   draftPoints.value = []
-  polygons.value = {
-    rest_zones: [],
-    danger_zones: [],
-    cat_zones: [],
-    bathroom_zones: [],
-    bedroom_zones: [],
-    entry_zones: [],
-  }
+  polygons.value = normalizePolygons(undefined)
 }
 
 function fmtTime(ms: number) {
@@ -414,8 +609,8 @@ function isStale(id: string) {
 function zoneCounts(id: string) {
   const cal = curCal(id)
   if (!cal) return ''
-  return zoneKeys
-    .map((k) => `${zoneLabels[k]} ${(cal.polygons?.[k] || []).length}`)
+  return savedZoneKeys(id)
+    .map((k) => `${zoneLabel(k)} ${(cal.polygons?.[k] || []).length}`)
     .join(' · ')
 }
 
@@ -427,6 +622,7 @@ async function loadSaved() {
     const calRes = await api.getCalibrations()
     for (const item of calRes.items || []) {
       calItems.value[item.stream_id] = item
+      mergeUnknownZoneTypes(item.calibration?.polygons)
     }
   } catch {
     calItems.value = {}
@@ -465,19 +661,20 @@ async function save() {
   try {
     const res = await api.putCalibration(stream, {
       preset_id: presetId.value,
-      resolution_w: 640,
-      resolution_h: 360,
+      resolution_w: imageSize.value.width,
+      resolution_h: imageSize.value.height,
       polygons: polygons.value,
     })
     if (!mounted || streamId.value !== stream || sequence !== loadSequence) return
     calVersion.value = res.version
+    historyRevision.value++
     stale.value = false
     savedMsg.value = `已发布标定 v${res.version}`
     await store.loadStreams()
     await loadSaved()
     setTimeout(() => (savedMsg.value = ''), 3000)
-  } catch {
-    if (streamId.value === stream && sequence === loadSequence) loadError.value = '保存标定失败，请重试。'
+  } catch (error: any) {
+    if (streamId.value === stream && sequence === loadSequence) loadError.value = error?.message || '保存标定失败，请重试。'
   } finally {
     saving.value = false
   }
@@ -486,7 +683,7 @@ async function save() {
 onMounted(async () => {
   mounted = true
   if (!store.streams.some((s) => s.id === streamId.value)) streamId.value = store.activeStream?.id || ''
-  await load()
+  await Promise.all([loadZoneTypes(), load()])
   if (!mounted) return
   await loadSaved()
 })
@@ -518,9 +715,20 @@ onUnmounted(() => {
   position: relative; aspect-ratio: 16 / 9; background: #020617;
   border: 1px solid var(--border); border-radius: 10px; overflow: hidden; cursor: crosshair;
 }
-.bg-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bg-img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .overlay-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .tools-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.type-picker { flex-wrap: nowrap; }
+.type-picker .select { flex: 1; width: 0; }
+.type-settings { display: grid; gap: 9px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-alt); }
+.type-settings-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.type-settings-head .muted { margin-top: 4px; }
+.type-setting-row { display: flex; align-items: center; gap: 8px; }
+.type-setting-row .input, .add-type-row .input { flex: 1; width: 0; }
+.add-type-row { flex-wrap: nowrap; }
+.type-settings-actions { justify-content: flex-start; }
+.type-error { margin: 0; color: var(--danger, #ef4444); font-size: 13px; }
+.zone-help { margin: -5px 0 0; }
 .select, .input { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; min-width: 0; max-width: 100%; }
 .tools-col > .select, .tools-col > .input { width: 100%; }
 .tools-col .btn { max-width: 100%; white-space: normal; }
@@ -532,8 +740,13 @@ onUnmounted(() => {
 .saved-regions summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
 .reg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 16px; }
 .reg-card { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.reg-card { cursor: pointer; }
+.reg-card:hover, .reg-card.selected { border-color: #38bdf8; }
+.reg-card:focus-visible { outline: 2px solid #38bdf8; outline-offset: 3px; }
+.reg-card[aria-disabled="true"] { cursor: wait; opacity: 0.65; }
+.cal-grid { scroll-margin-top: 16px; }
 .reg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 2px; }
-.reg-card .canvas-wrap { cursor: default; }
+.reg-card .canvas-wrap { cursor: pointer; }
 .reg-counts { margin-top: 8px; font-size: 12px; }
 @media (max-width: 1100px) { .cal-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) {

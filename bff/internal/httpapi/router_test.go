@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ding-butler/mi-butler/bff/internal/auth"
 	"github.com/ding-butler/mi-butler/bff/internal/config"
@@ -56,8 +57,28 @@ func setupTestRouter(t *testing.T) (http.Handler, *events.Consumer, *store.Store
 	return h, cons, st, rdb, cleanup
 }
 
+// simulatedDetection builds a detection payload whose session matches the
+// currently active analyzer session. The router bootstrap opens the session
+// asynchronously, so wait (bounded) for the session key before sending.
+func simulatedDetection(t *testing.T, rdb *redis.Client, kind string, calVersion int) string {
+	t.Helper()
+	raw, err := events.BuildSimulatedDetectionJSON("cam1", kind, calVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := "sim_sess"
+	for i := 0; i < 100; i++ {
+		if v, err := rdb.Get(context.Background(), "stream:session:cam1").Result(); err == nil && v != "" {
+			active = v
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return strings.Replace(raw, `"session_id":"sim_sess"`, `"session_id":"`+active+`"`, 1)
+}
+
 func TestEndToEndRulesCalibrationAndReport(t *testing.T) {
-	h, cons, _, _, cleanup := setupTestRouter(t)
+	h, cons, _, rdb, cleanup := setupTestRouter(t)
 	defer cleanup()
 
 	// 1. Default seeded stream exists
@@ -78,7 +99,7 @@ func TestEndToEndRulesCalibrationAndReport(t *testing.T) {
 	}
 
 	// 3. Stale calibration_version=1 detection must be filtered
-	staleJSON, _ := events.BuildSimulatedDetectionJSON("cam1", "fall", 1)
+	staleJSON := simulatedDetection(t, rdb, "fall", 1)
 	if err := cons.HandleRawDetection(context.Background(), staleJSON); err != nil {
 		t.Fatalf("handle stale detection: %v", err)
 	}
@@ -94,7 +115,7 @@ func TestEndToEndRulesCalibrationAndReport(t *testing.T) {
 	}
 
 	// 4. Current calibration_version=2 fall event creates business event
-	freshJSON, _ := events.BuildSimulatedDetectionJSON("cam1", "fall", 2)
+	freshJSON := simulatedDetection(t, rdb, "fall", 2)
 	if err := cons.HandleRawDetection(context.Background(), freshJSON); err != nil {
 		t.Fatalf("handle fresh detection: %v", err)
 	}
@@ -133,7 +154,7 @@ func TestFalsePositiveLearningAndIllnessFusion(t *testing.T) {
 		}
 	}
 	_ = rdb.Del(ctx, "rules:cooldown:fall:cam1").Err()
-	raw, _ := events.BuildSimulatedDetectionJSON("cam1", "fall", 1)
+	raw := simulatedDetection(t, rdb, "fall", 1)
 	if err := cons.HandleRawDetection(ctx, raw); err != nil {
 		t.Fatalf("handle detection: %v", err)
 	}

@@ -1,4 +1,4 @@
-.PHONY: proto tidy build build-cross test dev web-build mi-login clean init-env release-check
+.PHONY: proto tidy build build-cross test dev dev-check web-build mi-login clean init-env release-check install-hooks
 
 GOPATH_BIN := $(shell go env GOPATH)/bin
 PYTHON := analyzer/.venv/bin/python
@@ -49,8 +49,14 @@ init-env:
 release-check:
 	python3 scripts/check_release.py
 
+install-hooks:
+	git config --local core.hooksPath .githooks
+
 dev:
 	$(PYTHON) scripts/dev_up.py
+
+dev-check:
+	$(PYTHON) scripts/dev_up.py --check
 
 mi-login:
 	$(PYTHON) scripts/mi_login.py

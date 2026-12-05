@@ -36,8 +36,21 @@ class DetectorPipeline:
         self.tracker = SimpleTracker(min_hits=2)
         self.posture = PostureSM()
         self.mobility = MobilityFilter()
+        # Preview results describe this frame before temporal alert confirmation.
+        self.live_detections: List[dict] = []
 
-        self.degraded = self.stgcn is None
+        # A missing optional model only degrades this pipeline when that
+        # detector is enabled. The previous check marked every session as
+        # degraded whenever the optional ST-GCN files were absent, even when
+        # the user had explicitly disabled ST-GCN (or all detectors).
+        missing_enabled_model = (
+            (bool(self.enabled.intersection({"person", "pet", "stgcn"})) and self.det is None)
+            or (bool(self.enabled.intersection({"pose", "stgcn"})) and self.pose is None)
+            or ("stgcn" in self.enabled and self.stgcn is None)
+            or (bool(self.enabled.intersection({"fire", "smoke"})) and self.fire is None)
+            or ("audio" in self.enabled and self.audio is None)
+        )
+        self.degraded = missing_enabled_model
         self.loaded_detectors: List[str] = []
         if self.det:
             self.loaded_detectors.extend(["person", "pet"])
@@ -51,7 +64,6 @@ class DetectorPipeline:
             self.loaded_detectors.append("audio")
         if not self.loaded_detectors:
             self.loaded_detectors.append("synthetic_mock")
-            self.degraded = True
 
     @property
     def model_version(self) -> str:
@@ -65,6 +77,7 @@ class DetectorPipeline:
         return tag
 
     def reset(self) -> None:
+        self.live_detections = []
         self.tracker.reset()
         self.posture.reset()
         self.mobility.reset()
@@ -85,6 +98,8 @@ class DetectorPipeline:
         now = now if now is not None else time.time()
         h, w = frame.shape[:2]
         events: List[dict] = []
+        self.live_detections = []
+        preview: List[dict] = []
 
         raw_dets: List[dict] = []
         if self.det is not None:
@@ -102,6 +117,23 @@ class DetectorPipeline:
             # If detection model is missing, feed pose person boxes into tracker
             if self.det is None:
                 raw_dets.extend(pose_dets)
+
+        for detection in raw_dets:
+            kind = "PERSON" if detection["cls"] == PERSON else "PET"
+            if kind == "PERSON" and not self.enabled.intersection({"person", "pose", "stgcn"}):
+                continue
+            if kind == "PET" and "pet" not in self.enabled:
+                continue
+            x1, y1, x2, y2 = detection["bbox"]
+            left, top = max(0.0, x1 / w), max(0.0, y1 / h)
+            right, bottom = min(1.0, x2 / w), min(1.0, y2 / h)
+            if right <= left or bottom <= top:
+                continue
+            preview.append(self._make_event(
+                session_id, stream_id, kind, detection["score"],
+                {"x": left, "y": top, "w": right - left, "h": bottom - top},
+                "", pts_ms, int(now * 1000), calibration_version, {},
+            ))
 
         tracks = self.tracker.update(raw_dets, now=now)
         # Per-track temporal state must expire with the tracker on long-running streams.
@@ -193,6 +225,20 @@ class DetectorPipeline:
 
         if self.fire is not None:
             fres = self.fire.update(frame, now)
+            current_fire = getattr(self.fire, "latest_detections", [fres] if fres else [])
+            for detection in current_fire:
+                if detection["label"] not in self.enabled:
+                    continue
+                x1, y1, x2, y2 = detection["bbox"]
+                left, top = max(0.0, x1 / w), max(0.0, y1 / h)
+                right, bottom = min(1.0, x2 / w), min(1.0, y2 / h)
+                if right <= left or bottom <= top:
+                    continue
+                preview.append(self._make_event(
+                    session_id, stream_id, detection["label"].upper(), detection["score"],
+                    {"x": left, "y": top, "w": right - left, "h": bottom - top},
+                    "", pts_ms, int(now * 1000), calibration_version, {},
+                ))
             if fres and fres["label"] in self.enabled:
                 fx1, fy1, fx2, fy2 = fres["bbox"]
                 events.append(
@@ -215,6 +261,7 @@ class DetectorPipeline:
                     )
                 )
 
+        self.live_detections = [event for event in preview if meets_confidence(event["confidence"], self.confidence_threshold)]
         return [event for event in events if meets_confidence(event["confidence"], self.confidence_threshold)]
 
     def _match_kpts(self, bbox: List[float], pose_dets: List[dict]) -> Optional[list]:

@@ -19,7 +19,7 @@ func storageJSON(w http.ResponseWriter, status int, value any) {
 
 func storageError(w http.ResponseWriter, err error) {
 	status := http.StatusServiceUnavailable
-	if errors.Is(err, storage.ErrInvalidRetention) || errors.Is(err, storage.ErrConfirmationRequired) || errors.Is(err, storage.ErrInvalidCursor) {
+	if errors.Is(err, storage.ErrInvalidRetention) || errors.Is(err, storage.ErrConfirmationRequired) || errors.Is(err, storage.ErrInvalidCursor) || errors.Is(err, storage.ErrInvalidDirectory) {
 		status = http.StatusBadRequest
 	}
 	if errors.Is(err, storage.ErrInvalidPreview) {
@@ -84,6 +84,17 @@ func (s *Server) handleStorageObjects(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		limit = parsed
+	}
+	// Presence selects directory browsing, including an explicit empty root.
+	// Calls without directory retain the flat-list compatibility contract.
+	if r.URL.Query().Has("directory") {
+		result, err := s.storageAdmin.Browse(r.Context(), r.URL.Query().Get("directory"), r.URL.Query().Get("cursor"), limit)
+		if err != nil {
+			storageError(w, err)
+			return
+		}
+		storageJSON(w, http.StatusOK, result)
+		return
 	}
 	result, err := s.storageAdmin.List(r.Context(), r.URL.Query().Get("cursor"), limit)
 	if err != nil {

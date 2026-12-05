@@ -64,11 +64,11 @@ func TestDatabaseManagementRequiresAuthenticationAndExactPreview(t *testing.T) {
 	if err := s.InsertDetectionEvent(context.Background(), store.DetectionEventRow{EventID: "old", SessionID: "s", StreamID: "cam1", Type: "PERSON", WallTimeMS: old, CreatedAt: old}); err != nil {
 		t.Fatal(err)
 	}
-	unissued := store.CleanupRequest{Scope: "detections", RetainDays: 7, Confirm: true, BeforeMS: time.Now().Add(-7 * 24 * time.Hour).UnixMilli()}
+	unissued := store.CleanupRequest{Scope: "detections", RetainHours: 168, Confirm: true, BeforeMS: time.Now().Add(-168 * time.Hour).UnixMilli()}
 	if response := request(http.MethodPost, "/api/database/cleanup", unissued, true); response.Code != http.StatusBadRequest {
 		t.Fatal("cleanup accepted a cutoff not issued by preview")
 	}
-	response := request(http.MethodPost, "/api/database/cleanup/preview", store.CleanupRequest{Scope: "detections", RetainDays: 7}, true)
+	response := request(http.MethodPost, "/api/database/cleanup/preview", store.CleanupRequest{Scope: "detections", RetainHours: 168}, true)
 	if response.Code != http.StatusOK {
 		t.Fatal(response.Body.String())
 	}
@@ -76,7 +76,16 @@ func TestDatabaseManagementRequiresAuthenticationAndExactPreview(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &preview); err != nil || preview.Counts["detection_events"] != 1 {
 		t.Fatalf("preview: %s %v", response.Body.String(), err)
 	}
-	confirm := store.CleanupRequest{Scope: preview.Scope, RetainDays: preview.RetainDays, BeforeMS: preview.BeforeMS, Confirm: true}
+	if preview.RetainHours != 168 {
+		t.Fatalf("preview retained %d hours, want 168", preview.RetainHours)
+	}
+	for _, hours := range []int{0, 87601} {
+		invalid := store.CleanupRequest{Scope: "detections", RetainHours: hours}
+		if response := request(http.MethodPost, "/api/database/cleanup/preview", invalid, true); response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid retention %d hours accepted: %d", hours, response.Code)
+		}
+	}
+	confirm := store.CleanupRequest{Scope: preview.Scope, RetainHours: preview.RetainHours, BeforeMS: preview.BeforeMS, Confirm: true}
 	changedScope := confirm
 	changedScope.Scope = "history"
 	if response := request(http.MethodPost, "/api/database/cleanup", changedScope, true); response.Code != http.StatusBadRequest {

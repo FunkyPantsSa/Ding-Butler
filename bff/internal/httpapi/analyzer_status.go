@@ -33,7 +33,7 @@ func (h *Handler) handleAnalyzerStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := analyzerStatusHTTPClient.Do(req)
+	resp, err := doServiceRequest(analyzerStatusHTTPClient, req, "analyzer")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "analyzer unavailable; check BFF_ANALYZER_HTTP and analyzer service"})
 		return

@@ -1,25 +1,50 @@
 <template>
   <div class="settings-grid">
-    <div class="col">
-      <div class="card">
-        <h2 style="margin-top:0">管理员密码</h2>
-        <div class="muted help-text">更新登录密码。新密码需为 12–72 字节；保存后，其他设备上的旧会话会失效，当前设备保持登录。</div>
-        <form class="form" @submit.prevent="changeAdminPassword">
-          <label for="admin-current-password">当前密码</label>
-          <input id="admin-current-password" v-model="passwordForm.current" class="input" type="password" autocomplete="current-password" required />
-          <label for="admin-new-password">新密码</label>
-          <input id="admin-new-password" v-model="passwordForm.next" class="input" type="password" autocomplete="new-password" required />
-          <label for="admin-confirm-password">确认新密码</label>
-          <input id="admin-confirm-password" v-model="passwordForm.confirm" class="input" type="password" autocomplete="new-password" required />
-          <div class="row">
-            <button class="btn btn-primary" type="submit" :disabled="passwordBusy">{{ passwordBusy ? '更新中…' : '更新密码' }}</button>
-            <span v-if="passwordMessage" class="badge badge-ok" role="status">{{ passwordMessage }}</span>
+      <section class="card notification-card">
+        <h2 style="margin-top:0">通知渠道与检测模型开关</h2>
+        <div class="form">
+          <label>启用的通知渠道</label>
+          <div class="choice-row">
+            <label><input type="checkbox" value="console" v-model="form.channels" /> 控制台日志</label>
+            <label><input type="checkbox" value="webhook" v-model="form.channels" /> Webhook</label>
+            <label><input type="checkbox" value="feishu" v-model="form.channels" /> 飞书机器人</label>
           </div>
-          <div v-if="passwordError" class="err-banner" role="alert">{{ passwordError }}</div>
-        </form>
-      </div>
-
-      <div class="card">
+          <label>启用的 AI 检测器（保存后自动重载会话）</label>
+          <div class="choice-row">
+            <label v-for="det in allDetectors" :key="det">
+              <input type="checkbox" :value="det" v-model="form.enabled_detectors" /> {{ det }}
+            </label>
+          </div>
+          <div class="muted help-text">检测置信度可在 <RouterLink to="/settings/analysis-service" style="color:var(--accent)">分析服务</RouterLink> 页面调整。</div>
+          <div class="field-grid">
+            <label class="field" for="analysis-fps">分析帧率（fps）
+              <input id="analysis-fps" type="number" v-model.number="form.analysis_fps" min="1" max="15" class="input" />
+              <span class="muted help-text">1–15 fps，越高越耗 CPU</span>
+            </label>
+            <label class="field" for="retain-days">自动清理保留天数
+              <input id="retain-days" type="number" v-model.number="form.retain_days" min="1" max="3650" step="1" class="input" />
+              <span class="muted help-text">1–3650 天</span>
+            </label>
+            <label class="field full-field" for="notify-webhook">Webhook URL
+              <input id="notify-webhook" v-model="form.webhook_url" placeholder="https://..." class="input" />
+            </label>
+            <label class="field full-field" for="feishu-webhook">飞书机器人 Webhook
+              <input id="feishu-webhook" v-model="form.feishu_webhook" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." class="input" />
+            </label>
+          </div>
+          <div class="muted help-text">自动清理旧原始检测、已完成通知和已过期临时媒体引用，保留告警与配置。前往「数据与存储」的 <RouterLink to="/database" style="color:var(--accent)">数据库</RouterLink> 页签查看记录或预览手动清理。</div>
+          <div class="row">
+            <button class="btn btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中...' : '保存设置' }}</button>
+            <button class="btn" @click="sendTestNotify">发送测试通知</button>
+            <span v-if="saved" class="badge badge-ok">已生效</span>
+          </div>
+          <div v-if="saveError" class="err-banner">{{ saveError }}</div>
+          <RouterLink to="/alerts" class="alert-config-link">🔔 前往智能配置 · 告警规则</RouterLink>
+          <RouterLink to="/models" class="alert-config-link">🧠 前往智能配置 · 模型管理与下载</RouterLink>
+          <RouterLink to="/settings/analysis-service" class="alert-config-link">📈 分析服务状态、速度与运行详情</RouterLink>
+        </div>
+      </section>
+      <section class="card account-card">
         <div class="top-bar">
           <h2 style="margin:0">小米账号与设备接入</h2>
           <span :class="['badge', miStatus.configured ? 'badge-ok' : 'badge-low']">
@@ -28,8 +53,10 @@
         </div>
 
         <div class="form">
-          <input v-model="miLogin.username" placeholder="小米账号（手机号 / 邮箱 / 小米ID）" class="input" />
-          <input v-model="miLogin.password" type="password" placeholder="小米密码" class="input" />
+          <label for="mi-account">小米账号</label>
+          <input id="mi-account" v-model="miLogin.username" placeholder="手机号 / 邮箱 / 小米 ID" autocomplete="username" class="input" />
+          <label for="mi-password">小米密码</label>
+          <input id="mi-password" v-model="miLogin.password" type="password" autocomplete="current-password" class="input" />
           <div class="row">
             <button class="btn btn-primary" :disabled="miBusy" @click="startMiLogin(false)">
               {{ miBusy ? '登录中...' : '登录小米账号' }}
@@ -57,13 +84,17 @@
           <div v-if="miMsg" class="muted" style="font-size:13px">{{ miMsg }}</div>
         </div>
 
-        <div v-if="miStatus.configured" style="margin-top:14px">
-          <div class="row-between" style="margin-bottom:8px">
-            <strong>云端小米设备</strong>
-            <button class="btn mini-btn" @click="fetchMiDevices">{{ devLoading ? '加载中...' : '刷新设备列表' }}</button>
+        <details v-if="miStatus.configured" class="mi-devices">
+          <summary>
+            <span>云端小米设备 <span class="badge badge-low">{{ miDevices.length }} 台</span></span>
+            <span class="muted device-summary">{{ devLoading ? '加载中…' : devError ? '加载失败 · 展开重试' : '展开 / 收起' }}</span>
+          </summary>
+          <div class="device-toolbar">
+            <span class="muted help-text">选择设备接入，已接入摄像头的转换详情见下方入口。</span>
+            <button class="btn mini-btn" :disabled="devLoading" @click="fetchMiDevices">{{ devLoading ? '加载中...' : '刷新设备列表' }}</button>
           </div>
-          <div v-if="devError" class="err-banner">{{ devError }}</div>
-          <div v-if="miDevices.length" class="outbox-list">
+          <div v-if="devError" class="err-banner" role="alert">{{ devError }}</div>
+          <div v-if="miDevices.length" class="outbox-list device-list">
             <div v-for="d in miDevices" :key="d.did" class="outbox-item">
               <div class="row-between">
                 <div>
@@ -74,7 +105,10 @@
               </div>
             </div>
           </div>
-        </div>
+          <p v-else-if="!devLoading && !devError" class="muted help-text">暂无云端设备，可刷新设备列表后重试。</p>
+        </details>
+
+        <RouterLink to="/settings/stream-relay" class="alert-config-link">查看 go2rtc 与米家摄像头转换详情 →</RouterLink>
 
         <details style="margin-top:12px">
           <summary class="muted" style="cursor:pointer;font-size:12px">高级：手动导入已有 token 凭据</summary>
@@ -86,60 +120,61 @@
             <button class="btn" @click="saveMi">保存凭据 (0600)</button>
           </div>
         </details>
-      </div>
-
-      <div class="card">
-        <h2 style="margin-top:0">通知渠道与检测模型开关</h2>
-        <div class="form">
-          <label>启用的通知渠道</label>
-          <div class="row wrap">
-            <label><input type="checkbox" value="console" v-model="form.channels" /> 控制台日志</label>
-            <label><input type="checkbox" value="webhook" v-model="form.channels" /> Webhook</label>
-            <label><input type="checkbox" value="feishu" v-model="form.channels" /> 飞书机器人</label>
-          </div>
-          <label>启用的 AI 检测器（保存后自动重载会话）</label>
-          <div class="row wrap">
-            <label v-for="det in allDetectors" :key="det">
-              <input type="checkbox" :value="det" v-model="form.enabled_detectors" /> {{ det }}
-            </label>
-          </div>
-          <label for="confidence-threshold">全局检测置信度阈值（0–100%）</label>
-          <div class="row">
-            <input
-              id="confidence-threshold"
-              v-model.number="confidenceThresholdPercent"
-              type="number"
-              min="0"
-              max="100"
-              step="1"
-              class="input threshold-input"
-              @input="clearSaveFeedback"
-            />
-            <span>%</span>
-          </div>
-          <div class="muted help-text">所有摄像头统一生效。低于阈值的检测不显示检测框，也不触发新告警；达到阈值后仍须满足对应告警规则。保存成功后自动重载会话。</div>
-          <label>分析帧率（fps，1-15，越高越耗 CPU）</label>
-          <input type="number" v-model.number="form.analysis_fps" min="1" max="15" class="input" />
-          <label>Webhook URL</label>
-          <input v-model="form.webhook_url" placeholder="https://..." class="input" />
-          <label>飞书机器人 Webhook</label>
-          <input v-model="form.feishu_webhook" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." class="input" />
-          <label>自动清理保留天数</label>
-          <input type="number" v-model.number="form.retain_days" min="1" max="3650" step="1" class="input" />
-          <div class="muted help-text">自动清理旧原始检测、已完成通知和已过期临时媒体引用，保留告警与配置。前往「数据与存储」的 <RouterLink to="/database" style="color:var(--accent)">数据库</RouterLink> 页签查看记录或预览手动清理。</div>
-          <div class="row">
-            <button class="btn btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中...' : '保存设置' }}</button>
-            <button class="btn" @click="sendTestNotify">发送测试通知</button>
-            <span v-if="saved" class="badge badge-ok">已生效</span>
-          </div>
-          <div v-if="saveError" class="err-banner">{{ saveError }}</div>
-          <RouterLink to="/alerts" class="alert-config-link">🔔 前往智能配置 · 告警规则</RouterLink>
-          <RouterLink to="/models" class="alert-config-link">🧠 前往智能配置 · 模型管理与下载</RouterLink>
-          <RouterLink to="/settings/analysis-service" class="alert-config-link">📈 分析服务状态、速度与运行详情</RouterLink>
+      </section>
+      <section class="card security-card">
+        <div class="top-bar">
+          <h2 style="margin:0">登录安全</h2>
+          <button class="btn mini-btn" :disabled="securityLoading || securitySaving" @click="loadSecuritySettings">{{ securityLoading ? '加载中…' : '重新加载' }}</button>
         </div>
-      </div>
-
-      <div class="card">
+        <div class="muted help-text">登录有效期默认 30 分钟，可设置为 1–1440 分钟。到期需要重新登录；查看页面、播放和自动刷新不会延长有效期。保存后，当前登录从保存时重新计时。</div>
+        <form class="form" @submit.prevent="saveSecuritySettings">
+          <label for="session-timeout-minutes">登录有效期（分钟）</label>
+          <input id="session-timeout-minutes" v-model.number="sessionTimeoutMinutes" class="input threshold-input" type="number" min="1" max="1440" step="1" required :disabled="!securityLoaded || securityLoading || securitySaving" @input="clearSecuritySaveFeedback" />
+          <div class="row">
+            <button class="btn btn-primary" type="submit" :disabled="!securityLoaded || !validSessionTimeout || securityLoading || securitySaving">{{ securitySaving ? '保存中…' : '保存登录有效期' }}</button>
+            <span v-if="securitySaved" class="badge badge-ok" role="status">登录有效期已更新</span>
+          </div>
+          <div v-if="securityLoadError" class="err-banner" role="alert">{{ securityLoadError }}</div>
+          <div v-if="securitySaveError" class="err-banner" role="alert">{{ securitySaveError }}</div>
+        </form>
+      </section>
+      <section class="card password-card">
+        <h2 style="margin-top:0">管理员密码</h2>
+        <div class="muted help-text">更新登录密码。新密码需为 12–72 字节；保存后，其他设备上的旧会话会失效，当前设备保持登录。</div>
+        <form class="form" @submit.prevent="changeAdminPassword">
+          <label for="admin-current-password">当前密码</label>
+          <input id="admin-current-password" v-model="passwordForm.current" class="input" type="password" autocomplete="current-password" required />
+          <label for="admin-new-password">新密码</label>
+          <input id="admin-new-password" v-model="passwordForm.next" class="input" type="password" autocomplete="new-password" required />
+          <label for="admin-confirm-password">确认新密码</label>
+          <input id="admin-confirm-password" v-model="passwordForm.confirm" class="input" type="password" autocomplete="new-password" required />
+          <div class="row">
+            <button class="btn btn-primary" type="submit" :disabled="passwordBusy">{{ passwordBusy ? '更新中…' : '更新密码' }}</button>
+            <span v-if="passwordMessage" class="badge badge-ok" role="status">{{ passwordMessage }}</span>
+          </div>
+          <div v-if="passwordError" class="err-banner" role="alert">{{ passwordError }}</div>
+        </form>
+      </section>
+      <section class="card health-card">
+        <div class="top-bar">
+          <h2 style="margin:0">系统服务健康状态</h2>
+          <button class="btn" @click="refreshStatus">刷新状态</button>
+        </div>
+        <div v-if="store.systemStatus" class="status-list">
+          <div v-for="(val, key) in store.systemStatus" :key="key" class="status-item">
+            <div class="row-between">
+              <strong>{{ String(key).toUpperCase() }}</strong>
+              <span :class="['badge', val.status === 'ok' ? 'badge-ok' : 'badge-high']">{{ val.status }}</span>
+            </div>
+            <details class="service-details">
+              <summary>运行详情</summary>
+              <pre class="mini-json">{{ JSON.stringify(val, null, 2) }}</pre>
+            </details>
+          </div>
+        </div>
+        <p v-else class="muted help-text">尚未读取服务状态，可点击“刷新状态”重试。</p>
+      </section>
+      <section class="card outbox-card">
         <div class="top-bar">
           <h2 style="margin:0">通知 Outbox / 重试队列</h2>
           <button class="btn" @click="loadOutbox">刷新</button>
@@ -157,29 +192,12 @@
             <div v-if="it.last_error" class="muted" style="font-size:11px;margin-top:4px">{{ it.last_error }}</div>
           </div>
         </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="top-bar">
-        <h2 style="margin:0">系统服务健康状态</h2>
-        <button class="btn" @click="refreshStatus">刷新状态</button>
-      </div>
-      <div v-if="store.systemStatus" class="status-list">
-        <div v-for="(val, key) in store.systemStatus" :key="key" class="status-item">
-          <div class="row-between">
-            <strong>{{ String(key).toUpperCase() }}</strong>
-            <span :class="['badge', val.status === 'ok' ? 'badge-ok' : 'badge-high']">{{ val.status }}</span>
-          </div>
-          <pre class="mini-json">{{ JSON.stringify(val, null, 2) }}</pre>
-        </div>
-      </div>
-    </div>
+      </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, type MiLoginResp } from '../api/client'
 import { useButlerStore } from '../stores/butler'
@@ -193,7 +211,19 @@ const passwordForm = ref({ current: '', next: '', confirm: '' })
 const passwordBusy = ref(false)
 const passwordMessage = ref('')
 const passwordError = ref('')
-const confidenceThresholdPercent = ref<number | string>(50)
+const sessionTimeoutMinutes = ref<number | string>(30)
+const securityLoaded = ref(false)
+const securityLoading = ref(false)
+const securitySaving = ref(false)
+const securitySaved = ref(false)
+const securityLoadError = ref('')
+const securitySaveError = ref('')
+const validSessionTimeout = computed(() => {
+  const minutes = Number(sessionTimeoutMinutes.value)
+  return Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440
+})
+let securitySequence = 0
+let securityDisposed = false
 const miBusy = ref(false)
 const devLoading = ref(false)
 const miMsg = ref('')
@@ -211,18 +241,62 @@ const form = ref({
   webhook_url: '',
   feishu_webhook: '',
   retain_days: 7,
-  confidence_threshold: 0.5,
   enabled_detectors: [...allDetectors],
   analysis_fps: 5,
 })
 
+async function loadSecuritySettings() {
+  if (securityLoading.value || securitySaving.value) return
+  const sequence = ++securitySequence
+  securityLoading.value = true
+  securityLoaded.value = false
+  securityLoadError.value = ''
+  securitySaved.value = false
+  try {
+    const settings = await api.getSecuritySettings()
+    if (securityDisposed || sequence !== securitySequence) return
+    const minutes = settings.session_timeout_minutes
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error('服务返回了无效的登录有效期。')
+    sessionTimeoutMinutes.value = minutes
+    securityLoaded.value = true
+  } catch (error: any) {
+    if (!securityDisposed && sequence === securitySequence) securityLoadError.value = error?.message || '登录安全设置加载失败，请重试。'
+  } finally {
+    if (!securityDisposed && sequence === securitySequence) securityLoading.value = false
+  }
+}
+
+function clearSecuritySaveFeedback() {
+  securitySaved.value = false
+  securitySaveError.value = ''
+}
+
+async function saveSecuritySettings() {
+  if (!securityLoaded.value || securityLoading.value || securitySaving.value) return
+  clearSecuritySaveFeedback()
+  if (!validSessionTimeout.value) {
+    securitySaveError.value = '登录有效期必须是 1–1440 之间的整数分钟。'
+    return
+  }
+  const sequence = ++securitySequence
+  securitySaving.value = true
+  try {
+    const settings = await api.putSecuritySettings(Number(sessionTimeoutMinutes.value))
+    if (securityDisposed || sequence !== securitySequence) return
+    sessionTimeoutMinutes.value = settings.session_timeout_minutes
+    securitySaved.value = true
+  } catch (error: any) {
+    if (!securityDisposed && sequence === securitySequence) securitySaveError.value = error?.message || '登录有效期保存失败，设置尚未生效。'
+  } finally {
+    if (!securityDisposed && sequence === securitySequence) securitySaving.value = false
+  }
+}
+
 async function load() {
   const s = await api.getSettings()
-  form.value = { ...form.value, ...s }
-  const configuredThreshold = Number(s?.confidence_threshold)
-  confidenceThresholdPercent.value = Number.isFinite(configuredThreshold) && configuredThreshold >= 0 && configuredThreshold <= 1
-    ? configuredThreshold * 100
-    : 50
+  const settings = { ...s }
+  delete settings.confidence_threshold
+  form.value = { ...form.value, ...settings }
   try {
     miStatus.value = await api.getMiCreds()
     if (miStatus.value.configured) {
@@ -298,7 +372,7 @@ async function onboardMiDevice(d: any) {
     id,
     name: d.name || d.model,
     mi_device_id: d.did,
-    internal_rtsp_url: `xiaomi://${uid}:cn@${d.localip}?did=${d.did}&model=${d.model}&subtype=2`,
+    internal_rtsp_url: `xiaomi://${uid}:cn@${d.localip}?did=${encodeURIComponent(d.did)}&model=${encodeURIComponent(d.model)}`,
     mode: 'home',
     enabled: true,
   })
@@ -320,19 +394,12 @@ async function retryItem(id: string) {
 }
 
 async function save() {
-  const percent = Number(confidenceThresholdPercent.value)
-  if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
-    saved.value = false
-    saveError.value = '置信度阈值必须是 0 到 100 之间的数字。'
-    return
-  }
-
+  if (saving.value) return
   saving.value = true
   saved.value = false
   saveError.value = ''
   try {
-    await api.putSettings({ ...form.value, confidence_threshold: percent / 100 })
-    form.value = { ...form.value, confidence_threshold: percent / 100 }
+    await api.putSettings({ ...form.value })
     saved.value = true
     setTimeout(() => (saved.value = false), 2500)
   } catch (e: any) {
@@ -367,11 +434,6 @@ async function changeAdminPassword() {
   }
 }
 
-function clearSaveFeedback() {
-  saved.value = false
-  saveError.value = ''
-}
-
 async function sendTestNotify() {
   await api.testNotify()
   await loadOutbox()
@@ -389,37 +451,91 @@ function refreshStatus() {
 }
 
 onMounted(load)
+onMounted(loadSecuritySettings)
+onUnmounted(() => { securityDisposed = true; securitySequence++ })
 </script>
 
 <style scoped>
-.settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-areas:
+    "notification notification"
+    "account account"
+    "security password"
+    "health outbox";
+  gap: 20px;
+  align-items: start;
+}
 .settings-grid > *, .card, .form, .row > *, .row-between > *, .top-bar > * { min-width: 0; }
 .card { overflow-wrap: anywhere; }
-.col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.card h2 { font-size: 18px; line-height: 1.5; }
+.security-card { grid-area: security; }
+.password-card { grid-area: password; }
+.health-card { grid-area: health; }
+.account-card { grid-area: account; }
+.notification-card { grid-area: notification; }
+.outbox-card { grid-area: outbox; }
 .form { display: flex; flex-direction: column; gap: 10px; }
+.form > label, .field { font-size: 13px; font-weight: 500; }
+.card > .help-text + .form { margin-top: 16px; }
+.form > label:not(:first-child) { margin-top: 4px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.wrap { flex-wrap: wrap; }
 .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap; }
 .input { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; width: 100%; min-width: 0; max-width: 100%; }
+.field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 4px; }
+.field { display: grid; align-content: start; gap: 7px; min-width: 0; }
+.field .help-text { font-weight: 400; }
+.full-field { grid-column: 1 / -1; }
+.choice-row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.choice-row label { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 12px; cursor: pointer; }
+.choice-row label:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: rgba(56,189,248,.07); }
+.choice-row input { margin: 0; accent-color: var(--accent); }
 .twofa-box { background: rgba(56,189,248,.1); border: 1px solid var(--accent); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .twofa-box .code-input { flex: 1 1 160px; width: auto; }
 .err-banner { background: rgba(239,68,68,.15); border: 1px solid var(--danger); color: #fca5a5; border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-bottom: 8px; }
-.status-list, .outbox-list { display: flex; flex-direction: column; gap: 10px; }
+.status-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.outbox-list { display: flex; flex-direction: column; gap: 10px; }
+.mi-devices { margin-top: 14px; border: 1px solid var(--border); border-radius: 8px; }
+.mi-devices summary { cursor: pointer; padding: 12px; font-size: 13px; }
+.mi-devices summary > span:first-child { font-weight: 600; }
+.mi-devices summary .badge { margin-left: 6px; }
+.device-summary { margin-left: 12px; font-size: 12px; }
+.device-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 0 12px 12px; }
+.mi-devices > .err-banner, .mi-devices > p { margin: 0 12px 12px; }
+.device-list { max-height: 380px; overflow-y: auto; padding: 0 12px 12px; }
 .status-item, .outbox-item { background: var(--panel-alt); padding: 10px; border-radius: 8px; border: 1px solid var(--border); min-width: 0; }
 .mini-json { margin: 6px 0 0 0; max-width: 100%; font-size: 11px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.service-details { margin-top: 8px; font-size: 12px; }
+.service-details summary { color: var(--muted); cursor: pointer; }
 .mini-btn { font-size: 12px; padding: 4px 10px; }
+.alert-config-link { display: block; margin-top: 12px; color: var(--accent); font-size: 13px; }
+.form .alert-config-link { margin-top: 0; }
 .muted { color: var(--muted); }
 .threshold-input { max-width: 130px; }
-.help-text { font-size: 12px; }
-@media (max-width: 1120px) { .settings-grid { grid-template-columns: minmax(0, 1fr); } }
+.help-text { font-size: 12px; line-height: 1.7; }
+@media (max-width: 820px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "notification"
+      "account"
+      "security"
+      "password"
+      "health"
+      "outbox";
+    gap: 16px;
+  }
+}
 @media (max-width: 600px) {
-  .settings-grid { gap: 16px; }
   .top-bar { align-items: flex-start; }
-  .top-bar h2, .card > h2 { font-size: 20px; line-height: 1.4; }
+  .top-bar h2, .card > h2 { font-size: 18px; line-height: 1.4; }
   .row, .row-between { gap: 8px; }
-  .wrap label { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; }
+  .field-grid { gap: 12px; }
+  .choice-row label { min-height: 40px; }
   .twofa-box .row { align-items: stretch; }
   .twofa-box .code-input { flex-basis: 100%; width: 100%; }
 }
+@media (max-width: 420px) { .status-list, .field-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

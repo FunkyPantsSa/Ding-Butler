@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,7 +46,18 @@ type Handler struct {
 	mediaClient      mediav1.MediaServiceClient
 	analyzerClient   analyzerv1.AnalyzerServiceClient
 	startedAt        time.Time
+	ruleSimulation   simulationGate
+	logins           loginLimiter
 	databasePreviews databasePreviewRegistry
+	startBackground  func(func(context.Context))
+}
+
+type RouterOption func(*Handler)
+
+// WithBackgroundRunner lets the service wait for settings-triggered work before
+// closing its database and internal clients during shutdown.
+func WithBackgroundRunner(run func(func(context.Context))) RouterOption {
+	return func(h *Handler) { h.startBackground = run }
 }
 
 func NewRouter(
@@ -59,25 +71,35 @@ func NewRouter(
 	reporter *report.Generator,
 	mediaClient mediav1.MediaServiceClient,
 	analyzerClient analyzerv1.AnalyzerServiceClient,
+	options ...RouterOption,
 ) http.Handler {
 	h := &Handler{
-		cfg:            cfg,
-		st:             st,
-		rdb:            rdb,
-		auth:           authMgr,
-		streamMgr:      streamMgr,
-		consumer:       consumer,
-		sse:            sse,
-		reporter:       reporter,
-		mediaClient:    mediaClient,
-		analyzerClient: analyzerClient,
-		startedAt:      time.Now(),
+		cfg:             cfg,
+		st:              st,
+		rdb:             rdb,
+		auth:            authMgr,
+		streamMgr:       streamMgr,
+		consumer:        consumer,
+		sse:             sse,
+		reporter:        reporter,
+		mediaClient:     mediaClient,
+		analyzerClient:  analyzerClient,
+		startedAt:       time.Now(),
+		startBackground: func(work func(context.Context)) { go work(context.Background()) },
+	}
+	for _, option := range options {
+		option(h)
 	}
 
+	if st != nil {
+		authMgr.SetSessionStore(st)
+	}
+	authMgr.ConfigureCookieSecurity(cfg.CookieSecure)
+
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(requestDiagnostics(log.Default()))
 	r.Use(middleware.Recoverer)
-	r.Use(corsMiddleware)
+	r.Use(h.requestSecurity)
 
 	r.Get("/healthz", h.handleHealth)
 	r.Get("/metrics", h.handleMetrics)
@@ -91,6 +113,8 @@ func NewRouter(
 		api.Group(func(priv chi.Router) {
 			priv.Use(h.requireAuth)
 			priv.Put("/auth/password", h.handleChangePassword)
+			priv.Get("/settings/security", h.handleGetSecuritySettings)
+			priv.Put("/settings/security", h.handlePutSecuritySettings)
 
 			priv.Get("/streams", h.handleListStreams)
 			priv.Post("/streams", h.handleCreateStream)
@@ -102,6 +126,7 @@ func NewRouter(
 			priv.Post("/streams/{id}/reconnect", h.handleReconnectStream)
 			priv.Post("/streams/{id}/ptz", h.handlePTZ)
 			priv.Post("/streams/{id}/mode", h.handleMode)
+			priv.Post("/streams/{id}/analysis-settings", h.handleAnalysisSettings)
 			priv.Get("/streams/{id}/presets", h.handleListPresets)
 			priv.Put("/streams/{id}/presets", h.handleUpsertPreset)
 			priv.Delete("/streams/{id}/presets/{preset_id}", h.handleDeletePreset)
@@ -113,6 +138,7 @@ func NewRouter(
 			priv.Put("/streams/{id}/calibration", h.handlePutCalibration)
 			priv.Post("/streams/{id}/analysis", h.handleSetAnalysis)
 			priv.Get("/streams/{id}/detections", h.handleStreamDetections)
+			priv.Get("/streams/{id}/live-detections", h.handleLiveDetections)
 			priv.Get("/streams/{id}/calibrations", h.handleStreamCalibrations)
 			priv.Get("/calibrations", h.handleListCalibrations)
 
@@ -126,6 +152,7 @@ func NewRouter(
 			priv.Post("/mi/login/verify", h.handleProxyMiVerify)
 
 			priv.Get("/events", h.handleListEvents)
+			priv.Get("/events/stats", h.handleEventStats)
 			priv.Get("/events/stream", h.handleSSE)
 			priv.Get("/events/{id}", h.handleGetEvent)
 			priv.Post("/events/{id}", h.handleUpdateEvent)
@@ -139,6 +166,16 @@ func NewRouter(
 
 			priv.Get("/settings/notifications", h.handleGetSettings)
 			priv.Put("/settings/notifications", h.handlePutSettings)
+			priv.Get("/alert-capabilities", h.handleAlertCapabilities)
+			priv.Get("/alert-rules", h.handleListAlertRules)
+			priv.Post("/alert-rules", h.handleCreateAlertRule)
+			priv.Post("/alert-rules/validate", h.handleValidateAlertRule)
+			priv.Get("/alert-rules/{id}", h.handleGetAlertRule)
+			priv.Put("/alert-rules/{id}", h.handleUpdateAlertRule)
+			priv.Delete("/alert-rules/{id}", h.handleDeleteAlertRule)
+			priv.Post("/alert-rules/{id}/simulate", h.handleSimulateAlertRule)
+			priv.Get("/settings/zone-types", h.handleGetZoneTypes)
+			priv.Put("/settings/zone-types", h.handlePutZoneTypes)
 			priv.Get("/settings/alerts", h.handleGetAlertSettings)
 			priv.Put("/settings/alerts", h.handlePutAlertSettings)
 			priv.Post("/settings/test-notify", h.handleTestNotify)
@@ -149,6 +186,8 @@ func NewRouter(
 			priv.Post("/database/cleanup/preview", h.handleDatabaseCleanupPreview)
 			priv.Post("/database/cleanup", h.handleDatabaseCleanup)
 			h.registerStorageAdminRoutes(priv)
+			h.registerRecordingCleanupRoutes(priv)
+			h.registerStreamDiagnosticRoutes(priv)
 			h.registerRedisAdminRoutes(priv)
 			priv.Get("/analyzer/models", h.handleAnalyzerModels)
 			priv.Post("/analyzer/models/downloads", h.handleAnalyzerModelDownloads)
@@ -168,20 +207,15 @@ func NewRouter(
 
 func (h *Handler) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !h.cfg.AuthOptional && h.st != nil {
-			credential, err := h.st.AdminCredential(r.Context())
-			if err == nil {
-				h.auth.SetDatabaseCredential(credential.Username, credential.PasswordHash, credential.Version, credential.MustChangePassword)
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
-				return
-			}
+		if err := h.refreshAuthentication(r); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
+			return
 		}
 		if _, ok := h.auth.VerifyRequest(r); !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		if h.auth.MustChangePassword() && r.URL.Path != "/api/auth/password" {
+		if !h.cfg.AuthOptional && h.auth.MustChangePassword() && r.URL.Path != "/api/auth/password" {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "password change required"})
 			return
 		}
@@ -203,6 +237,16 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_ = h.st.DB().QueryRow(`SELECT COUNT(*) FROM notification_outbox WHERE status = 'pending'`).Scan(&outboxPending)
 	fmt.Fprintf(w, "bff_uptime_seconds %d\n", int64(time.Since(h.startedAt).Seconds()))
 	fmt.Fprintf(w, "outbox_pending %d\n", outboxPending)
+	var rulePending, ruleStates, ruleEnabled int
+	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM rule_matches WHERE completed_at=0`).Scan(&rulePending) == nil {
+		fmt.Fprintf(w, "rule_matches_pending %d\n", rulePending)
+	}
+	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM rule_runtime_state WHERE expires_at>?`, time.Now().UnixMilli()).Scan(&ruleStates) == nil {
+		fmt.Fprintf(w, "rule_runtime_states %d\n", ruleStates)
+	}
+	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM alert_rules WHERE enabled=1 AND deleted_at=0`).Scan(&ruleEnabled) == nil {
+		fmt.Fprintf(w, "alert_rules_enabled %d\n", ruleEnabled)
+	}
 
 	if streams, err := h.st.ListStreams(r.Context()); err == nil {
 		for _, s := range streams {
@@ -223,7 +267,7 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = rows.Close()
 	}
-	if rows, err := h.st.DB().Query(`SELECT event_type, COUNT(*) FROM business_events GROUP BY event_type`); err == nil {
+	if rows, err := h.st.DB().Query(`SELECT event_type, COUNT(*) FROM (SELECT CASE WHEN rule_id LIKE 'ar_%' THEN 'custom' ELSE event_type END AS event_type FROM business_events) AS classified_events GROUP BY event_type`); err == nil {
 		for rows.Next() {
 			var t string
 			var c int
@@ -246,57 +290,67 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !h.allowLogin(w, r) {
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	valid := false
-	if h.st != nil && !h.cfg.AuthOptional {
-		credential, err := h.st.AdminCredential(r.Context())
-		if err == nil && credential.Username == body.Username && auth.VerifyPassword(credential.PasswordHash, body.Password) {
-			h.auth.SetDatabaseCredential(credential.Username, credential.PasswordHash, credential.Version, credential.MustChangePassword)
-			valid = true
-		}
-	} else {
-		valid = h.auth.CheckCredentials(body.Username, body.Password)
+	if err := h.refreshAuthentication(r); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
+		return
 	}
+	version, valid := h.auth.CheckCredentialsVersion(body.Username, body.Password)
 	if !valid {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
 	}
-	h.auth.IssueSessionCookie(w, body.Username)
+	if err := h.auth.RevokeSession(r); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not renew session"})
+		return
+	}
+	session, err := h.auth.IssueSessionForCredential(w, r, body.Username, version)
+	if err != nil {
+		if errors.Is(err, auth.ErrCredentialChanged) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credentials changed; sign in again"})
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not create session"})
+		return
+	}
+	h.loginSucceeded(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                   true,
-		"username":             body.Username,
-		"must_change_password": h.auth.MustChangePassword(),
+		"ok": true, "username": body.Username,
+		"must_change_password": !h.cfg.AuthOptional && h.auth.MustChangePassword(),
+		"expires_at":           session.ExpiresAt, "session_timeout_minutes": h.auth.SessionTimeoutMinutes(),
 	})
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	h.auth.ClearSessionCookie(w)
+	if err := h.auth.RevokeSession(r); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not revoke session; try again"})
+		return
+	}
+	h.auth.ClearSessionCookieForRequest(w, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	if h.st != nil && !h.cfg.AuthOptional {
-		credential, err := h.st.AdminCredential(r.Context())
-		if err == nil {
-			h.auth.SetDatabaseCredential(credential.Username, credential.PasswordHash, credential.Version, credential.MustChangePassword)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
-			return
-		}
+	if err := h.refreshAuthentication(r); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication unavailable"})
+		return
 	}
-	user, ok := h.auth.VerifyRequest(r)
+	session, ok := h.auth.RequestSession(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated":        ok,
-		"username":             user,
+		"authenticated": ok, "username": session.Username,
 		"auth_optional":        h.cfg.AuthOptional,
 		"must_change_password": ok && !h.cfg.AuthOptional && h.auth.MustChangePassword(),
+		"expires_at":           session.ExpiresAt, "session_timeout_minutes": h.auth.SessionTimeoutMinutes(),
 	})
 }
 
@@ -316,7 +370,7 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	credential, err := h.st.AdminCredential(r.Context())
 	if err != nil || credential.Username != username || !auth.VerifyPassword(credential.PasswordHash, body.CurrentPassword) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password is incorrect"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "current password is incorrect"})
 		return
 	}
 	if len(body.NewPassword) < 12 || len(body.NewPassword) > 72 || strings.TrimSpace(body.NewPassword) == "" {
@@ -338,8 +392,18 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.auth.SetDatabaseCredential(username, newHash, version, false)
-	h.auth.IssueSessionCookie(w, username)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "must_change_password": false})
+	var session auth.Session
+	if h.cfg.AuthOptional {
+		session, err = h.auth.IssueSessionForCredential(w, r, username, version)
+	} else {
+		session, err = h.auth.RenewSessionForCredential(w, r, username, version, nil)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "password changed; sign in again"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "must_change_password": false,
+		"expires_at": session.ExpiresAt, "session_timeout_minutes": h.auth.SessionTimeoutMinutes()})
 }
 
 func (h *Handler) handleUpdateStream(w http.ResponseWriter, r *http.Request) {
@@ -354,11 +418,13 @@ func (h *Handler) handleUpdateStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name            string `json:"name"`
-		MiDeviceID      string `json:"mi_device_id"`
-		InternalRTSPURL string `json:"internal_rtsp_url"`
-		Mode            string `json:"mode"`
-		Enabled         *bool  `json:"enabled"`
+		Name               string  `json:"name"`
+		MiDeviceID         string  `json:"mi_device_id"`
+		InternalRTSPURL    string  `json:"internal_rtsp_url"`
+		AnalysisResolution *string `json:"analysis_resolution"`
+		AnalysisFPS        *int    `json:"analysis_fps"`
+		Mode               string  `json:"mode"`
+		Enabled            *bool   `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -378,6 +444,16 @@ func (h *Handler) handleUpdateStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Enabled != nil {
 		cur.Enabled = *body.Enabled
+	}
+	if body.AnalysisResolution != nil {
+		cur.AnalysisResolution = *body.AnalysisResolution
+	}
+	if body.AnalysisFPS != nil {
+		cur.AnalysisFPS = *body.AnalysisFPS
+	}
+	if !store.ValidAnalysisResolution(cur.AnalysisResolution) || !store.ValidAnalysisFPS(cur.AnalysisFPS) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera analysis settings"})
+		return
 	}
 	if err := h.st.UpsertStream(r.Context(), *cur); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -443,13 +519,15 @@ func (h *Handler) handleExportStreams(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleImportStreams(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Streams []struct {
-			ID              string               `json:"id"`
-			Name            string               `json:"name"`
-			MiDeviceID      string               `json:"mi_device_id"`
-			InternalRTSPURL string               `json:"internal_rtsp_url"`
-			Mode            string               `json:"mode"`
-			Enabled         *bool                `json:"enabled"`
-			Presets         []store.StreamPreset `json:"presets"`
+			ID                 string               `json:"id"`
+			Name               string               `json:"name"`
+			MiDeviceID         string               `json:"mi_device_id"`
+			InternalRTSPURL    string               `json:"internal_rtsp_url"`
+			AnalysisResolution string               `json:"analysis_resolution"`
+			AnalysisFPS        int                  `json:"analysis_fps"`
+			Mode               string               `json:"mode"`
+			Enabled            *bool                `json:"enabled"`
+			Presets            []store.StreamPreset `json:"presets"`
 		} `json:"streams"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -459,6 +537,10 @@ func (h *Handler) handleImportStreams(w http.ResponseWriter, r *http.Request) {
 	for _, item := range body.Streams {
 		if item.ID != "" && item.Name != "" && !validStreamID(item.ID) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stream id must contain only letters, digits, underscores or hyphens"})
+			return
+		}
+		if !store.ValidAnalysisResolution(item.AnalysisResolution) || !store.ValidAnalysisFPS(item.AnalysisFPS) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera analysis settings"})
 			return
 		}
 	}
@@ -475,12 +557,14 @@ func (h *Handler) handleImportStreams(w http.ResponseWriter, r *http.Request) {
 			en = *item.Enabled
 		}
 		st := store.Stream{
-			ID:              item.ID,
-			Name:            item.Name,
-			MiDeviceID:      item.MiDeviceID,
-			InternalRTSPURL: item.InternalRTSPURL,
-			Mode:            item.Mode,
-			Enabled:         en,
+			ID:                 item.ID,
+			Name:               item.Name,
+			MiDeviceID:         item.MiDeviceID,
+			InternalRTSPURL:    item.InternalRTSPURL,
+			AnalysisResolution: item.AnalysisResolution,
+			AnalysisFPS:        item.AnalysisFPS,
+			Mode:               item.Mode,
+			Enabled:            en,
 		}
 		if err := h.st.UpsertStream(r.Context(), st); err == nil {
 			imported++
@@ -631,9 +715,9 @@ func (h *Handler) proxyMediaJSON(w http.ResponseWriter, r *http.Request, method,
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaSignSecret)
+	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaServiceTokenValue())
 	client := &http.Client{Timeout: 12 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := doServiceRequest(client, req, "media")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -698,12 +782,14 @@ func (h *Handler) handleListStreams(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID              string `json:"id"`
-		Name            string `json:"name"`
-		MiDeviceID      string `json:"mi_device_id"`
-		InternalRTSPURL string `json:"internal_rtsp_url"`
-		Mode            string `json:"mode"`
-		Enabled         *bool  `json:"enabled"`
+		ID                 string `json:"id"`
+		Name               string `json:"name"`
+		MiDeviceID         string `json:"mi_device_id"`
+		InternalRTSPURL    string `json:"internal_rtsp_url"`
+		AnalysisResolution string `json:"analysis_resolution"`
+		AnalysisFPS        int    `json:"analysis_fps"`
+		Mode               string `json:"mode"`
+		Enabled            *bool  `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -720,17 +806,26 @@ func (h *Handler) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 	if body.InternalRTSPURL == "" {
 		body.InternalRTSPURL = "mock://" + body.ID
 	}
+	if body.AnalysisResolution == "" {
+		body.AnalysisResolution = "original"
+	}
+	if !store.ValidAnalysisResolution(body.AnalysisResolution) || !store.ValidAnalysisFPS(body.AnalysisFPS) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera analysis settings"})
+		return
+	}
 	enabled := true
 	if body.Enabled != nil {
 		enabled = *body.Enabled
 	}
 	st := store.Stream{
-		ID:              body.ID,
-		Name:            body.Name,
-		MiDeviceID:      body.MiDeviceID,
-		InternalRTSPURL: body.InternalRTSPURL,
-		Mode:            body.Mode,
-		Enabled:         enabled,
+		ID:                 body.ID,
+		Name:               body.Name,
+		MiDeviceID:         body.MiDeviceID,
+		InternalRTSPURL:    body.InternalRTSPURL,
+		AnalysisResolution: body.AnalysisResolution,
+		AnalysisFPS:        body.AnalysisFPS,
+		Mode:               body.Mode,
+		Enabled:            enabled,
 	}
 	if err := h.st.UpsertStream(r.Context(), st); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -803,6 +898,55 @@ func (h *Handler) handleMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stream_id": id, "mode": body.Mode})
+}
+
+func (h *Handler) handleAnalysisSettings(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	current, err := h.st.GetStream(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "stream not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "stream unavailable"})
+		return
+	}
+	var body struct {
+		AnalysisResolution *string `json:"analysis_resolution"`
+		AnalysisFPS        *int    `json:"analysis_fps"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || body.AnalysisResolution == nil && body.AnalysisFPS == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "analysis_resolution or analysis_fps is required"})
+		return
+	}
+	if body.AnalysisResolution != nil {
+		if !store.ValidAnalysisResolution(*body.AnalysisResolution) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "analysis_resolution must be original, 1080p, 720p, 480p or 360p"})
+			return
+		}
+		current.AnalysisResolution = *body.AnalysisResolution
+	}
+	if body.AnalysisFPS != nil {
+		if !store.ValidAnalysisFPS(*body.AnalysisFPS) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "analysis_fps must be 0 or 1..15"})
+			return
+		}
+		current.AnalysisFPS = *body.AnalysisFPS
+	}
+	active := h.streamMgr != nil && h.streamMgr.AnalysisActive(r.Context(), id)
+	if err := h.st.UpsertStream(r.Context(), *current); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save analysis settings"})
+		return
+	}
+	if active {
+		if err := h.streamMgr.ReloadAnalysis(r.Context(), *current); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "analysis settings were saved, but the running analysis could not be restarted", "configuration_saved": true, "analysis_active": true})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stream": current, "analysis_active": active})
 }
 
 func (h *Handler) handleSetAnalysis(w http.ResponseWriter, r *http.Request) {
@@ -1107,20 +1251,29 @@ func (h *Handler) handleSegments(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]segItem, 0, len(res.Segments))
 	for _, s := range res.Segments {
+		if s == nil || s.StreamId != id {
+			continue
+		}
 		mimeType := "video/mp4"
 		if s.Codec == "mjpeg-mock" || strings.EqualFold(filepath.Ext(s.Path), ".jpg") || strings.EqualFold(filepath.Ext(s.Path), ".jpeg") {
 			mimeType = "image/jpeg"
 		}
 		refID := "ref_" + s.SegmentId
-		_ = h.st.InsertMediaRef(r.Context(), store.MediaRef{
-			RefID:     refID,
-			StreamID:  s.StreamId,
-			Kind:      "segment",
-			Path:      s.Path,
-			StartPTS:  s.StartPts,
-			EndPTS:    s.EndPts,
-			CreatedAt: time.Now().UnixMilli(),
+		available, err := h.st.EnsureSegmentMediaRef(ctx, s.SegmentId, store.MediaRef{
+			RefID:       refID,
+			StreamID:    s.StreamId,
+			Path:        s.Path,
+			StartWallMS: s.StartWallMs,
+			EndWallMS:   s.EndWallMs,
+			CreatedAt:   time.Now().UnixMilli(),
 		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not prepare playback media"})
+			return
+		}
+		if !available {
+			continue
+		}
 		items = append(items, segItem{
 			SegmentID:   s.SegmentId,
 			StreamID:    s.StreamId,
@@ -1169,14 +1322,24 @@ func (h *Handler) handleGetCalibration(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	if _, err := h.st.GetStream(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+		return
+	}
 	var body struct {
 		PresetID    int            `json:"preset_id"`
 		ResolutionW int            `json:"resolution_w"`
 		ResolutionH int            `json:"resolution_h"`
 		Polygons    map[string]any `json:"polygons"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		writeJSON(w, 400, map[string]string{"error": "expected one calibration object"})
 		return
 	}
 	if body.ResolutionW <= 0 {
@@ -1187,6 +1350,24 @@ func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Polygons == nil {
 		body.Polygons = map[string]any{}
+	}
+	previous, err := h.st.GetLatestCalibration(r.Context(), id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, 500, map[string]string{"error": "could not read calibration"})
+		return
+	}
+	version := 1
+	if previous != nil {
+		version = previous.Version + 1
+	}
+	body.Polygons, err = store.PrepareCalibrationZones(id, version, body.Polygons, previous)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if err = h.validateReferencedZones(r, id, body.Polygons); err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
 	}
 	// Try to capture a snapshot from media to store as the base image for this
 	// calibration version. If media is unavailable or fails, snapshotRef stays
@@ -1232,6 +1413,10 @@ func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if q.Has("page") || q.Has("page_size") {
+		h.handleListEventPage(w, r)
+		return
+	}
 	fromMS, _ := strconv.ParseInt(q.Get("from"), 10, 64)
 	toMS, _ := strconv.ParseInt(q.Get("to"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
@@ -1272,8 +1457,18 @@ func (h *Handler) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 	if body.Status == "" {
 		body.Status = "acked"
 	}
+	switch body.Status {
+	case "acked", "confirmed", "false_positive":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be acked, confirmed or false_positive"})
+		return
+	}
 	if err := h.st.UpdateBusinessEventStatus(r.Context(), id, body.Status); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
+		} else {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not update event status"})
+		}
 		return
 	}
 	if body.Status == "false_positive" {
@@ -1327,6 +1522,16 @@ func (h *Handler) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	validSession := func() bool {
+		if h.refreshAuthentication(r) != nil {
+			return false
+		}
+		_, ok := h.auth.VerifyRequest(r)
+		return ok && (h.cfg.AuthOptional || !h.auth.MustChangePassword())
+	}
+	// Recheck revocation, credential changes and timeout during an open stream.
+	checkSession := time.NewTicker(time.Second)
+	defer checkSession.Stop()
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 
@@ -1334,7 +1539,17 @@ func (h *Handler) handleSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case rec := <-ch:
+		case <-checkSession.C:
+			if !validSession() {
+				return
+			}
+		case rec, ok := <-ch:
+			if !ok {
+				return // A slow subscriber reconnects and replays from its last ID.
+			}
+			if !validSession() {
+				return
+			}
 			_, _ = fmt.Fprintf(w, "id: %s\nevent: business_event\ndata: %s\n\n", rec.ID, string(rec.Raw))
 			flusher.Flush()
 		case <-heartbeat.C:
@@ -1444,31 +1659,36 @@ func (h *Handler) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	go h.streamMgr.BootstrapStreams(context.Background())
+	h.startBackground(h.streamMgr.BootstrapStreams)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": obj})
 }
 
 func (h *Handler) handleGetAlertSettings(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, rules.CurrentAlertSettings(r.Context(), h.st))
+	settings, err := rules.LoadAlertSettings(r.Context(), h.st)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "告警配置暂不可用，请稍后重试"})
+		return
+	}
+	writeJSON(w, http.StatusOK, settings)
 }
 
 func (h *Handler) handlePutAlertSettings(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	current, err := rules.LoadAlertSettings(r.Context(), h.st)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "告警配置暂不可用，未保存更改"})
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not read settings"})
 		return
 	}
-	settings, err := rules.MergeAlertSettings(rules.CurrentAlertSettings(r.Context(), h.st), raw)
+	settings, err := rules.MergeAlertSettings(current, raw)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	encoded, err := json.Marshal(settings)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not encode settings"})
-		return
-	}
-	if err := h.st.PutSetting(ctxOrReq(r), "alert_rules", string(encoded)); err != nil {
+	if err := rules.SaveAlertSettings(r.Context(), h.st, settings, h.ruleActor(r)); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1546,19 +1766,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // snapshotURLOrNil returns "/api/media/"+ref when ref is non-empty, else nil

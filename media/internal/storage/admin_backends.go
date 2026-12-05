@@ -264,6 +264,10 @@ func (s *s3Admin) stat(ctx context.Context, key string) (Object, error) {
 	}
 	info, err := s.storage.client.StatObject(ctx, s.storage.bucket, s.storage.key(key), minio.StatObjectOptions{})
 	if err != nil {
+		response := minio.ToErrorResponse(err)
+		if response.Code == "NoSuchKey" || response.Code == "NoSuchVersion" || response.Code == "NotFound" {
+			return Object{}, os.ErrNotExist
+		}
 		return Object{}, err
 	}
 	return Object{Key: key, SizeBytes: info.Size, LastModified: info.LastModified.UnixMilli(), etag: info.ETag, version: info.VersionID}, nil

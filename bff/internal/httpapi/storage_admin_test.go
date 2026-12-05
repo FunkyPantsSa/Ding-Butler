@@ -13,7 +13,7 @@ import (
 )
 
 func storageProxyRouter(base string, optional bool) http.Handler {
-	cfg := config.Config{MediaInternalBase: base, MediaSignSecret: "test-media-service-secret", AuthOptional: optional}
+	cfg := config.Config{MediaInternalBase: base, MediaServiceToken: "test-media-service-secret", MediaSignSecret: "test-media-signing-secret", AuthOptional: optional}
 	return NewRouter(cfg, nil, nil, auth.New("test", "test", "admin", "test", optional), nil, nil, nil, nil, nil, nil)
 }
 
@@ -71,6 +71,25 @@ func TestStorageAdminProxyPreservesCleanupPayloadAndJSONStatus(t *testing.T) {
 		upstream.Close()
 		if reply.Code != status || reply.Body.String() != `{"deleted_count":2,"skipped_count":1}` {
 			t.Fatalf("status/payload changed: %d %s", reply.Code, reply.Body.String())
+		}
+	}
+}
+
+func TestStorageAdminProxyPreservesDirectoryIncludingEmptyRoot(t *testing.T) {
+	for _, directory := range []string{"", "images/events/2026/"} {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			query := r.URL.Query()
+			if !query.Has("directory") || query.Get("directory") != directory || query.Get("cursor") != "" || query.Get("bucket") != "" {
+				t.Errorf("directory query changed: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"directories":[],"objects":[],"next_cursor":""}`))
+		}))
+		request := httptest.NewRequest(http.MethodGet, "/api/storage/objects?directory="+strings.ReplaceAll(directory, "/", "%2F")+"&limit=50&bucket=unrelated", nil)
+		reply := httptest.NewRecorder()
+		storageProxyRouter(upstream.URL, true).ServeHTTP(reply, request)
+		upstream.Close()
+		if reply.Code != http.StatusOK {
+			t.Fatalf("directory proxy=%d %s", reply.Code, reply.Body)
 		}
 	}
 }
@@ -137,5 +156,23 @@ func TestStorageAdminProxyRejectsInvalidConfigurationWithoutEcho(t *testing.T) {
 	router.ServeHTTP(reply, httptest.NewRequest(http.MethodGet, "/api/storage", nil))
 	if reply.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing service credential returned %d", reply.Code)
+	}
+}
+
+func TestStorageAdminProxyDerivesServiceTokenWithoutSendingSigningSecret(t *testing.T) {
+	cfg := config.Config{MediaSignSecret: "test-media-signing-secret", AuthOptional: true}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token := r.Header.Get("Authorization"); token != "Bearer "+cfg.MediaServiceTokenValue() || strings.Contains(token, cfg.MediaSignSecret) {
+			t.Error("storage management sent a signing key instead of its service token")
+		}
+		_, _ = w.Write([]byte(`{"directories":[],"objects":[],"next_cursor":""}`))
+	}))
+	defer upstream.Close()
+	cfg.MediaInternalBase = upstream.URL
+	router := NewRouter(cfg, nil, nil, auth.New("test", "test", "admin", "test", true), nil, nil, nil, nil, nil, nil)
+	reply := httptest.NewRecorder()
+	router.ServeHTTP(reply, httptest.NewRequest(http.MethodGet, "/api/storage/objects?directory=", nil))
+	if reply.Code != http.StatusOK {
+		t.Fatalf("derived service token proxy=%d %s", reply.Code, reply.Body)
 	}
 }

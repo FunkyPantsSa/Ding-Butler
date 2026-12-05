@@ -2,8 +2,11 @@ package rules
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 
 	"github.com/ding-butler/mi-butler/bff/internal/store"
@@ -61,33 +64,39 @@ func DefaultAlertSettings() AlertSettings {
 	return settings
 }
 
-// CurrentAlertSettings merges stored partial settings over defaults, so adding
-// a new rule in a later version does not break older user configuration.
-func CurrentAlertSettings(ctx context.Context, st *store.Store) AlertSettings {
+// loadLegacyAlertSettings merges old partial configuration during migration.
+func loadLegacyAlertSettings(ctx context.Context, st *store.Store) (AlertSettings, error) {
 	settings := DefaultAlertSettings()
 	if st == nil {
-		return settings
+		return settings, nil
 	}
 	raw, err := st.GetSetting(ctx, alertSettingsKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return settings, nil
+	}
 	if err != nil {
-		return settings
+		return AlertSettings{}, err
 	}
 	var saved struct {
 		Rules map[string]json.RawMessage `json:"rules"`
 	}
-	if json.Unmarshal([]byte(raw), &saved) != nil {
-		return settings
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return AlertSettings{}, fmt.Errorf("invalid legacy alert settings")
+	}
+	if saved.Rules == nil {
+		return AlertSettings{}, fmt.Errorf("legacy alert settings has no rules object")
 	}
 	for key, value := range saved.Rules {
-		defaults, ok := settings.Rules[key]
-		if !ok {
+		defaults, known := settings.Rules[key]
+		if !known {
 			continue
 		}
-		if json.Unmarshal(value, &defaults) == nil && validRuleOptions(key, defaults) {
-			settings.Rules[key] = defaults
+		if err := json.Unmarshal(value, &defaults); err != nil || !validRuleOptions(key, defaults) {
+			return AlertSettings{}, fmt.Errorf("invalid legacy rule %s", key)
 		}
+		settings.Rules[key] = defaults
 	}
-	return settings
+	return settings, nil
 }
 
 // MergeAlertSettings overlays a partial update on the current values and
@@ -157,4 +166,55 @@ func validRuleOptions(key string, options RuleOptions) bool {
 
 func finiteUnit(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 && value <= 1
+}
+
+// LoadAlertSettings reads the authoritative builtin definitions. Failure pauses
+// evaluation and leaves observations pending, rather than enabling defaults.
+func LoadAlertSettings(ctx context.Context, st *store.Store) (AlertSettings, error) {
+	settings := DefaultAlertSettings()
+	if st == nil {
+		return settings, nil
+	}
+	if err := EnsureBuiltins(ctx, st); err != nil {
+		return AlertSettings{}, err
+	}
+	rows, err := st.ListAlertRuleRows(ctx)
+	if err != nil {
+		return AlertSettings{}, err
+	}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if row.BuiltinKey == "" {
+			continue
+		}
+		if _, known := ruleDefaults[row.BuiltinKey]; !known {
+			return AlertSettings{}, fmt.Errorf("unknown stored builtin rule")
+		}
+		var d Definition
+		if json.Unmarshal([]byte(row.DefinitionJSON), &d) != nil || d.Legacy == nil || !validRuleOptions(row.BuiltinKey, *d.Legacy) || d.Enabled != d.Legacy.Enabled || row.Enabled != d.Enabled {
+			return AlertSettings{}, fmt.Errorf("invalid stored builtin rule %s", row.BuiltinKey)
+		}
+		settings.Rules[row.BuiltinKey] = *d.Legacy
+		seen[row.BuiltinKey] = true
+	}
+	if len(seen) != len(ruleDefaults) {
+		return AlertSettings{}, fmt.Errorf("incomplete builtin rule repository")
+	}
+	return settings, nil
+}
+
+// CurrentAlertSettings remains a compatibility helper. Callers that execute
+// rules or serve configuration use LoadAlertSettings so errors are explicit.
+func CurrentAlertSettings(ctx context.Context, st *store.Store) AlertSettings {
+	settings, err := LoadAlertSettings(ctx, st)
+	if err == nil {
+		return settings
+	}
+	log.Printf("[rules] operation=load_alert_settings status=failed error_type=%T", err)
+	settings = DefaultAlertSettings()
+	for key, options := range settings.Rules {
+		options.Enabled = false
+		settings.Rules[key] = options
+	}
+	return settings
 }

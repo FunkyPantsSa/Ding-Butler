@@ -1,0 +1,390 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import vm from 'node:vm'
+import test from 'node:test'
+import { compileScript, parse } from '@vue/compiler-sfc'
+import { transformSync } from 'esbuild'
+import * as vue from 'vue'
+
+const require = createRequire(import.meta.url)
+const plain = value => JSON.parse(JSON.stringify(value))
+const deferred = () => {
+  let resolve, reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+const event = (id, overrides = {}) => ({ id, stream_id: 'cam1', event_type: 'fall', severity: 'high', summary: id, status: 'open', occurred_at: 200, ...overrides })
+const counts = (overrides = {}) => ({ total: 41, pending: 20, acked: 15, false_positive: 6, high: 10, ...overrides })
+function mount(overrides = {}, initialStore = {}) {
+  const source = readFileSync(new URL('../src/views/EventsView.vue', import.meta.url), 'utf8')
+  const code = transformSync(compileScript(parse(source).descriptor, { id: 'events-pagination' }).content, { loader: 'ts', format: 'cjs' }).code
+  const module = { exports: {} }, mounted = [], unmounted = [], timers = new Map()
+  const calls = { pages: [], stats: [], marks: [], clears: 0 }
+  const store = vue.reactive({ streams: [], events: [], toasts: [], sseConnected: false,
+    resetEvents() { this.events = []; this.toasts = [] }, ...initialStore })
+  const api = {
+    getEvents: async params => ({ events: [event(`page-${params.page}`)], page: Number(params.page), page_size: Number(params.page_size), has_more: Number(params.page) * Number(params.page_size) < 41 }),
+    getEventStats: async () => counts(),
+    updateEventStatus: async () => ({}), clearEvents: async () => ({}),
+    getEventDetail: async id => event(id), ...overrides,
+  }
+  const instrumented = {
+    ...api,
+    getEvents(params, signal) { calls.pages.push({ params: plain(params), signal }); return api.getEvents(params, signal) },
+    getEventStats(params, signal) { calls.stats.push({ params: plain(params), signal }); return api.getEventStats(params, signal) },
+    updateEventStatus(id, status) { calls.marks.push({ id, status }); return api.updateEventStatus(id, status) },
+    clearEvents() { calls.clears++; return api.clearEvents() },
+  }
+  let timerID = 0
+  const timerApi = {
+    setTimeout(fn) { timers.set(++timerID, fn); return timerID },
+    clearTimeout(id) { timers.delete(id) },
+  }
+  vm.runInNewContext(code, { module, exports: module.exports, console, AbortController, window: timerApi, ...timerApi,
+    require(id) {
+      if (id === 'vue') return { ...vue, onMounted(fn) { mounted.push(fn) }, onUnmounted(fn) { unmounted.push(fn) } }
+      if (id === '../api/client') return { api: instrumented }
+      if (id === '../stores/butler') return { useButlerStore: () => store }
+      if (id === 'vue-router' || id.endsWith('.vue')) return {}
+      return require(id)
+    },
+  })
+  const scope = vue.effectScope()
+  const state = scope.run(() => module.exports.default.setup({}, { expose() {} }))
+  return { state, store, calls, mounted, timers, dispose() { unmounted.forEach(fn => fn()); scope.stop() } }
+}
+
+test('event timeline loads bounded pages and gets full-filter statistics only once while paging', async () => {
+  const view = mount()
+  await view.mounted[0]()
+  assert.deepEqual(view.calls.pages[0].params, { page: '1', page_size: '20' })
+  assert.deepEqual(view.calls.stats[0].params, {})
+  assert.equal(view.state.stats.value.total, 41)
+  assert.equal(view.state.totalPages.value, 3)
+  await view.state.changePage(2)
+  assert.equal(view.state.page.value, 2)
+  assert.deepEqual(plain(view.state.events.value).map(ev => ev.id), ['page-2'])
+  assert.equal(view.calls.stats.length, 1)
+  await view.state.changePage(3)
+  await view.state.changePage(4)
+  assert.equal(view.calls.pages.length, 3, 'no request past the last page')
+  await view.state.changePage(2)
+  assert.equal(view.state.page.value, 2)
+  await view.state.changePage(0)
+  assert.equal(view.calls.pages.length, 4)
+  view.dispose()
+})
+
+test('filters reset to page one, include the whole time range in statistics, and page size changes reuse counts', async () => {
+  const view = mount()
+  await view.state.reload()
+  await view.state.changePage(2)
+  view.state.streamFilter.value = 'cam2'
+  view.state.typeFilter.value = 'fire'
+  await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-02T11:00' })
+  const filters = { stream_id: 'cam2', type: 'fire', from: String(new Date('2026-12-01T10:00').getTime()), to: String(new Date('2026-12-02T11:00').getTime()) }
+  assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '20' })
+  assert.deepEqual(view.calls.stats.at(-1).params, filters)
+  assert.equal(view.state.page.value, 1)
+  view.state.pageSize.value = 50
+  await view.state.changePageSize()
+  assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '50' })
+  assert.equal(view.calls.stats.length, 2)
+  assert.equal(view.state.totalPages.value, 1)
+  view.dispose()
+})
+
+test('cancelled and late page/statistics replies cannot overwrite new filters or unmounted state', async () => {
+  const oldPage = deferred(), oldStats = deferred(), freshPage = deferred(), freshStats = deferred()
+  const view = mount({
+    getEvents: params => params.type === 'fire' ? freshPage.promise : oldPage.promise,
+    getEventStats: params => params.type === 'fire' ? freshStats.promise : oldStats.promise,
+  })
+  const first = view.state.reload()
+  view.state.typeFilter.value = 'fire'
+  const second = view.state.reload()
+  assert.equal(view.calls.pages[0].signal.aborted, true)
+  freshPage.resolve({ events: [event('fresh')], has_more: false })
+  freshStats.resolve(counts({ total: 1 }))
+  await second
+  oldPage.resolve({ events: [event('old')], has_more: true })
+  oldStats.resolve(counts({ total: 900 }))
+  await first
+  assert.equal(view.state.events.value[0].id, 'fresh')
+  assert.equal(view.state.stats.value.total, 1)
+  const pending = deferred()
+  const unmounted = mount({ getEvents: () => pending.promise })
+  const request = unmounted.state.reload()
+  unmounted.dispose()
+  pending.resolve({ events: [event('private')], has_more: false })
+  await request
+  assert.equal(unmounted.calls.pages[0].signal.aborted, true)
+  assert.deepEqual(plain(unmounted.state.events.value), [])
+  view.dispose()
+})
+
+test('invalid ranges send no requests and statistics errors do not hide a successful event page', async () => {
+  const view = mount({ getEventStats: async () => { throw new Error('统计服务不可用') } })
+  view.state.fromTime.value = '2026-12-02T10:00'
+  view.state.toTime.value = '2026-12-01T10:00'
+  await view.state.reload()
+  assert.match(view.state.loadError.value, /开始时间不能晚于结束时间/)
+  assert.equal(view.calls.pages.length, 0)
+  assert.equal(view.calls.stats.length, 0)
+  view.state.toTime.value = ''
+  await view.state.reload()
+  assert.equal(view.state.events.value.length, 1)
+  assert.equal(view.state.loadError.value, '')
+  assert.match(view.state.statsError.value, /统计服务不可用/)
+  assert.equal(view.state.loading.value, false)
+  view.dispose()
+})
+
+test('acknowledging preserves the current page and clear resets the list and all counts', async () => {
+  let cleared = false
+  const view = mount({
+    clearEvents: async () => { cleared = true },
+    getEventStats: async () => counts(cleared ? { total: 0, pending: 0, acked: 0, false_positive: 0, high: 0 } : {}),
+    getEvents: async params => ({ events: cleared ? [] : [event(`page-${params.page}`)], has_more: !cleared }),
+  })
+  await view.state.reload()
+  await view.state.changePage(2)
+  await view.state.mark('page-2', 'acked')
+  assert.deepEqual(view.calls.marks, [{ id: 'page-2', status: 'acked' }])
+  assert.equal(view.state.page.value, 2)
+  assert.equal(view.calls.stats.length, 2)
+  await view.state.doClear()
+  assert.equal(view.state.page.value, 1)
+  assert.deepEqual(plain(view.state.events.value), [])
+  assert.equal(view.state.stats.value.total, 0)
+  assert.equal(view.state.totalPages.value, 1)
+  assert.equal(view.state.hasMore.value, false)
+  view.dispose()
+})
+
+test('SSE updates matching visible clips while history pages stay fixed and old cache does not undo acknowledgment', async () => {
+  const cached = event('visible', { status: 'open' })
+  const view = mount({ getEvents: async () => ({ events: [event('visible', { status: 'acked' })], has_more: true }) }, { events: [cached, event('cached-history')] })
+  await view.state.reload()
+  await view.state.changePage(2)
+  view.store.events = [event('other-new'), ...view.store.events]
+  await vue.nextTick()
+  assert.equal(view.state.events.value.length, 1)
+  assert.equal(view.state.events.value[0].status, 'acked', 'an unchanged stale cache record cannot overwrite fresh API status')
+  assert.equal(view.state.hasUpdates.value, true)
+  view.state.hasUpdates.value = false
+  view.store.events = view.store.events.map(ev => ev.id === 'visible' ? { id: ev.id, clip_status: 'ready', clip_url: '/ready.mp4' } : ev)
+  await vue.nextTick()
+  assert.equal(view.state.events.value.length, 1)
+  assert.equal(view.state.events.value[0].clip_url, '/ready.mp4')
+  assert.equal(view.state.events.value[0].status, 'acked')
+  assert.equal(view.state.page.value, 2)
+  assert.equal(view.state.hasUpdates.value, false)
+  view.dispose()
+})
+
+test('a clip becoming ready during a page request survives an older HTTP response', async () => {
+  const pending = deferred()
+  const view = mount({ getEvents: () => pending.promise })
+  const request = view.state.reload()
+  view.store.events = [event('visible', { clip_status: 'ready', clip_url: '/ready.mp4' })]
+  await vue.nextTick()
+  pending.resolve({ events: [event('visible', { clip_status: 'processing' })], has_more: false })
+  await request
+  assert.equal(view.state.events.value[0].clip_status, 'ready')
+  assert.equal(view.state.events.value[0].clip_url, '/ready.mp4')
+  view.dispose()
+})
+
+test('deleting enough events while refreshing a later page clamps to the remaining final page', async () => {
+  let total = 41
+  const view = mount({ getEventStats: async () => counts({ total }) })
+  await view.state.reload()
+  await view.state.changePage(3)
+  total = 21
+  await view.state.mark('page-3', 'false_positive')
+  assert.equal(view.state.page.value, 2)
+  assert.equal(view.calls.pages.at(-1).params.page, '2')
+  assert.equal(view.calls.stats.length, 2, 'clamping does not need another aggregate query')
+  view.dispose()
+})
+
+test('fresh page has_more allows advancing past cached statistics after new events arrive', async () => {
+  const view = mount({ getEventStats: async () => counts({ total: 40 }) })
+  await view.state.reload()
+  assert.equal(view.state.totalPages.value, 2)
+  await view.state.changePage(2)
+  assert.equal(view.state.hasMore.value, true)
+  await view.state.changePage(3)
+  assert.equal(view.state.page.value, 3)
+  assert.equal(view.state.events.value[0].id, 'page-3')
+  assert.equal(view.state.totalPages.value, 3)
+  assert.equal(view.calls.stats.length, 1)
+  view.dispose()
+})
+
+test('page changes preserve a statistics failure until the counts are retried', async () => {
+  const view = mount({ getEventStats: async () => { throw new Error('统计服务不可用') } })
+  await view.state.reload()
+  await view.state.changePage(2)
+  assert.match(view.state.statsError.value, /统计服务不可用/)
+  assert.equal(view.calls.stats.length, 1)
+  view.dispose()
+})
+
+test('detail selection ignores old replies and reports missing records without showing stale fallback data', async () => {
+  const old = deferred(), current = deferred()
+  const view = mount({ getEventDetail: id => id === 'old' ? old.promise : current.promise })
+  const first = view.state.inspectEvent(event('old'))
+  const second = view.state.inspectEvent(event('current'))
+  current.resolve(event('current', { summary: 'fresh-detail' }))
+  await second
+  old.resolve(event('old'))
+  await first
+  assert.equal(view.state.detailEv.value.id, 'current')
+  assert.equal(view.state.detailLoading.value, false)
+  const pending = deferred()
+  const closing = mount({ getEventDetail: () => pending.promise })
+  const load = closing.state.inspectEvent(event('closed'))
+  closing.state.closeDetail()
+  pending.resolve(event('closed'))
+  await load
+  assert.equal(closing.state.detailEv.value, null)
+  const missing = mount({ getEventDetail: async () => { throw Object.assign(new Error('event not found'), { status: 404 }) } })
+  await missing.state.inspectEvent(event('deleted'))
+  assert.equal(missing.state.detailEv.value, null)
+  assert.match(missing.state.actionError.value, /已被删除或清理/)
+  view.dispose(); closing.dispose(); missing.dispose()
+})
+
+test('media opening refreshes the event and cannot reopen a dismissed or unmounted player', async () => {
+  const view = mount({ getEventDetail: async id => event(id, { clip_url: '/fresh-clip', clip_status: 'ready', clip_mime_type: 'video/mp4' }) })
+  await view.state.openMedia(event('visible', { clip_url: '/stale-clip' }), true)
+  assert.equal(view.state.mediaModal.value.url, '/fresh-clip')
+  const firstKey = view.state.mediaModal.value.key
+  view.state.closeMedia()
+  await view.state.openMedia(event('visible'), true)
+  assert.notEqual(view.state.mediaModal.value.key, firstKey, 'each opening creates a fresh player')
+  const pending = deferred()
+  const late = mount({ getEventDetail: () => pending.promise })
+  const load = late.state.openMedia(event('late'), true)
+  late.dispose()
+  pending.resolve(event('late', { clip_url: '/private-clip' }))
+  await load
+  assert.equal(late.state.mediaModal.value, null)
+  assert.equal(late.state.mediaLoading.value, false)
+  view.dispose()
+})
+
+test('failed actions keep a successfully loaded timeline and separate action errors from list failures', async () => {
+  const view = mount({ updateEventStatus: async () => { throw Object.assign(new Error('event not found'), { status: 404 }) } })
+  await view.state.reload()
+  await view.state.mark('page-1', 'acked')
+  assert.equal(view.state.events.value.length, 1)
+  assert.equal(view.state.loadError.value, '')
+  assert.match(view.state.actionError.value, /已被删除或清理/)
+  assert.equal(view.state.markingId.value, '')
+  view.dispose()
+})
+
+test('clear invalidates pending page/detail requests, clears shared events and releases confirmation timers', async () => {
+  const oldPage = deferred(), detail = deferred()
+  let cleared = false
+  const view = mount({
+    getEvents: () => cleared ? Promise.resolve({ events: [], has_more: false }) : oldPage.promise,
+    getEventDetail: () => detail.promise,
+    clearEvents: async () => { cleared = true },
+  }, { events: [event('ghost')], toasts: [event('ghost')] })
+  const load = view.state.reload()
+  const inspect = view.state.inspectEvent(event('ghost'))
+  await view.state.doClear()
+  oldPage.resolve({ events: [event('ghost')], has_more: true })
+  detail.resolve(event('ghost'))
+  await Promise.all([load, inspect])
+  assert.deepEqual(plain(view.state.events.value), [])
+  assert.deepEqual(plain(view.store.events), [])
+  assert.deepEqual(plain(view.store.toasts), [])
+  assert.equal(view.state.detailEv.value, null)
+  view.state.onClearClick()
+  assert.ok(view.timers.size)
+  view.dispose()
+  assert.equal(view.timers.size, 0)
+})
+
+test('SSE reconnection refreshes the current history page and statistics after a missed replay window', async () => {
+  const view = mount()
+  await view.state.reload()
+  await view.state.changePage(2)
+  view.store.sseConnected = true
+  await vue.nextTick()
+  await new Promise(setImmediate)
+  assert.equal(view.calls.pages.at(-1).params.page, '2')
+  assert.equal(view.calls.stats.length, 2)
+  view.store.sseConnected = false
+  await vue.nextTick()
+  view.store.sseConnected = true
+  await vue.nextTick()
+  await new Promise(setImmediate)
+  assert.equal(view.calls.stats.length, 3)
+  view.dispose()
+})
+
+function mountEventStore(overrides = {}, subscribeEvents = () => () => {}) {
+  const source = readFileSync(new URL('../src/stores/butler.ts', import.meta.url), 'utf8')
+  const code = transformSync(source, { loader: 'ts', format: 'cjs' }).code
+  const module = { exports: {} }, timers = new Map()
+  let timerID = 0
+  vm.runInNewContext(code, { module, exports: module.exports,
+    setTimeout(fn) { timers.set(++timerID, fn); return timerID }, clearTimeout(id) { timers.delete(id) },
+    require(id) {
+      if (id === '../api/client') return { api: { getEvents: async () => ({ events: [] }), ...overrides }, subscribeEvents }
+      return require(id)
+    },
+  })
+  return { store: module.exports.useButlerStore(require('pinia').createPinia()), timers }
+}
+
+test('shared history preserves clip/new-event updates received during a pending list request', async () => {
+  const pending = deferred()
+  let receive
+  const { store } = mountEventStore({ getEvents: () => pending.promise }, onEvent => { receive = onEvent; return () => {} })
+  store.startSSE()
+  const load = store.loadEvents()
+  receive(event('new', { occurred_at: 300 }))
+  receive(event('existing', { clip_status: 'ready', clip_url: '/ready' }))
+  pending.resolve({ events: [event('existing', { status: 'acked', clip_status: 'processing' })] })
+  await load
+  assert.deepEqual(plain(store.events).map(item => item.id), ['new', 'existing'])
+  assert.equal(store.events[1].clip_url, '/ready')
+  assert.equal(store.events[1].status, 'acked')
+  receive(event('existing', { status: 'open', clip_status: 'ready', clip_url: '/another-ready' }))
+  assert.equal(store.events[1].status, 'acked', 'late clip jobs cannot undo human acknowledgment')
+  store.stopSSE()
+})
+
+test('resetting events rejects old SSE/list callbacks and clears toast timers before reconnecting', async () => {
+  const pending = deferred(), callbacks = []
+  let stops = 0
+  const { store, timers } = mountEventStore({ getEvents: () => pending.promise }, (onEvent, onStatus) => {
+    callbacks.push({ onEvent, onStatus }); return () => { stops++ }
+  })
+  store.startSSE()
+  callbacks[0].onEvent(event('old'))
+  assert.equal(timers.size, 1)
+  const load = store.loadEvents()
+  store.resetEvents()
+  assert.equal(timers.size, 0)
+  assert.equal(stops, 1)
+  assert.equal(callbacks.length, 2)
+  callbacks[0].onEvent(event('queued-old'))
+  callbacks[0].onStatus(true)
+  pending.resolve({ events: [event('from-old-request')] })
+  await load
+  assert.deepEqual(plain(store.events), [])
+  assert.deepEqual(plain(store.toasts), [])
+  assert.equal(store.sseConnected, false)
+  callbacks[1].onEvent(event('new'))
+  assert.equal(store.events[0].id, 'new')
+  store.stopSSE()
+})

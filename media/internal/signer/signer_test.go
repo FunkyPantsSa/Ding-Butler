@@ -37,3 +37,19 @@ func TestLiveToken(t *testing.T) {
 		t.Fatal("expected wrong stream_id to fail")
 	}
 }
+
+func TestUnconfiguredSignerCannotAuthorizeMedia(t *testing.T) {
+	s := New("", "")
+	token, _ := s.IssueLiveToken("cam1", 60)
+	if s.VerifyLiveToken("cam1", token) {
+		t.Fatal("empty live secret accepted a forged token")
+	}
+	signed, _ := s.SignPath("snapshots/cam1/image.jpg", 60)
+	u, err := url.Parse(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.VerifyPath("snapshots/cam1/image.jpg", u.Query().Get("expires"), u.Query().Get("sig")) {
+		t.Fatal("empty media secret accepted a forged file signature")
+	}
+}

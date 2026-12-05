@@ -38,7 +38,7 @@ func TestPostgresDatabaseManagement(t *testing.T) {
 		}
 	}
 	overview, err := s.DatabaseOverview(ctx)
-	if err != nil || overview.Driver != "postgres" || overview.SizeBytes == 0 || len(overview.Tables) != 12 {
+	if err != nil || overview.Driver != "postgres" || overview.SizeBytes == 0 || len(overview.Tables) != 16 {
 		t.Fatalf("overview: %+v %v", overview, err)
 	}
 	for _, table := range overview.Tables {
@@ -51,14 +51,14 @@ func TestPostgresDatabaseManagement(t *testing.T) {
 			t.Fatal("browser exposed stored paths")
 		}
 	}
-	preview, err := s.PreviewDatabaseCleanup(ctx, store.CleanupRequest{Scope: "history", RetainDays: 7})
+	preview, err := s.PreviewDatabaseCleanup(ctx, store.CleanupRequest{Scope: "history", RetainHours: 168})
 	if err != nil || preview.Counts["business_events"] != 1 || preview.Counts["media_refs"] != 2 || preview.Counts["detection_events"] != 1 {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
 	if _, err := s.GetBusinessEvent(ctx, "acked"); err != nil {
 		t.Fatal("preview deleted alert")
 	}
-	deleted, err := s.CleanupDatabase(ctx, store.CleanupRequest{Scope: "history", RetainDays: 7, BeforeMS: preview.BeforeMS, Confirm: true})
+	deleted, err := s.CleanupDatabase(ctx, store.CleanupRequest{Scope: "history", RetainHours: 168, BeforeMS: preview.BeforeMS, Confirm: true})
 	if err != nil || deleted["business_events"] != 1 || deleted["media_refs"] != 2 {
 		t.Fatalf("cleanup: %v %v", deleted, err)
 	}

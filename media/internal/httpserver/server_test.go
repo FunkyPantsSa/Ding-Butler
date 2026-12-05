@@ -78,7 +78,7 @@ func TestMiCredentialDeleteFailurePreservesGo2RTCAuth(t *testing.T) {
 
 func TestManagementRequiresBFFSecret(t *testing.T) {
 	const secret = "test-management-secret"
-	s := &Server{cfg: config.Config{SignSecret: secret}}
+	s := &Server{cfg: config.Config{ServiceToken: secret}}
 	called := false
 	handler := s.requireManagementAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -146,5 +146,31 @@ func TestSignedFilesCannotReadDataSecretsOrEscapeSymlinks(t *testing.T) {
 		if w.Code != tc.status {
 			t.Fatalf("%s: status=%d want=%d", tc.path, w.Code, tc.status)
 		}
+	}
+}
+
+func TestManagementUsesScopedCredentialAndRejectsSigningKey(t *testing.T) {
+	cfg := config.Config{SignSecret: "test-scoped-media-signing-secret"}
+	called := false
+	s := &Server{cfg: cfg}
+	h := s.requireManagementAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { called = true; w.WriteHeader(http.StatusNoContent) }))
+	for _, token := range []string{cfg.SignSecret, cfg.MediaServiceTokenValue()} {
+		called = false
+		req := httptest.NewRequest(http.MethodGet, "/storage", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		allowed := token == cfg.MediaServiceTokenValue()
+		if called != allowed || allowed && w.Code != http.StatusNoContent || !allowed && w.Code != http.StatusUnauthorized {
+			t.Fatal("management API accepted its signing key or rejected its scoped credential")
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/storage", nil)
+	req.Header.Add("Authorization", "Bearer "+cfg.MediaServiceTokenValue())
+	req.Header.Add("Authorization", "Bearer "+cfg.MediaServiceTokenValue())
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatal("duplicate service credentials accepted")
 	}
 }

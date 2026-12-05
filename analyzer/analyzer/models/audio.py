@@ -12,6 +12,7 @@ import numpy as np
 
 from analyzer.confidence import DEFAULT_CONFIDENCE_THRESHOLD, confidence_threshold, meets_confidence
 from analyzer.models.onnx_provider import create_inference_session
+from analyzer.runtime_log import FailureLog
 
 SR = 16000
 logger = logging.getLogger("analyzer.audio")
@@ -71,6 +72,18 @@ class AudioListener(threading.Thread):
         self._stop_event = threading.Event()
         self._proc_lock = threading.Lock()
         self.proc = None
+        self._last_pcm_at = 0.0
+        self._failures = FailureLog(logger, "listener=audio")
+
+    @property
+    def source_available(self) -> bool:
+        """A loaded listener is ready only while actual decoded PCM is fresh."""
+        return (
+            self.is_alive()
+            and not self._stop_event.is_set()
+            and self._last_pcm_at > 0
+            and 0 <= time.monotonic() - self._last_pcm_at <= max(3.0, self.hop * 4)
+        )
 
     @classmethod
     def start_if_available(cls, source: str, model: Optional[YamnetOnnx], on_event: Callable[[dict], None]) -> Optional["AudioListener"]:
@@ -87,6 +100,7 @@ class AudioListener(threading.Thread):
             self.join(timeout=2.0)
 
     def _close_process(self) -> None:
+        self._last_pcm_at = 0.0
         with self._proc_lock:
             proc, self.proc = self.proc, None
         if proc is not None:
@@ -117,20 +131,24 @@ class AudioListener(threading.Thread):
                     raw = proc.stdout.read(hop_bytes)
                     if not raw or len(raw) < hop_bytes:
                         break
+                    # Silence still proves that a real audio track is decoding.
+                    self._last_pcm_at = time.monotonic()
                     chunk = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
                     ring = np.concatenate([ring[len(chunk):], chunk])
                     level_db = 20 * np.log10(np.sqrt(np.mean(ring ** 2)) + 1e-9)
                     if level_db < -60:
+                        self._failures.recovered("decode_inference")
                         continue
                     for ev in self.model.infer(ring):
                         if self._stop_event.is_set():
                             break
                         self.on_event(ev)
+                    self._failures.recovered("decode_inference")
             except FileNotFoundError:
                 return
-            except Exception:
+            except Exception as exc:
                 if not self._stop_event.is_set():
-                    logger.exception("Audio decoding/inference failed; reconnecting")
+                    self._failures.failed("decode_inference", type(exc).__name__)
             finally:
                 self._close_process()
             self._stop_event.wait(2.0)

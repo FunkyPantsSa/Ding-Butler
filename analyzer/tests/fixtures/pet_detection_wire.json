@@ -1,0 +1,25 @@
+{
+  "event_id": "de_real_pet_wire",
+  "session_id": "sess_real_pet_wire",
+  "stream_id": "cam1",
+  "type": "PET",
+  "confidence": 0.5935547947883606,
+  "bbox": {
+    "x": 0.33912040569164137,
+    "y": 0.453065299987793,
+    "w": 0.1277603926482024,
+    "h": 0.1526898701985677
+  },
+  "track_id": "t10",
+  "pts": {
+    "value": 1796456602402,
+    "timebase": "1/1000"
+  },
+  "wall_time_ms": 1796456602402,
+  "calibration_version": 1,
+  "model_version": "yolov8n+pose+posture-fallback",
+  "payload": {
+    "species": "cat",
+    "moved": false
+  }
+}

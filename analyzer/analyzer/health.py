@@ -2,12 +2,29 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
+import re
+import secrets
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from analyzer.auth import authorized_service
 from analyzer.model_manager import DownloadConflict, ModelManager
+
+logger = logging.getLogger("analyzer.http")
+
+
+def _diagnostic_route(path: str) -> str:
+    path = path.split("?", 1)[0].split("#", 1)[0]
+    if path in {"/healthz", "/metrics", "/models", "/models/downloads"}:
+        return path
+    for prefix in ("/snapshot/", "/live-detections/"):
+        if path.startswith(prefix):
+            return prefix + "{stream_id}"
+    return "<unmatched>"
 
 
 def start_health_server(
@@ -16,11 +33,50 @@ def start_health_server(
     snapshot_fn: Callable[[str], bytes | None] | None = None,
     model_manager: ModelManager | None = None,
     model_token: str = "",
+    service_token: str = "",
+    live_detections_fn: Callable[[str], dict] | None = None,
 ) -> ThreadingHTTPServer:
-    host, port_s = addr.rsplit(":", 1) if ":" in addr else ("0.0.0.0", addr)
+    host, port_s = addr.rsplit(":", 1) if ":" in addr else ("127.0.0.1", addr)
     port = int(port_s)
 
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            started = time.monotonic()
+            self._request_id = secrets.token_hex(16)
+            self._response_status = None
+            self._diagnostic_method = "<unknown>"
+            self._diagnostic_route = "<unmatched>"
+            reason = "none"
+            try:
+                return super().handle_one_request()
+            except Exception as exc:
+                reason = type(exc).__name__  # Exception text can contain private URLs.
+                raise
+            finally:
+                status = self._response_status
+                if reason != "none" or (status is not None and (status >= 400 or self._diagnostic_method == "POST")):
+                    logger.log(
+                        logging.ERROR if reason != "none" or status >= 500 else logging.WARNING if status >= 400 else logging.INFO,
+                        "request_id=%r method=%r route=%s status=%d elapsed_ms=%.0f reason=%s",
+                        self._request_id, self._diagnostic_method, self._diagnostic_route,
+                        status if status is not None else 500, (time.monotonic() - started) * 1000, reason,
+                    )
+
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                ids = self.headers.get_all("X-Request-ID", [])
+                if len(ids) == 1 and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", ids[0]):
+                    self._request_id = ids[0]
+                self._diagnostic_method = self.command
+                self._diagnostic_route = _diagnostic_route(self.path)
+            return parsed
+
+        def send_response(self, code, message=None):
+            self._response_status = code
+            super().send_response(code, message)
+            self.send_header("X-Request-ID", self._request_id)
+
         def authorize_models(self) -> bool:
             if not model_token:
                 self.json_response(503, {"error": "模型管理内部凭据未配置；请让 BFF 与 Analyzer 共享 BFF_SESSION_SECRET，或配置相同的模型管理 token"})
@@ -57,13 +113,23 @@ def start_health_server(
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
+            elif parsed.path.startswith("/live-detections/") and live_detections_fn is not None:
+                if not authorized_service(self.headers.get_all("Authorization", []), service_token):
+                    self.json_response(401, {"error": "service authentication required"})
+                    return
+                sid = unquote(parsed.path[len("/live-detections/"):])
+                self.json_response(200, live_detections_fn(sid))
             elif self.path.startswith("/snapshot/") and snapshot_fn is not None:
+                if not authorized_service(self.headers.get_all("Authorization", []), service_token):
+                    self.json_response(401, {"error": "service authentication required"})
+                    return
                 sid = self.path[len("/snapshot/"):].split("?")[0]
                 jpg = snapshot_fn(sid)
                 if jpg:
                     self.send_response(200)
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Content-Length", str(len(jpg)))
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(jpg)
                 else:
@@ -110,7 +176,7 @@ def start_health_server(
         def log_message(self, format, *args):
             return
 
-    srv = ThreadingHTTPServer((host or "0.0.0.0", port), Handler)
+    srv = ThreadingHTTPServer((host or "127.0.0.1", port), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True, name="analyzer-health")
     t.start()
     return srv

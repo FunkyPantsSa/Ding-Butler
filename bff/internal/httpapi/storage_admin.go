@@ -24,6 +24,13 @@ var storageAdminHTTPClient = &http.Client{
 	},
 }
 
+var recordingExportHTTPClient = &http.Client{
+	Timeout: 12 * time.Minute,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func (h *Handler) registerStorageAdminRoutes(priv chi.Router) {
 	forward := func(path string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, path) }
@@ -38,7 +45,8 @@ func (h *Handler) registerStorageAdminRoutes(priv chi.Router) {
 // cookies, authorization headers, arbitrary destinations and redirects are excluded.
 func (h *Handler) proxyStorageAdmin(w http.ResponseWriter, r *http.Request, path string) {
 	w.Header().Set("Cache-Control", "no-store")
-	if h.cfg.MediaSignSecret == "" {
+	serviceToken := h.cfg.MediaServiceTokenValue()
+	if serviceToken == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media service authentication is not configured"})
 		return
 	}
@@ -55,9 +63,9 @@ func (h *Handler) proxyStorageAdmin(w http.ResponseWriter, r *http.Request, path
 	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	if path == "/storage/objects" {
 		query := url.Values{}
-		for _, key := range []string{"cursor", "limit"} {
-			if value := r.URL.Query().Get(key); value != "" {
-				query.Set(key, value)
+		for _, key := range []string{"directory", "cursor", "limit"} {
+			if r.URL.Query().Has(key) {
+				query.Set(key, r.URL.Query().Get(key))
 			}
 		}
 		target.RawQuery = query.Encode()
@@ -79,19 +87,23 @@ func (h *Handler) proxyStorageAdmin(w http.ResponseWriter, r *http.Request, path
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not prepare storage request"})
 		return
 	}
-	upstream.Header.Set("Authorization", "Bearer "+h.cfg.MediaSignSecret)
+	upstream.Header.Set("Authorization", "Bearer "+serviceToken)
 	upstream.Header.Set("Accept", "application/json")
 	if r.Method == http.MethodPost {
 		upstream.Header.Set("Content-Type", "application/json")
 	}
-	response, err := storageAdminHTTPClient.Do(upstream)
+	client := storageAdminHTTPClient
+	if path == "/recordings/exports" {
+		client = recordingExportHTTPClient
+	}
+	response, err := doServiceRequest(client, upstream, "media")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media storage unavailable; check media service and BFF_MEDIA_INTERNAL_BASE"})
 		return
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media storage access denied; check matching BFF and media signing secrets"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media storage access denied; check matching BFF and media service credentials"})
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, storageAdminReplyLimit+1))

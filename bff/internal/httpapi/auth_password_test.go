@@ -53,7 +53,7 @@ func TestLoginRequiresDatabaseBackedInitialPasswordChange(t *testing.T) {
 		`{"current_password":"test-wrong","new_password":"test-better-password-123"}`))
 	wrongReq.AddCookie(oldCookie)
 	h.ServeHTTP(wrong, wrongReq)
-	if wrong.Code != http.StatusUnauthorized {
+	if wrong.Code != http.StatusBadRequest {
 		t.Fatalf("wrong current password accepted: %d", wrong.Code)
 	}
 	changed := httptest.NewRecorder()

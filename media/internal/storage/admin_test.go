@@ -519,3 +519,73 @@ func TestAdminPreviewMetadataFailurePreservesObjectAndOtherVerifiedCandidates(t 
 		t.Fatal("object with failed metadata verification was deleted")
 	}
 }
+
+func TestAdminCleanupReportsMetadataAndReferenceFailuresForRetry(t *testing.T) {
+	for _, failure := range []string{"metadata", "reference", "missing", "protected"} {
+		t.Run(failure, func(t *testing.T) {
+			a, backend, keys := budgetAdminFixture()
+			preview, err := a.Preview(context.Background(), 30)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch failure {
+			case "metadata":
+				backend.statHook = func(_ context.Context, key string) error {
+					if key == keys[0] {
+						return errors.New("RustFS metadata unavailable")
+					}
+					return nil
+				}
+			case "reference":
+				a.referenced = func(_ context.Context, key string) (bool, error) {
+					if key == keys[0] {
+						return false, errors.New("database unavailable")
+					}
+					return false, nil
+				}
+			case "missing":
+				delete(backend.objects, keys[0])
+			case "protected":
+				a.referenced = func(_ context.Context, key string) (bool, error) { return key == keys[0], nil }
+			}
+			result, err := a.Cleanup(context.Background(), preview.PreviewToken, true)
+			if err != nil || result.DeletedCount != len(keys)-1 {
+				t.Fatalf("cleanup=%+v err=%v", result, err)
+			}
+			if failure == "metadata" || failure == "reference" {
+				if result.FailedCount != 1 || result.SkippedCount != 0 || !result.Partial {
+					t.Fatalf("retryable failure was reported as a successful skip: %+v", result)
+				}
+			} else if result.FailedCount != 0 || result.SkippedCount != 1 || result.Partial {
+				t.Fatalf("expected safe skip: %+v", result)
+			}
+			if failure != "missing" {
+				if _, ok := backend.objects[keys[0]]; !ok {
+					t.Fatal("unverified or protected object was removed")
+				}
+			}
+		})
+	}
+}
+
+func TestAdminS3MetadataDistinguishesMissingObjectFromStorageFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "snap_missing.jpg") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{Creds: credentials.NewStaticV4("test-key", "test-secret", ""), Secure: false, Region: "us-east-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &s3Admin{storage: &S3Storage{client: client, bucket: "media", prefix: "tenant"}}
+	if _, err := backend.stat(context.Background(), "images/events/cam/snap_missing.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing RustFS/S3 object must be safely skipped: %v", err)
+	}
+	if _, err := backend.stat(context.Background(), "images/events/cam/snap_denied.jpg"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RustFS/S3 access failure must remain retryable: %v", err)
+	}
+}

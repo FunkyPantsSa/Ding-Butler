@@ -57,6 +57,7 @@ class ReleaseCheckTests(unittest.TestCase):
             "nested/key.pem", "nested/private.key", "nested/mi_creds.json",
             "nested/service-credentials.json", "nested/recording.mp4", "nested/archive.zip",
             "bin/server", "dist/app.js", "web/dist/app.js", "models/model.onnx",
+            ".gocache/ab/cache-d", "media/.gocache/cd/cache-d", "cookies-session.txt",
             "nested/node_modules/package/index.js", "analyzer/.venv/bin/python", ".DS_Store",
         )
         retained = (
@@ -126,8 +127,124 @@ class ReleaseCheckTests(unittest.TestCase):
                 self.assertIn("[index]", result.stdout)
                 self.assertNotIn(value, result.stdout)
 
+    def test_force_added_cache_and_cookies_are_rejected(self):
+        self.git("init", "--quiet")
+        for name in (".gocache/ab/cache-d", "nested/.gocache/cache-a", "cookies-session.txt"):
+            with self.subTest(name=name):
+                self.write(name, "private local artifact")
+                self.git("add", "-f", "--", name)
+                result = self.check("--staged")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("must not be published", result.stdout)
+                self.assertTrue(CHECK.forbidden_path(name))
+
+    def commit(self, message):
+        self.git("-c", "user.name=Release Check Test", "-c", "user.email=test@example.invalid",
+                 "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", message)
+
+    def test_complete_index_checks_unchanged_private_file(self):
+        self.git("init", "--quiet")
+        self.write(".env", "private local artifact")
+        self.git("add", "-f", ".env")
+        self.commit("fixture")
+        result = self.check("--staged")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("must not be published", result.stdout)
+
+    def test_history_detects_secret_removed_by_later_commit_without_echo(self):
+        self.git("init", "--quiet")
+        value = "do-not-" + "publish-committed-value"
+        self.write("configuration.py", f'api_key = "{value}"\n')
+        self.git("add", "configuration.py")
+        self.commit("fixture with secret")
+        self.git("rm", "configuration.py")
+        self.write("source.py", "print('safe')\n")
+        self.git("add", "source.py")
+        self.commit("remove fixture")
+        self.assertEqual(self.check("--staged").returncode, 0)
+        result = self.check("--history", "HEAD")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("[history]", result.stdout)
+        self.assertNotIn(value, result.stdout)
+        result = self.check("--history", "HEAD~1..HEAD")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_history_blocks_force_added_private_artifacts(self):
+        self.git("init", "--quiet")
+        self.write(".gocache/ab/cache-d", "local compiler data")
+        self.git("add", "-f", ".gocache/ab/cache-d")
+        self.commit("fixture")
+        result = self.check("--history", "HEAD")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("must not be published", result.stdout)
+
+    def test_xiaomi_region_is_allowed_only_with_placeholder_account(self):
+        for region in ("cn", "de", "i2", "ru", "sg", "us"):
+            with self.subTest(region=region):
+                scheme = "xiaomi"
+                safe = f"{scheme}://test-account:{region}@192.0.2.1"
+                self.assertEqual(CHECK.scan_content("example.txt", safe.encode()), set())
+                unsafe = f"{scheme}://real-account:{region}@192.0.2.1"
+                self.assertIn((1, "URL with credentials"), CHECK.scan_content("example.txt", unsafe.encode()))
+        unsafe = (scheme + "://test-account:not-a-region@192.0.2.1").encode()
+        self.assertIn((1, "URL with credentials"), CHECK.scan_content("example.txt", unsafe))
+
+    def test_go_reference_fragments_and_masked_urls_are_not_literals(self):
+        body = '\n'.join((
+            'cmd.Env = append(cmd.Env, "APP_SECRET="+secret, "APP_TOKEN=test-fixture")',
+            'body := `{"FIELD":"` + preview.Token + `","confirm":true}`',
+            'body := `{"FIELD":"`+next.Token+`"}`',
+            'dsn := "postgres://***:***@db.example.invalid/test"',
+        )).replace("FIELD", "preview_token")
+        self.assertEqual(CHECK.scan_content("fixture.go", body.encode()), set())
+        # Only a whole variable-reference expression is exempt, and only in Go.
+        value = "do-not-" + "publish-json-value"
+        body = '{"preview_token":"' + value + '"}'
+        self.assertIn((1, "literal credential assignment"), CHECK.scan_content("fixture.go", body.encode()))
+        body = '{"FIELD":"`+next.Token+`"}'.replace("FIELD", "preview_token")
+        self.assertIn((1, "literal credential assignment"), CHECK.scan_content("fixture.json", body.encode()))
+        body = 'const password = "' + value + '";'
+        self.assertIn((1, "literal credential assignment"), CHECK.scan_content("fixture.go", body.encode()))
+        body = "postgres://***:" + value + "@db.example.invalid/test"
+        self.assertIn((1, "URL with credentials"), CHECK.scan_content("fixture.go", body.encode()))
+
+    def install_hooks(self):
+        self.git("init", "--quiet")
+        (self.root / "scripts").mkdir(exist_ok=True)
+        shutil.copy(SCRIPT, self.root / "scripts/check_release.py")
+        self.git("config", "core.hooksPath", str(REPO / ".githooks"))
+
+    def test_pre_commit_hook_rejects_force_added_local_file(self):
+        self.install_hooks()
+        self.write(".env", "private local artifact")
+        self.git("add", "-f", ".env")
+        result = subprocess.run(
+            ["git", "-c", "user.name=Release Check Test", "-c", "user.email=test@example.invalid",
+             "commit", "-m", "must be blocked"], cwd=self.root, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("must not be published", result.stdout)
+
+    def test_pre_push_hook_rejects_deleted_historical_secret(self):
+        self.install_hooks()
+        value = "do-not-" + "publish-hook-value"
+        self.write("fixture.py", f'api_key = "{value}"\n')
+        self.git("add", "fixture.py")
+        self.commit("fixture")
+        self.git("rm", "fixture.py")
+        self.commit("remove fixture")
+        oid = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        result = subprocess.run(
+            [str(REPO / ".githooks/pre-push"), "origin", "unused"], cwd=self.root,
+            input=f"refs/heads/main {oid} refs/heads/main {'0' * 40}\n", text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("[history]", result.stdout)
+        self.assertNotIn(value, result.stdout)
+
     def test_staged_mode_requires_repository(self):
         self.assertEqual(self.check("--staged").returncode, 2)
+        self.assertEqual(self.check("--history", "HEAD").returncode, 2)
 
     def test_symlink_is_not_followed(self):
         with tempfile.TemporaryDirectory() as external:

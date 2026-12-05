@@ -4,6 +4,8 @@ CREATE TABLE IF NOT EXISTS streams (
   name TEXT NOT NULL,
   mi_device_id TEXT DEFAULT '',
   internal_rtsp_url TEXT NOT NULL,
+  analysis_resolution TEXT NOT NULL DEFAULT 'original',
+  analysis_fps INTEGER NOT NULL DEFAULT 0,
   mode TEXT NOT NULL DEFAULT 'away',
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
@@ -46,6 +48,10 @@ CREATE TABLE IF NOT EXISTS business_events (
   stream_id TEXT NOT NULL,
   event_type TEXT NOT NULL,
   severity TEXT NOT NULL,
+  rule_id TEXT DEFAULT '',
+  rule_name TEXT DEFAULT '',
+  rule_version INTEGER DEFAULT 0,
+  trigger_evidence_json TEXT DEFAULT '{}',
   dedup_key TEXT NOT NULL,
   detection_event_ids_json TEXT NOT NULL,
   summary TEXT DEFAULT '',
@@ -55,6 +61,7 @@ CREATE TABLE IF NOT EXISTS business_events (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_be_dedup ON business_events(dedup_key);
 CREATE INDEX IF NOT EXISTS idx_be_stream_time ON business_events(stream_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_be_time_id ON business_events(occurred_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS media_refs (
   ref_id TEXT PRIMARY KEY,
@@ -128,6 +135,19 @@ CREATE TABLE IF NOT EXISTS admin_credentials (
   version INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL
 );
+
+-- Only token hashes are stored; sessions are never exposed in the database browser.
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token_hash TEXT PRIMARY KEY,
+  family_hash TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  username TEXT NOT NULL,
+  credential_version INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_family ON auth_sessions(family_hash);
 
 CREATE TABLE IF NOT EXISTS model_versions (
   id TEXT PRIMARY KEY,

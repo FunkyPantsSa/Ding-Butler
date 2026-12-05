@@ -43,6 +43,32 @@ func TestClipJobsRecoverAfterReopenAndOnlyOneWorkerClaimsEachLease(t *testing.T)
 	}
 }
 
+func TestFailClipJobPreservesAttemptsAndStopsClaims(t *testing.T) {
+	s := openTestStore(t, ":memory:")
+	be := seedClipJob(t, s)
+	ctx := context.Background()
+	job, err := s.ClaimClipJob(ctx, 26000, 126000)
+	if err != nil || job == nil {
+		t.Fatalf("claim job: job=%+v err=%v", job, err)
+	}
+	const cause = "recordings do not cover the requested event window"
+	if err := s.FailClipJob(ctx, job, cause); err != nil {
+		t.Fatal(err)
+	}
+	var status, lastError string
+	var attempts int
+	if err := s.DB().QueryRow(`SELECT status, attempts, last_error FROM event_clip_jobs WHERE business_event_id = ?`, be.ID).
+		Scan(&status, &attempts, &lastError); err != nil || status != "failed" || attempts != 1 || lastError != cause {
+		t.Fatalf("failed job: status=%s attempts=%d cause=%q err=%v", status, attempts, lastError, err)
+	}
+	if next, err := s.ClaimClipJob(ctx, 126001, 226001); err != nil || next != nil {
+		t.Fatalf("terminal job reclaimed: job=%+v err=%v", next, err)
+	}
+	if event, err := s.GetBusinessEvent(ctx, be.ID); err != nil || event.ClipStatus != "failed" {
+		t.Fatalf("event lost terminal status: event=%+v err=%v", event, err)
+	}
+}
+
 func TestClipJobAndAlertRollbackTogether(t *testing.T) {
 	s := openTestStore(t, ":memory:")
 	if _, err := s.DB().Exec(`CREATE TRIGGER fail_clip_job BEFORE INSERT ON event_clip_jobs BEGIN SELECT RAISE(ABORT,'temporary job error'); END`); err != nil {

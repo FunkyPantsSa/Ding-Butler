@@ -1,0 +1,232 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ding-butler/mi-butler/bff/internal/auth"
+	"github.com/ding-butler/mi-butler/bff/internal/config"
+	"github.com/ding-butler/mi-butler/bff/internal/rules"
+)
+
+func customRuleJSON(zone string) string {
+	return fmt.Sprintf(`{"schema_version":1,"name":"猫咪进入阳台","enabled":true,"scope":{"stream_ids":["cam1"]},"when":{"event":"zone.entered","entity":{"capability":"PET","attributes":{"species":"cat"}},"zone_id":%q,"confirmation":{"inside_hits":2,"outside_hits":2,"lost_grace_ms":2000,"max_observation_gap_ms":2000}},"then":{"event_type":"zone_enter","severity":"medium","channels":"inherit","deduplication":"once_per_visit","cooldown_seconds":0}}`, zone)
+}
+func testCalibrationZone(t *testing.T, h http.Handler) string {
+	t.Helper()
+	response := confidenceRequest(t, h, http.MethodPut, "/api/streams/cam1/calibration", `{"polygons":{"custom_zones_balcony":[{"name":"阳台","points":[[0,0],[0.5,0],[0.5,1],[0,1]]}]}}`, 200)
+	return response["polygons"].(map[string]any)["custom_zones_balcony"].([]any)[0].(map[string]any)["id"].(string)
+}
+func TestCustomRuleCRUDRevisionAndReferencedZoneProtection(t *testing.T) {
+	h, _, _, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	zone := testCalibrationZone(t, h)
+	definition := customRuleJSON(zone)
+	created := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+definition+`}`, 201)
+	id := created["id"].(string)
+	if created["revision"] != float64(1) || created["summary"] == "" {
+		t.Fatalf("missing version/summary: %v", created)
+	}
+	listed := confidenceRequest(t, h, http.MethodGet, "/api/alert-rules", "", 200)
+	if len(listed["rules"].([]any)) != 19 {
+		t.Fatalf("builtins and new rule missing: %v", listed)
+	}
+	confidenceRequest(t, h, http.MethodPut, "/api/streams/cam1/calibration", `{"polygons":{}}`, 409)
+	updated := confidenceRequest(t, h, http.MethodPut, "/api/alert-rules/"+id, `{"definition":`+strings.Replace(definition, `"enabled":true`, `"enabled":false`, 1)+`,"revision":1}`, 200)
+	if updated["revision"] != float64(2) {
+		t.Fatal("revision did not advance")
+	}
+	conflict := confidenceRequest(t, h, http.MethodPut, "/api/alert-rules/"+id, `{"definition":`+definition+`,"revision":1}`, 409)
+	if conflict["code"] != "revision_conflict" {
+		t.Fatalf("missing conflict code: %v", conflict)
+	}
+	confidenceRequest(t, h, http.MethodPut, "/api/streams/cam1/calibration", `{"polygons":{}}`, 200)
+	confidenceRequest(t, h, http.MethodDelete, "/api/alert-rules/"+id+"?revision=2", "", 200)
+	confidenceRequest(t, h, http.MethodGet, "/api/alert-rules/"+id, "", 404)
+}
+func TestCustomRuleValidationStrictFieldsCameraZoneAndAudio(t *testing.T) {
+	h, _, _, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	zone := testCalibrationZone(t, h)
+	definition := customRuleJSON(zone)
+	valid := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/validate", `{"definition":`+definition+`}`, 200)
+	if valid["valid"] != true {
+		t.Fatalf("valid rejected: %v", valid)
+	}
+	cases := []string{
+		strings.Replace(definition, `"enabled":true`, `"enabled":null`, 1),
+		strings.Replace(definition, `"enabled":true,`, ``, 1),
+		strings.Replace(definition, `"cooldown_seconds":0`, `"cooldown_seconds":null`, 1),
+		strings.Replace(definition, `"cam1"`, `"missing"`, 1),
+		strings.Replace(definition, zone, "zone_missing", 1),
+		strings.Replace(definition, `"PET"`, `"SCREAM"`, 1),
+		strings.Replace(definition, `"zone.entered"`, `"execute.script"`, 1),
+		strings.Replace(definition, `"when":{`, `"when":{"confidence_threshold":0.1,`, 1),
+	}
+	for _, def := range cases {
+		result := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/validate", `{"definition":`+def+`}`, 200)
+		if result["valid"] != false || len(result["errors"].([]any)) == 0 {
+			t.Fatalf("invalid accepted: %v", result)
+		}
+	}
+	confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+strings.Replace(definition, `"name":`, `"arbitrary_script":"evil","name":`, 1)+`}`, 400)
+	confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+definition+`,"unexpected":true}`, 400)
+	confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+definition+`} {}`, 400)
+}
+func TestCapabilitiesUseLoadedEnabledAndLiveSourceStatus(t *testing.T) {
+	_, _, st, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	var audioReady atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"sessions":{"cam1":{"status":"running","has_frame":true,"last_frame_age_sec":0.2,"enabled_detectors":["person","pet","pose","fire","smoke","audio"],"loaded_detectors":["person","pet","fire_smoke","audio"],"audio_listener_active":true,"audio_source_available":%t}}}`, audioReady.Load())
+	}))
+	defer upstream.Close()
+	h := &Handler{st: st, cfg: config.Config{AnalyzerHTTP: upstream.URL}}
+	request := httptest.NewRequest(http.MethodGet, "/api/alert-capabilities?stream_id=cam1", nil)
+	response := httptest.NewRecorder()
+	h.handleAlertCapabilities(response, request)
+	var catalog struct {
+		Capabilities []alertCapability `json:"capabilities"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]string{}
+	for _, cap := range catalog.Capabilities {
+		states[cap.ID] = cap.Status
+	}
+	if states["PET"] != "available" || states["POSE"] != "model_missing" || states["SCREAM"] != "source_unavailable" {
+		t.Fatalf("incorrect runtime states: %v", states)
+	}
+	audioReady.Store(true)
+	response = httptest.NewRecorder()
+	h.handleAlertCapabilities(response, request)
+	_ = json.Unmarshal(response.Body.Bytes(), &catalog)
+	for _, cap := range catalog.Capabilities {
+		if cap.ID == "SCREAM" && cap.Status != "available" {
+			t.Fatalf("decoded audio source reported %v", cap)
+		}
+	}
+	if err := st.PutSetting(context.Background(), "notifications", `{"enabled_detectors":[]}`); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	h.handleAlertCapabilities(response, request)
+	_ = json.Unmarshal(response.Body.Bytes(), &catalog)
+	for _, cap := range catalog.Capabilities {
+		if cap.Status != "disabled" {
+			t.Fatalf("disabled reported as %v", cap)
+		}
+	}
+}
+func TestZoneTypesStoredAndUsedTypeCannotBeDeleted(t *testing.T) {
+	h, _, _, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	response := confidenceRequest(t, h, http.MethodGet, "/api/settings/zone-types", "", 200)
+	types := response["types"].([]any)
+	types = append(types, map[string]any{"key": "custom_zones_balcony", "label": "阳台区域", "builtin": false})
+	body, _ := json.Marshal(map[string]any{"types": types})
+	confidenceRequest(t, h, http.MethodPut, "/api/settings/zone-types", string(body), 200)
+	_ = testCalibrationZone(t, h)
+	body, _ = json.Marshal(map[string]any{"types": types[:len(types)-1]})
+	confidenceRequest(t, h, http.MethodPut, "/api/settings/zone-types", string(body), 409)
+}
+func TestRuleSimulationIsBoundedAndDoesNotMaterialize(t *testing.T) {
+	h, _, st, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	zone := testCalibrationZone(t, h)
+	created := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+customRuleJSON(zone)+`}`, 201)
+	id := created["id"].(string)
+	now := time.Now().UnixMilli()
+	result := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/"+id+"/simulate", fmt.Sprintf(`{"from":%d,"to":%d}`, now-60000, now), 200)
+	if result["history_incomplete"] != true || result["observation_count"] != float64(0) {
+		t.Fatalf("incorrect incomplete history: %v", result)
+	}
+	events, err := st.ListBusinessEvents(context.Background(), "cam1", "", 0, 0, 100)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("simulation wrote alerts: %v %v", events, err)
+	}
+	confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/"+id+"/simulate", fmt.Sprintf(`{"from":%d,"to":%d}`, now-60000, now), 429)
+}
+
+func TestBuiltinZoneRuntimeRequiresConfiguredAndCurrentGeometry(t *testing.T) {
+	_, _, st, rdb, cleanup := setupTestRouter(t)
+	defer cleanup()
+	ctx := context.Background()
+	if _, err := st.SaveCalibration(ctx, "cam1", 0, 640, 360, map[string]any{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	item, err := rules.GetRule(ctx, st, "builtin_cat_zone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{st: st, rdb: rdb}
+	catalog := []alertCapability{{ID: "PET", Streams: []capabilityState{{StreamID: "cam1", Status: "available"}}}}
+	status, _ := h.ruleRuntime(ctx, item.Definition, catalog)
+	if status != "zone_missing" {
+		t.Fatalf("unconfigured builtin reported %s", status)
+	}
+	var polygons map[string]any
+	_ = json.Unmarshal([]byte(`{"danger_zones":[{"name":"阳台","points":[[0,0],[1,0],[1,1]]}]}`), &polygons)
+	if _, err := st.SaveCalibration(ctx, "cam1", 0, 640, 360, polygons, ""); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = h.ruleRuntime(ctx, item.Definition, catalog)
+	if status != "available" {
+		t.Fatalf("configured builtin reported %s", status)
+	}
+	if err := rdb.Set(ctx, "stream:calibration:stale:cam1", "1", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = h.ruleRuntime(ctx, item.Definition, catalog)
+	if status != "calibration_stale" {
+		t.Fatalf("stale builtin reported %s", status)
+	}
+	if _, err := st.DB().Exec(`DROP TABLE rule_runtime_state`); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = h.ruleRuntime(ctx, item.Definition, catalog)
+	if status != "state_unavailable" {
+		t.Fatalf("failed runtime storage reported %s", status)
+	}
+}
+
+func TestLegacyAlertSettingsStorageFailureIsVisible(t *testing.T) {
+	h, _, st, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	confidenceRequest(t, h, http.MethodGet, "/api/settings/alerts", "", 200)
+	if _, err := st.DB().Exec(`DROP TABLE alert_rules`); err != nil {
+		t.Fatal(err)
+	}
+	confidenceRequest(t, h, http.MethodGet, "/api/settings/alerts", "", 503)
+	confidenceRequest(t, h, http.MethodPut, "/api/settings/alerts", `{"rules":{"cry":{"enabled":false}}}`, 503)
+}
+
+func TestCustomRuleEndpointsRequireLoginAndRejectCrossOriginWrites(t *testing.T) {
+	_, _, st, rdb, cleanup := setupTestRouter(t)
+	defer cleanup()
+	manager := auth.New("sec", "live", "admin", "mibutler", false)
+	h := NewRouter(config.Config{}, st, rdb, manager, nil, nil, nil, nil, nil, nil)
+	for _, path := range []string{"/api/alert-capabilities", "/api/alert-rules", "/api/settings/zone-types"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, req)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("private %s returned %d: %s", path, response.Code, response.Body.String())
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/alert-rules", strings.NewReader(`{}`))
+	req.Header.Set("Origin", "https://untrusted.example")
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, req)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin rule write returned %d", response.Code)
+	}
+}

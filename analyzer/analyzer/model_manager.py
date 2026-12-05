@@ -216,6 +216,8 @@ class ModelManager:
                        "created_at": now, "updated_at": now}
                 self.jobs[job["id"]] = job
                 self.work.put((job["id"], artifact, force))
+                logger.info("operation=model_download status=queued job_id=%s model_id=%s profile=%s variant=%s force=%s",
+                            job["id"], mid, profile, artifact.variant, force)
                 created.append(dict(job))
             if created and (self.worker is None or not self.worker.is_alive()):
                 self.worker = threading.Thread(target=self._run, daemon=True, name="model-downloads")
@@ -233,6 +235,7 @@ class ModelManager:
             except queue.Empty:
                 continue
             try:
+                started = time.monotonic()
                 self._download(job_id, artifact, force)
             except Exception as exc:  # noqa: BLE001 -- Keep a failed worker job observable, including ORT errors.
                 # Do not expose signed CDN redirect URLs or network credentials in API errors.
@@ -242,7 +245,8 @@ class ModelManager:
                     message = str(exc)
                 else:
                     message = "模型校验失败（" + type(exc).__name__ + "），未替换已有权重"
-                logger.warning("Model download %s failed: %s", job_id, message)
+                logger.warning("operation=model_download status=failed job_id=%s elapsed_ms=%.0f reason=%s",
+                               job_id, (time.monotonic() - started) * 1000, type(exc).__name__)
                 self._update(job_id, status="failed", error=message)
             finally:
                 self.work.task_done()
@@ -250,12 +254,15 @@ class ModelManager:
     def _download(self, job_id: str, artifact: Artifact, force: bool) -> None:
         with self.lock:
             job = dict(self.jobs[job_id])
+        started = time.monotonic()
         self.root.mkdir(parents=True, exist_ok=True)
         target = self.root / job["filename"]
         partial: Path | None = None
         receipt_tmp: Path | None = None
         try:
             self._update(job_id, status="downloading")
+            logger.info("operation=model_download status=downloading job_id=%s model_id=%s variant=%s expected_bytes=%d",
+                        job_id, job["model_id"], artifact.variant, artifact.size)
             digest, downloaded = hashlib.sha256(), 0
             with tempfile.NamedTemporaryFile(dir=self.root, prefix="." + target.name + ".", suffix=".part", delete=False) as output:
                 partial = Path(output.name)
@@ -277,6 +284,8 @@ class ModelManager:
                 output.flush()
                 os.fsync(output.fileno())
             self._update(job_id, status="verifying")
+            logger.info("operation=model_download status=verifying job_id=%s model_id=%s downloaded_bytes=%d",
+                        job_id, job["model_id"], downloaded)
             if downloaded != artifact.size or digest.hexdigest() != artifact.sha256:
                 raise DownloadError("文件大小或 SHA-256 校验失败，未替换已有权重，请重试")
             self.validator(partial, job["model_id"])
@@ -304,6 +313,8 @@ class ModelManager:
                 # The checked model is installed; a missing receipt only means 'local' provenance.
                 logger.warning("Model %s installed, but provenance metadata could not be saved", job["model_id"])
             self._update(job_id, status="completed")
+            logger.info("operation=model_download status=completed job_id=%s model_id=%s downloaded_bytes=%d elapsed_ms=%.0f",
+                        job_id, job["model_id"], downloaded, (time.monotonic() - started) * 1000)
         finally:
             for path in (partial, receipt_tmp):
                 if path is not None:

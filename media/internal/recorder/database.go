@@ -26,7 +26,32 @@ const segmentSchema = `CREATE TABLE IF NOT EXISTS segments (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_seg_stream_time ON segments(stream_id, start_pts);
-CREATE INDEX IF NOT EXISTS idx_seg_stream_wall_time ON segments(stream_id, start_wall_ms, end_wall_ms);`
+CREATE INDEX IF NOT EXISTS idx_seg_stream_wall_time ON segments(stream_id, start_wall_ms, end_wall_ms);
+CREATE INDEX IF NOT EXISTS idx_seg_end_wall_time ON segments(end_wall_ms);
+CREATE TABLE IF NOT EXISTS segment_archives (
+ segment_id TEXT PRIMARY KEY,
+ storage_id TEXT NOT NULL,
+ object_key TEXT NOT NULL,
+ size_bytes INTEGER NOT NULL,
+ etag TEXT NOT NULL DEFAULT '',
+ version_id TEXT NOT NULL DEFAULT '',
+ archived_at INTEGER NOT NULL,
+ cache_evicted_at INTEGER NOT NULL DEFAULT 0,
+ cache_checked_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_segment_archive_key ON segment_archives(object_key);
+CREATE TABLE IF NOT EXISTS segment_archive_attempts (
+ segment_id TEXT PRIMARY KEY,
+ attempted_at INTEGER NOT NULL,
+ last_error TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS segment_compaction_sources (
+ source_id TEXT PRIMARY KEY,
+ target_id TEXT NOT NULL,
+ retired_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_segment_compaction_target ON segment_compaction_sources(target_id);
+CREATE INDEX IF NOT EXISTS idx_segment_compaction_retired ON segment_compaction_sources(retired_at);`
 
 func openDatabase(opts DatabaseOptions) (*sql.DB, string, error) {
 	driver := strings.ToLower(strings.TrimSpace(opts.Driver))

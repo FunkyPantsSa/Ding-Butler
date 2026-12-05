@@ -2,7 +2,9 @@ package grpcserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"time"
@@ -65,6 +67,12 @@ func (s *Server) EnsureStream(ctx context.Context, req *mediav1.EnsureStreamRequ
 		advertisedRTSP = base.JoinPath(req.StreamId).String()
 	}
 	s.rec.SetGo2RTC(s.rtc.APIBaseURL(), s.rtc.HasBinary())
+	// The relay URL stays the same when Xiaomi quality/source changes. Existing
+	// consumers can remain attached to go2rtc's old producer after an API PUT,
+	// so force only this recorder connection to reopen at the updated source.
+	if spec.SourceChanged {
+		s.rec.StopStream(req.StreamId)
+	}
 	s.rec.EnsureStream(s.rootCtx, req.StreamId, internalRTSP, mockMode)
 	return &mediav1.StreamInfo{
 		StreamId:        req.StreamId,
@@ -90,7 +98,15 @@ func (s *Server) PTZ(ctx context.Context, req *mediav1.PTZRequest) (*mediav1.PTZ
 		// ReloadStream carries its own 3s timeout and must not block the response.
 		go s.rtc.ReloadStream(req.StreamId)
 	}
+	log.Printf("[media] PTZ completed stream_id=%q ok=%t", safeLogStreamID(req.StreamId), ok)
 	return &mediav1.PTZAck{Ok: ok, Message: msg}, nil
+}
+
+func safeLogStreamID(value string) string {
+	if len(value) <= 128 && mediapath.ValidStreamID(value) {
+		return value
+	}
+	return "invalid"
 }
 
 func (s *Server) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
@@ -119,6 +135,9 @@ func (s *Server) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotReques
 func (s *Server) ExportClip(ctx context.Context, req *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
 	clip, err := s.rec.ExportClipWithTiming(ctx, req.StreamId, req.StartPts, req.EndPts, req.PreMs, req.PostMs)
 	if err != nil {
+		if errors.Is(err, recorder.ErrClipRecordingUnavailable) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, err
 	}
 	return &mediav1.ClipAck{
@@ -155,10 +174,17 @@ func (s *Server) SignMediaURL(ctx context.Context, req *mediav1.SignMediaURLRequ
 	if !mediapath.Valid(req.Path) {
 		return nil, status.Error(codes.InvalidArgument, "invalid media path")
 	}
-	// S3 mode: storage signs snapshots/clips with a presigned URL; segments
-	// return ok=false and fall through to the local signer below.
+	// A segment is served from its confirmed archive, or its local spool while
+	// upload is pending. Never assume S3 contains a newly indexed recording.
 	if s.rec != nil {
-		if st := s.rec.Storage(); st != nil {
+		u, exp, recording, err := s.rec.RecordingURL(ctx, req.Path, req.TtlSeconds)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "recording storage unavailable")
+		}
+		if recording && u != "" {
+			return &mediav1.SignedURL{Url: u, ExpiresAtMs: exp}, nil
+		}
+		if st := s.rec.Storage(); st != nil && !recording {
 			if u, exp, ok := st.SignURL(req.Path, req.TtlSeconds); ok {
 				// LocalStorage returns a relative /files/... URL; prepend the
 				// public base URL exactly like the legacy path does.

@@ -68,7 +68,7 @@
       <div class="sse-pill">
         <span :class="['dot', store.sseConnected ? 'dot-on' : '']"></span>
         SSE {{ store.sseConnected ? '实时在线' : '重连中' }}
-        <button v-if="needAuth && authedUser" class="logout-btn" @click="doLogout">退出</button>
+        <button v-if="needAuth && authedUser" class="logout-btn" :disabled="authBusy" @click="doLogout">退出</button>
       </div>
     </aside>
     <main class="content">
@@ -87,6 +87,7 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import { api } from './api/client'
+import { authSession, type SessionEndReason } from './auth/session'
 import { useButlerStore } from './stores/butler'
 
 const store = useButlerStore()
@@ -104,10 +105,32 @@ const changeCurrentPass = ref('')
 const changeNewPass = ref('')
 const changeConfirmPass = ref('')
 const loginErr = ref('')
+let authAttempt = 0
+
+function clearAuthenticatedState(reason: SessionEndReason) {
+  authAttempt++
+  needAuth.value = true
+  authReady.value = true
+  authBusy.value = false
+  authedUser.value = ''
+  mustChangePassword.value = false
+  navigationOpen.value = false
+  loginPass.value = ''
+  changeCurrentPass.value = ''
+  changeNewPass.value = ''
+  changeConfirmPass.value = ''
+  loginErr.value = reason === 'logout' ? '' : reason === 'remote-logout'
+    ? '已在其他页面退出，请重新登录。' : '登录已失效，请重新登录。'
+  store.clearSession()
+}
+
+const unsubscribeAuth = authSession.onInvalidated(clearAuthenticatedState)
 
 async function initAuth() {
+  const attempt = ++authAttempt
   try {
     const me = await api.authMe()
+    if (attempt !== authAttempt) return
     needAuth.value = !me.auth_optional
     mustChangePassword.value = Boolean(me.must_change_password)
     if (me.authenticated || me.auth_optional) {
@@ -115,23 +138,28 @@ async function initAuth() {
       if (!mustChangePassword.value) await loadSession()
     }
   } catch {
+    if (attempt !== authAttempt) return
     needAuth.value = true
     loginErr.value = '无法检查登录状态，请确认服务连接后重试。'
   } finally {
-    authReady.value = true
+    if (attempt === authAttempt) authReady.value = true
   }
 }
 
 async function loadSession() {
-  await Promise.allSettled([store.loadStreams(), store.loadEvents()])
-  store.startSSE()
+  const attempt = authAttempt
+  await Promise.allSettled([store.loadStreams()])
+  if (attempt === authAttempt && (!needAuth.value || authedUser.value) && !mustChangePassword.value) store.startSSE()
 }
 
 async function doLogin() {
+  if (authBusy.value) return
+  const attempt = ++authAttempt
   loginErr.value = ''
   authBusy.value = true
   try {
     const result = await api.login(loginUser.value, loginPass.value)
+    if (attempt !== authAttempt) return
     authedUser.value = result.username || loginUser.value
     mustChangePassword.value = Boolean(result.must_change_password)
     if (mustChangePassword.value) {
@@ -143,13 +171,14 @@ async function doLogin() {
     }
     loginPass.value = ''
   } catch {
-    loginErr.value = '用户名或密码错误'
+    if (attempt === authAttempt) loginErr.value = '登录失败，请检查用户名、密码和服务连接。'
   } finally {
-    authBusy.value = false
+    if (attempt === authAttempt) authBusy.value = false
   }
 }
 
 async function submitForcedPasswordChange() {
+  if (authBusy.value) return
   loginErr.value = ''
 	const passwordBytes = new TextEncoder().encode(changeNewPass.value).length
 	if (passwordBytes < 12 || passwordBytes > 72) {
@@ -161,60 +190,75 @@ async function submitForcedPasswordChange() {
     return
   }
   authBusy.value = true
+  const attempt = ++authAttempt
   try {
     await api.changePassword(changeCurrentPass.value, changeNewPass.value)
+    if (attempt !== authAttempt) return
     mustChangePassword.value = false
     changeCurrentPass.value = ''
     changeNewPass.value = ''
     changeConfirmPass.value = ''
     await loadSession()
   } catch (e: any) {
-    loginErr.value = e?.message || '密码修改失败，请检查当前密码后重试。'
+    if (attempt === authAttempt) loginErr.value = e?.message || '密码修改失败，请检查当前密码后重试。'
   } finally {
-    authBusy.value = false
+    if (attempt === authAttempt) authBusy.value = false
   }
 }
 
 async function doLogout() {
-  await api.logout()
-  authedUser.value = ''
-  mustChangePassword.value = false
-  loginPass.value = ''
-  changeCurrentPass.value = ''
-  store.clearSession()
+  authSession.invalidate('logout')
+  const attempt = authAttempt
+  authBusy.value = true
+  try {
+    await api.logout()
+  } catch {
+    if (attempt === authAttempt) loginErr.value = '本页已退出，但服务器退出请求失败，请检查网络后重试。'
+  } finally {
+    if (attempt === authAttempt) authBusy.value = false
+  }
 }
 
-onMounted(initAuth)
-onUnmounted(() => store.stopSSE())
+onMounted(() => {
+  authSession.start()
+  void initAuth()
+})
+onUnmounted(() => {
+  unsubscribeAuth()
+  authSession.stop()
+  store.clearSession()
+})
 </script>
 
 <style scoped>
 .layout { display: flex; min-height: 100vh; min-height: 100dvh; }
 .sidebar {
   position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto;
-  width: 220px; flex-shrink: 0; background: #0f172a; border-right: 1px solid var(--border);
-  padding: 20px 14px; display: flex; flex-direction: column; gap: 20px;
+  width: 248px; flex-shrink: 0; background: linear-gradient(180deg, #111c31 0%, #0f172a 60%); border-right: 1px solid var(--border);
+  padding: 24px 16px; display: flex; flex-direction: column; gap: 24px;
 }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px; }
 .nav-toggle { display: none; }
 .logo { width: 36px; height: 36px; flex: 0 0 36px; object-fit: contain; border-radius: 8px; }
 .title { font-weight: 700; font-size: 17px; }
 .sub { font-size: 11px; color: var(--muted); }
-.nav { display: flex; flex-direction: column; gap: 6px; flex: 1; }
+.nav { display: flex; flex-direction: column; gap: 5px; flex: 1; }
 .nav a {
-  display: flex; align-items: center; min-height: 44px;
-  padding: 10px 12px; border-radius: 8px; color: var(--muted); font-size: 14px;
+  display: flex; align-items: center; min-height: 46px;
+  padding: 10px 13px; border: 1px solid transparent; border-radius: 10px; color: var(--muted); font-size: 14px;
+  transition: background .16s ease, color .16s ease, border-color .16s ease;
 }
 .nav a.router-link-active, .nav a:hover {
-  background: var(--panel-alt); color: var(--text);
+  background: linear-gradient(100deg, rgba(56, 189, 248, .13), rgba(56, 189, 248, .04));
+  border-color: rgba(56, 189, 248, .16); color: var(--text);
 }
 .sse-pill {
-  font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; padding: 8px 12px;
-  border: 1px solid var(--border); border-radius: 8px;
+  font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; padding: 9px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,.025);
 }
 .dot { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: #64748b; }
 .dot-on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-.content { flex: 1; min-width: 0; padding: clamp(16px, 2vw, 32px); }
+.content { flex: 1; width: 100%; max-width: calc(var(--management-width) + 64px); min-width: 0; margin-inline: auto; padding: clamp(20px, 2.4vw, 40px); }
 .toast-stack {
   position: fixed; right: max(20px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 10px; z-index: 99;
   width: min(360px, calc(100% - 40px)); max-height: 50dvh; overflow-y: auto;
@@ -254,7 +298,7 @@ onUnmounted(() => store.stopSSE())
   }
   .brand { padding: 0; min-width: 0; }
   .sse-pill { grid-column: 2; grid-row: 1; align-self: center; }
-  .nav { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+  .nav { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
   .nav a { justify-content: center; padding: 10px 6px; }
   .content {
     padding: 20px;
@@ -262,10 +306,6 @@ onUnmounted(() => store.stopSSE())
     padding-right: max(20px, env(safe-area-inset-right));
     padding-bottom: max(20px, env(safe-area-inset-bottom));
   }
-}
-
-@media (min-width: 641px) and (max-width: 900px) {
-  .nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 @media (max-width: 640px) {

@@ -57,7 +57,7 @@ func TestAlertSettingsApplySeverityEnabledCooldownAndFireWindow(t *testing.T) {
 
 	confidenceRequest(t, h, http.MethodPut, "/api/settings/alerts",
 		`{"rules":{"cry":{"severity":"low","cooldown_seconds":15}}}`, http.StatusOK)
-	sendConfidenceDetection(t, cons, "configured_cry", "CRY", 0.8)
+	sendConfidenceDetection(t, cons, rdb, "configured_cry", "CRY", 0.8)
 	alerts, err := st.ListBusinessEvents(ctx, "cam1", "cry", 0, 0, 100)
 	if err != nil || len(alerts) != 1 || alerts[0].Severity != "low" {
 		t.Fatalf("configured cry severity not applied: alerts=%+v error=%v", alerts, err)
@@ -68,7 +68,7 @@ func TestAlertSettingsApplySeverityEnabledCooldownAndFireWindow(t *testing.T) {
 
 	confidenceRequest(t, h, http.MethodPut, "/api/settings/alerts",
 		`{"rules":{"cry":{"enabled":false}}}`, http.StatusOK)
-	sendConfidenceDetection(t, cons, "disabled_cry", "CRY", 0.8)
+	sendConfidenceDetection(t, cons, rdb, "disabled_cry", "CRY", 0.8)
 	alerts, err = st.ListBusinessEvents(ctx, "cam1", "cry", 0, 0, 100)
 	if err != nil || len(alerts) != 1 {
 		t.Fatalf("disabled rule emitted a second alert: alerts=%+v error=%v", alerts, err)
@@ -76,7 +76,7 @@ func TestAlertSettingsApplySeverityEnabledCooldownAndFireWindow(t *testing.T) {
 
 	confidenceRequest(t, h, http.MethodPut, "/api/settings/alerts",
 		`{"rules":{"fire":{"window_seconds":5,"min_hits":1,"severity":"low"}}}`, http.StatusOK)
-	sendConfidenceDetection(t, cons, "configured_fire", "FIRE", 0.8)
+	sendConfidenceDetection(t, cons, rdb, "configured_fire", "FIRE", 0.8)
 	alerts, err = st.ListBusinessEvents(ctx, "cam1", "fire", 0, 0, 100)
 	if err != nil || len(alerts) != 1 || alerts[0].Severity != "low" {
 		t.Fatalf("configured fire window/threshold/severity not applied: alerts=%+v error=%v", alerts, err)

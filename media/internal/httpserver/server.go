@@ -1,10 +1,12 @@
 package httpserver
 
 import (
+	"context"
 	"crypto/hmac"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -19,6 +21,7 @@ import (
 	"github.com/ding-butler/mi-butler/media/internal/go2rtc"
 	"github.com/ding-butler/mi-butler/media/internal/mediapath"
 	"github.com/ding-butler/mi-butler/media/internal/miaccount"
+	"github.com/ding-butler/mi-butler/media/internal/observability"
 	"github.com/ding-butler/mi-butler/media/internal/onvif"
 	"github.com/ding-butler/mi-butler/media/internal/recorder"
 	"github.com/ding-butler/mi-butler/media/internal/signer"
@@ -26,17 +29,25 @@ import (
 )
 
 type Server struct {
-	cfg          config.Config
-	rtc          *go2rtc.Manager
-	mi           *miaccount.Manager
-	ptz          *onvif.Client
-	rec          *recorder.Recorder
-	sig          *signer.Signer
-	startedAt    time.Time
-	storageAdmin *storage.Admin
+	cfg           config.Config
+	rtc           *go2rtc.Manager
+	mi            *miaccount.Manager
+	ptz           *onvif.Client
+	rec           *recorder.Recorder
+	sig           *signer.Signer
+	startedAt     time.Time
+	storageAdmin  *storage.Admin
+	qualityProbes *qualityProbeRegistry
+	presetProbes  presetProbeLimiter
 }
 
 func New(cfg config.Config, rtc *go2rtc.Manager, mi *miaccount.Manager, ptz *onvif.Client, rec *recorder.Recorder, sig *signer.Signer) http.Handler {
+	return NewWithContext(context.Background(), cfg, rtc, mi, ptz, rec, sig)
+}
+
+// NewWithContext cancels diagnostic consumers and removes their temporary
+// streams when the media service shuts down.
+func NewWithContext(ctx context.Context, cfg config.Config, rtc *go2rtc.Manager, mi *miaccount.Manager, ptz *onvif.Client, rec *recorder.Recorder, sig *signer.Signer) http.Handler {
 	s := &Server{
 		cfg:       cfg,
 		rtc:       rtc,
@@ -46,6 +57,7 @@ func New(cfg config.Config, rtc *go2rtc.Manager, mi *miaccount.Manager, ptz *onv
 		sig:       sig,
 		startedAt: time.Now(),
 	}
+	s.qualityProbes = newQualityProbeRegistry(ctx, rtc, cfg.FFmpegBin)
 	if rec != nil {
 		s.storageAdmin = storage.NewAdmin(rec.Storage(), rec.MediaReferenced)
 	}
@@ -67,16 +79,26 @@ func New(cfg config.Config, rtc *go2rtc.Manager, mi *miaccount.Manager, ptz *onv
 	mux.HandleFunc("/storage/objects", s.handleStorageObjects)
 	mux.HandleFunc("/storage/cleanup/preview", s.handleStorageCleanupPreview)
 	mux.HandleFunc("/storage/cleanup", s.handleStorageCleanup)
-	return withCORS(s.requireManagementAuth(mux))
+	mux.HandleFunc("/recordings/cleanup/preview", s.handleRecordingCleanupPreview)
+	mux.HandleFunc("/recordings/cleanup", s.handleRecordingCleanup)
+	mux.HandleFunc("/recordings/storage", s.handleRecordingStorage)
+	mux.HandleFunc("/recordings/archive", s.handleRecordingArchive)
+	mux.HandleFunc("/recordings/exports", s.handleRecordingExport)
+	mux.HandleFunc("/streams/diagnostics", s.handleStreamDiagnostics)
+	mux.HandleFunc("/streams/preset-probe", s.handlePresetProbe)
+	mux.HandleFunc("/streams/probes", s.handleQualityProbes)
+	mux.HandleFunc("/streams/probes/", s.handleQualityProbe)
+	return &qualityProbeHandler{Handler: withRequestLogging(withCORS(s.requireManagementAuth(mux))), probes: s.qualityProbes}
 }
 
 // Management calls come through the authenticated BFF. Media links retain
 // their own short-lived signatures and live tokens.
 func (s *Server) requireManagementAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/discover" || strings.HasPrefix(r.URL.Path, "/mi/") || r.URL.Path == "/storage" || strings.HasPrefix(r.URL.Path, "/storage/") {
-			want := "Bearer " + s.cfg.SignSecret
-			if s.cfg.SignSecret == "" || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte(want)) {
+		if r.URL.Path == "/discover" || strings.HasPrefix(r.URL.Path, "/mi/") || r.URL.Path == "/storage" || strings.HasPrefix(r.URL.Path, "/storage/") || strings.HasPrefix(r.URL.Path, "/recordings/") || r.URL.Path == "/streams/diagnostics" || r.URL.Path == "/streams/preset-probe" || r.URL.Path == "/streams/probes" || strings.HasPrefix(r.URL.Path, "/streams/probes/") {
+			token := s.cfg.MediaServiceTokenValue()
+			want := "Bearer " + token
+			if token == "" || len(r.Header.Values("Authorization")) != 1 || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte(want)) {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
@@ -138,33 +160,49 @@ func (s *Server) handleSignedFile(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 }
 
-// handleLiveFrame returns a single JPEG frame (analyzer snapshot or synthetic
-// fallback). Unlike the long-lived MJPEG stream, this is a short request, so
+// livePreviewFrame never substitutes a simulated image for a real camera.
+// Mock previews are available only for explicitly registered mock:// sources.
+func (s *Server) livePreviewFrame(ctx context.Context, streamID string) ([]byte, bool) {
+	if s.rec != nil {
+		if frame, ok := s.rec.FetchAnalyzerSnapshot(ctx, streamID); ok {
+			return frame, true
+		}
+	}
+	if ctx.Err() != nil || !s.cfg.MockFallback || s.rtc == nil {
+		return nil, false
+	}
+	for _, stream := range s.rtc.Streams() {
+		if stream.StreamID != streamID || !strings.HasPrefix(stream.Source, "mock://") {
+			continue
+		}
+		var pan, tilt float64
+		if s.ptz != nil {
+			pan, tilt = s.ptz.Position(streamID)
+		}
+		frame, err := recorder.RenderSyntheticFrame(streamID, time.Now(), pan, tilt)
+		return frame, err == nil
+	}
+	return nil, false
+}
+
+// handleLiveFrame returns a single JPEG frame (a real analyzer snapshot, or an
+// explicit mock preview). Unlike the long-lived MJPEG stream, this is a short request, so
 // browsers never leak accumulated connections when switching cameras.
 func (s *Server) handleLiveFrame(w http.ResponseWriter, r *http.Request) {
 	streamID := r.URL.Query().Get("stream_id")
-	token := r.URL.Query().Get("token")
-	if streamID == "" || !s.sig.VerifyLiveToken(streamID, token) {
-		http.Error(w, "forbidden: invalid or expired live token", http.StatusForbidden)
+	r, cancel, ok := s.authorizeLiveRequest(w, r, streamID)
+	if !ok {
 		return
 	}
-	var frame []byte
-	if s.rec != nil {
-		if realJpg, ok := s.rec.FetchAnalyzerSnapshot(r.Context(), streamID); ok {
-			frame = realJpg
-		}
-	}
-	if len(frame) == 0 {
-		pan, tilt := s.ptz.Position(streamID)
-		var err error
-		frame, err = recorder.RenderSyntheticFrame(streamID, time.Now(), pan, tilt)
-		if err != nil {
-			http.Error(w, "no frame available", http.StatusServiceUnavailable)
-			return
-		}
+	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	frame, ok := s.livePreviewFrame(r.Context(), streamID)
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "camera frame not available yet", http.StatusServiceUnavailable)
+		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(frame)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(frame)
@@ -172,30 +210,34 @@ func (s *Server) handleLiveFrame(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 	streamID := r.URL.Query().Get("stream_id")
-	token := r.URL.Query().Get("token")
-	if streamID == "" || !s.sig.VerifyLiveToken(streamID, token) {
-		http.Error(w, "forbidden: invalid or expired live token", http.StatusForbidden)
+	r, cancel, ok := s.authorizeLiveRequest(w, r, streamID)
+	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+	defer cancel()
 	w.Header().Set("Cache-Control", "no-store")
 	flusher, _ := w.(http.Flusher)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	started := false
 	for {
-		var frame []byte
-		if s.rec != nil {
-			if realJpg, ok := s.rec.FetchAnalyzerSnapshot(r.Context(), streamID); ok {
-				frame = realJpg
-			}
+		if r.Context().Err() != nil {
+			return
 		}
-		if len(frame) == 0 {
-			pan, tilt := s.ptz.Position(streamID)
-			var err error
-			frame, err = recorder.RenderSyntheticFrame(streamID, time.Now(), pan, tilt)
-			if err != nil {
-				return
+		frame, ok := s.livePreviewFrame(r.Context(), streamID)
+		if r.Context().Err() != nil {
+			return
+		}
+		if !ok {
+			if !started {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "camera frame not available yet", http.StatusServiceUnavailable)
 			}
+			return
+		}
+		if !started {
+			w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+			started = true
 		}
 		_, err := fmt.Fprintf(w, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))
 		if err != nil {
@@ -220,35 +262,41 @@ func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLiveMP4(w http.ResponseWriter, r *http.Request) {
 	streamID := r.URL.Query().Get("stream_id")
-	token := r.URL.Query().Get("token")
-	if streamID == "" || !s.sig.VerifyLiveToken(streamID, token) {
-		http.Error(w, "forbidden: invalid or expired live token", http.StatusForbidden)
+	r, cancel, ok := s.authorizeLiveRequest(w, r, streamID)
+	if !ok {
 		return
 	}
+	defer cancel()
 	if !s.rtc.IsRunning() {
 		http.Error(w, "go2rtc not running", http.StatusServiceUnavailable)
 		return
 	}
 	target, _ := url.Parse(s.rtc.APIBaseURL())
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ErrorHandler = logProxyError
 	proxy.FlushInterval = -1
 	r.URL.Path = "/api/stream.mp4"
 	q := url.Values{}
 	q.Set("src", streamID)
 	r.URL.RawQuery = q.Encode()
+	r.Header.Del("Authorization")
+	r.Header.Del("Proxy-Authorization")
+	r.Header.Del("Cookie")
 	proxy.ServeHTTP(w, r)
 }
 
 func (s *Server) handleWebRTC(w http.ResponseWriter, r *http.Request) {
 	streamID := r.URL.Query().Get("src")
 	token := r.URL.Query().Get("token")
-	if streamID == "" || !s.sig.VerifyLiveToken(streamID, token) {
-		http.Error(w, "forbidden: invalid or expired live token", http.StatusForbidden)
+	r, cancel, ok := s.authorizeLiveRequest(w, r, streamID)
+	if !ok {
 		return
 	}
+	defer cancel()
 	if s.rtc.IsRunning() {
 		target, _ := url.Parse(s.rtc.APIBaseURL())
 		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy.ErrorHandler = logProxyError
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			if resp.StatusCode >= 500 {
 				resp.StatusCode = http.StatusBadGateway
@@ -256,6 +304,10 @@ func (s *Server) handleWebRTC(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		r.URL.Path = "/api/webrtc"
+		r.URL.RawQuery = url.Values{"src": {streamID}}.Encode()
+		r.Header.Del("Authorization")
+		r.Header.Del("Proxy-Authorization")
+		r.Header.Del("Cookie")
 		proxy.ServeHTTP(w, r)
 		return
 	}
@@ -266,6 +318,28 @@ func (s *Server) handleWebRTC(w http.ResponseWriter, r *http.Request) {
 		"message":   "go2rtc not running; use /live/mjpeg fallback",
 		"mjpeg_url": fmt.Sprintf("/live/mjpeg?stream_id=%s&token=%s", streamID, token),
 	})
+}
+
+func logProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("[media] live proxy failed request_id=%q reason=%s", observability.RequestID(r.Header.Get("X-Request-ID")), observability.ErrorKind(err))
+	http.Error(w, "media relay unavailable", http.StatusBadGateway)
+}
+
+func (s *Server) authorizeLiveRequest(w http.ResponseWriter, r *http.Request, streamID string) (*http.Request, context.CancelFunc, bool) {
+	if s.sig == nil {
+		http.Error(w, "forbidden: live authentication unavailable", http.StatusForbidden)
+		return r, func() {}, false
+	}
+	expires, ok := s.sig.LiveTokenExpiry(streamID, r.URL.Query().Get("token"))
+	if streamID == "" || !ok {
+		http.Error(w, "forbidden: invalid or expired live token", http.StatusForbidden)
+		return r, func() {}, false
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), expires)
+	// SetWriteDeadline also bounds a client that stops reading an open stream.
+	// Unsupported writers still stop through the request context.
+	_ = http.NewResponseController(w).SetWriteDeadline(expires)
+	return r.WithContext(ctx), cancel, true
 }
 
 func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
@@ -401,7 +475,7 @@ func (s *Server) handleMiDevices(w http.ResponseWriter, r *http.Request) {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

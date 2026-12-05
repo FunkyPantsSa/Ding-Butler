@@ -22,46 +22,67 @@
       </div>
 
       <div class="cam-list">
-        <div v-for="cam in store.streams" :key="cam.id" class="cam-card">
-          <div class="cam-thumb" @click="goLive(cam.id)">
-            <img v-if="thumbs[cam.id]" :src="thumbs[cam.id]" alt="thumb" />
-            <span v-else class="muted" style="font-size:12px">点击查看</span>
-          </div>
+        <article v-for="cam in store.streams" :key="cam.id" class="cam-card">
+          <div class="cam-overview">
+            <button class="cam-thumb" type="button" :aria-label="`查看${cam.name}看护画面`" @click="goLive(cam.id)">
+              <img v-if="thumbs[cam.id]" :src="thumbs[cam.id]" :alt="`${cam.name}预览`" />
+              <span v-else class="muted">点击查看画面</span>
+            </button>
 
-          <div class="cam-info">
-            <div class="row">
-              <strong style="font-size:16px">{{ cam.name }}</strong>
-              <span class="badge badge-low">{{ protocolTag(cam.internal_rtsp_url) }}</span>
-              <span :class="['badge', cam.enabled ? 'badge-ok' : 'badge-medium']">
-                {{ cam.enabled ? '运行中' : '已停用' }}
-              </span>
-              <span v-if="cam.calibration_stale" class="badge badge-medium">⚠️ 标定待更新</span>
-              <span v-else class="badge badge-low">标定 v{{ cam.calibration_version || 0 }}</span>
+            <div class="cam-info">
+              <div class="cam-title-row">
+                <h3>{{ cam.name }}</h3>
+                <span class="badge badge-low">{{ protocolTag(cam.internal_rtsp_url) }}</span>
+                <span :class="['badge', cam.enabled ? 'badge-ok' : 'badge-medium']">{{ cam.enabled ? '已启用' : '已停用' }}</span>
+                <span :class="['badge', cam.analysis_active ? 'badge-ok' : 'badge-low']">{{ cam.analysis_active ? '分析运行中' : '分析已停止' }}</span>
+              </div>
+              <div class="cam-meta muted">ID <code>{{ cam.id }}</code> · {{ modeLabel(cam.mode) }}</div>
+              <div class="cam-summary">
+                <span class="muted">{{ streamSummary(cam) }}</span>
+                <span v-if="cam.calibration_stale" class="calibration-warning">标定待更新</span>
+                <span v-else class="muted">标定 v{{ cam.calibration_version || 0 }}</span>
+              </div>
             </div>
-            <div class="muted url-line">ID: <code>{{ cam.id }}</code> · 源地址: <code>{{ cam.internal_rtsp_url }}</code></div>
-            <div class="row" style="margin-top:8px">
-              <label class="muted" style="font-size:12px">值守模式:</label>
-              <select :value="cam.mode" class="select-sm" @change="changeMode(cam.id, ($event.target as HTMLSelectElement).value)">
-                <option value="home">在家照护</option>
-                <option value="away">无人值守</option>
-                <option value="pet">宠物模式</option>
-                <option value="night">夜间加强</option>
-              </select>
-              <button class="btn mini-btn" @click="toggleEnabled(cam)">
-                {{ cam.enabled ? '停用' : '启用' }}
-              </button>
+
+            <div class="cam-quick-actions">
+              <button class="btn btn-primary mini-btn" @click="goLive(cam.id)">看护画面</button>
+              <button class="btn mini-btn" @click="reconnect(cam.id)">重连流</button>
             </div>
           </div>
 
-          <div class="cam-actions">
-            <button class="btn mini-btn" @click="openEdit(cam)">重命名 / 配置</button>
-            <button class="btn mini-btn" @click="openPresets(cam)">预置位管理</button>
-            <button class="btn mini-btn" @click="reconnect(cam.id)">重连流</button>
-            <button class="btn mini-btn" @click="goCalibrate(cam.id)">区域标定</button>
-            <button class="btn btn-primary mini-btn" @click="goLive(cam.id)">看护画面</button>
-            <button class="btn btn-danger mini-btn" @click="removeCam(cam)">删除</button>
-          </div>
-        </div>
+          <details class="camera-settings" :open="cameraSettingsOpen[cam.id] === true" @toggle="setCameraSettingsOpen(cam.id, $event)">
+            <summary>
+              <span class="settings-summary-title"><strong>摄像头设置</strong><span class="muted">接入、云台与分析参数</span></span>
+              <span class="settings-toggle-text">{{ cameraSettingsOpen[cam.id] ? '收起设置' : '展开设置' }} <span aria-hidden="true">{{ cameraSettingsOpen[cam.id] ? '−' : '+' }}</span></span>
+            </summary>
+            <div v-if="cameraSettingsOpen[cam.id] === true" class="camera-settings-content">
+              <section class="connection-settings" :aria-label="`${cam.name}设备与连接`">
+                <div class="settings-group-heading"><h4>设备与连接</h4><span class="muted">接入配置、值守模式与云台管理</span></div>
+                <dl class="connection-details">
+                  <div><dt>视频源</dt><dd><code>{{ sourceSummary(cam) }}</code></dd></div>
+                  <div v-if="cam.mi_device_id"><dt>米家设备 DID</dt><dd><code>{{ cam.mi_device_id }}</code></dd></div>
+                </dl>
+                <div class="device-settings-row">
+                  <label class="mode-field"><span>值守模式</span><select :value="cam.mode" class="select-sm" @change="changeMode(cam.id, ($event.target as HTMLSelectElement).value)">
+                    <option value="home">在家照护</option><option value="away">无人值守</option><option value="pet">宠物模式</option><option value="night">夜间加强</option>
+                  </select></label>
+                  <button class="btn mini-btn" @click="toggleEnabled(cam)">{{ cam.enabled ? '停用摄像头' : '启用摄像头' }}</button>
+                </div>
+                <div class="device-actions">
+                  <button class="btn mini-btn" @click="openEdit(cam)">重命名 / 接入配置</button>
+                  <button class="btn mini-btn" @click="openPresets(cam)">预置位管理</button>
+                  <button class="btn mini-btn" @click="goCalibrate(cam.id)">区域标定</button>
+                  <button class="btn btn-danger mini-btn delete-camera" @click="removeCam(cam)">删除摄像头</button>
+                </div>
+              </section>
+              <CameraAnalysisSettings :stream="cam" @changed="onCameraSettingsChanged" />
+              <section v-if="isXiaomi(cam)" class="relay-settings-link">
+                <div><h4>小米拉流与中转</h4><p class="muted">查看 go2rtc 转换详情，调整源流清晰度、镜头通道与 Hub 子设备。</p></div>
+                <RouterLink to="/settings/stream-relay" class="btn mini-btn" @click="store.activeStreamId = cam.id">打开中转设置 →</RouterLink>
+              </section>
+            </div>
+          </details>
+        </article>
       </div>
     </div>
 
@@ -246,11 +267,13 @@ import { onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, type StreamItem, type StreamPreset } from '../api/client'
 import { useButlerStore } from '../stores/butler'
+import CameraAnalysisSettings from '../components/CameraAnalysisSettings.vue'
 
 const router = useRouter()
 const store = useButlerStore()
 const banner = ref('')
 const thumbs = ref<Record<string, string>>({})
+const cameraSettingsOpen = ref<Record<string, boolean>>({})
 
 // Add/Edit modal
 const editModal = ref(false)
@@ -280,6 +303,44 @@ function protocolTag(url: string) {
   if (url.startsWith('mock://')) return 'Mock'
   if (url.startsWith('rtsp://')) return 'RTSP'
   return '视频文件'
+}
+
+function isXiaomi(cam: StreamItem) {
+  return cam.internal_rtsp_url.startsWith('xiaomi://')
+}
+
+function modeLabel(mode: string) {
+  return ({ home: '在家照护', away: '无人值守', pet: '宠物模式', night: '夜间加强' } as Record<string, string>)[mode] || mode
+}
+
+function sourceSummary(cam: StreamItem) {
+  try {
+    const source = new URL(cam.internal_rtsp_url)
+    source.username = ''; source.password = ''; source.search = ''; source.hash = ''
+    return source.toString()
+  } catch { return cam.internal_rtsp_url }
+}
+
+function streamSummary(cam: StreamItem) {
+  const resolution = cam.analysis_resolution && cam.analysis_resolution !== 'original' ? cam.analysis_resolution : '原始画质'
+  const fps = cam.analysis_fps ? `${cam.analysis_fps} fps` : '系统帧率'
+  if (!isXiaomi(cam)) return `分析 ${resolution} · ${fps}`
+  try {
+    const query = new URL(cam.internal_rtsp_url).searchParams
+    const subtype = query.get('subtype') || ''
+    const quality = ({ '': '设备默认', hd: '高清', sd: '标清', auto: '自动' } as Record<string, string>)[subtype] || `subtype ${subtype}`
+    return `源流${quality} · 分析 ${resolution} · ${fps}`
+  } catch {
+    return `小米拉流 · 分析 ${resolution} · ${fps}`
+  }
+}
+
+function setCameraSettingsOpen(id: string, event: Event) {
+  cameraSettingsOpen.value[id] = (event.currentTarget as HTMLDetailsElement).open
+}
+
+async function onCameraSettingsChanged() {
+  await refreshAll()
 }
 
 function isImported(id: string) {
@@ -398,7 +459,7 @@ async function importMiOne(d: any) {
     id,
     name: d.name || d.model,
     mi_device_id: d.did,
-    internal_rtsp_url: `xiaomi://${uid}:cn@${d.localip}?did=${d.did}&model=${d.model}&subtype=2`,
+    internal_rtsp_url: `xiaomi://${uid}:cn@${d.localip}?did=${encodeURIComponent(d.did)}&model=${encodeURIComponent(d.model)}`,
     mode: 'home',
     enabled: true,
   })
@@ -517,18 +578,43 @@ onMounted(refreshAll)
 .top-bar > div, .top-bar > strong, .row > strong { min-width: 0; overflow-wrap: anywhere; }
 .info-banner, .err-banner, .sub-item, .preset-right, .preset-layout { overflow-wrap: anywhere; }
 .cam-list { display: flex; flex-direction: column; gap: 12px; }
-.cam-card {
-  display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 14px; align-items: center;
-  background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
-}
+.cam-card { min-width: 0; background: var(--panel-alt); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.cam-overview { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 18px; align-items: center; }
 .cam-thumb {
-  width: 150px; height: 84px; background: #020617; border-radius: 8px; overflow: hidden;
-  display: flex; align-items: center; justify-content: center; cursor: pointer; border: 1px solid var(--border);
+  width: 150px; height: 84px; padding: 0; background: #020617; border-radius: 8px; overflow: hidden;
+  display: flex; align-items: center; justify-content: center; cursor: pointer; border: 1px solid var(--border); font-size: 12px;
 }
 .cam-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .cam-info { min-width: 0; }
-.url-line { font-size: 12px; margin-top: 6px; word-break: break-all; }
-.cam-actions { display: flex; gap: 6px; flex-wrap: wrap; max-width: 280px; justify-content: flex-end; }
+.cam-title-row, .cam-summary, .cam-quick-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.cam-title-row h3 { margin: 0 5px 0 0; font-size: 17px; min-width: 0; }
+.cam-meta { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.cam-summary { margin-top: 8px; gap: 5px 16px; font-size: 12px; }
+.calibration-warning { color: #fcd34d; }
+.cam-quick-actions { justify-content: flex-end; max-width: 200px; }
+.camera-settings { min-width: 0; margin-top: 16px; border-top: 1px solid var(--border); }
+.camera-settings > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; padding: 12px 0 0; list-style: none; }
+.camera-settings > summary::-webkit-details-marker { display: none; }
+.settings-summary-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; }
+.settings-summary-title .muted { font-size: 12px; }
+.settings-toggle-text { display: flex; align-items: center; gap: 10px; color: var(--accent); font-size: 12px; white-space: nowrap; }
+.camera-settings-content { display: grid; gap: 14px; margin-top: 16px; }
+.connection-settings, .relay-settings-link { min-width: 0; padding: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.settings-group-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; }
+.settings-group-heading h4, .relay-settings-link h4 { margin: 0; font-size: 15px; }
+.settings-group-heading .muted, .relay-settings-link p { font-size: 12px; }
+.connection-details { display: grid; gap: 10px; margin: 14px 0; font-size: 12px; }
+.connection-details > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; }
+.connection-details dt { color: var(--muted); }
+.connection-details dd { margin: 0; overflow-wrap: anywhere; }
+.device-settings-row, .mode-field, .device-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.mode-field { color: var(--muted); font-size: 12px; }
+.device-settings-row { margin: 16px 0; }
+.device-actions { padding-top: 14px; border-top: 1px solid var(--border); }
+.delete-camera { margin-left: auto; }
+.relay-settings-link { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.relay-settings-link > div { flex: 1 1 260px; min-width: 0; }
+.relay-settings-link p { margin: 5px 0 0; line-height: 1.6; }
 .select-sm, .input, .textarea {
   background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
 }
@@ -558,14 +644,24 @@ onMounted(refreshAll)
 .modal-card > .top-bar > strong { flex: 1; }
 .muted { color: var(--muted); }
 @container cameras (max-width: 900px) {
-  .cam-card { grid-template-columns: 150px minmax(0, 1fr); align-items: start; }
-  .cam-actions { grid-column: 1 / -1; max-width: none; justify-content: flex-start; }
+  .cam-overview { grid-template-columns: 130px minmax(0, 1fr); align-items: start; gap: 14px; }
+  .cam-thumb { width: 130px; height: 74px; }
+  .cam-quick-actions { grid-column: 2; max-width: none; justify-content: flex-start; }
 }
 @container cameras (max-width: 520px) {
-  .cam-card { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .cam-card { padding: 12px; }
+  .cam-overview { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .cam-thumb { width: 100%; height: auto; aspect-ratio: 16 / 9; }
-  .cam-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .cam-actions .btn { min-width: 0; white-space: normal; }
+  .cam-quick-actions { grid-column: auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cam-quick-actions .btn { min-width: 0; white-space: normal; }
+  .settings-summary-title { gap: 3px; }
+  .settings-summary-title > .muted { flex-basis: 100%; font-size: 11px; }
+  .connection-settings, .relay-settings-link { padding: 12px; }
+  .connection-details > div { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .device-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .device-actions .btn { min-width: 0; }
+  .delete-camera { margin-left: 0; }
+  .relay-settings-link > .btn { width: 100%; }
   .page-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
   .page-actions .btn { min-width: 0; white-space: normal; }
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ding-butler/mi-butler/bff/internal/events"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 func confidenceRequest(t *testing.T, h http.Handler, method, path, body string, wantStatus int) map[string]any {
@@ -35,11 +36,27 @@ func setConfidence(t *testing.T, h http.Handler, threshold float64) {
 		fmt.Sprintf(`{"confidence_threshold":%g,"channels":["console"]}`, threshold), http.StatusOK)
 }
 
-func sendConfidenceDetection(t *testing.T, cons *events.Consumer, id, kind string, confidence float64) {
+func sendConfidenceDetection(t *testing.T, cons *events.Consumer, rdb *redis.Client, id, kind string, confidence float64) {
 	t.Helper()
 	now := time.Now().UnixMilli()
+	// Real detections carry the currently active analyzer session, which the
+	// router bootstrap opens asynchronously. Wait (bounded) for the session key
+	// to appear so every detection in a test shares one session id; without
+	// this, the eligibility gate could reject a later detection whose session
+	// differs from a session recorded mid-test.
+	session := "confidence_test"
+	if rdb != nil {
+		ctx := context.Background()
+		for i := 0; i < 100; i++ {
+			if active, err := rdb.Get(ctx, "stream:session:cam1").Result(); err == nil && active != "" {
+				session = active
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
 	raw, err := json.Marshal(map[string]any{
-		"event_id": id, "session_id": "confidence_test", "stream_id": "cam1",
+		"event_id": id, "session_id": session, "stream_id": "cam1",
 		"type": kind, "confidence": confidence, "track_id": "test_track",
 		"bbox":         map[string]float64{"x": 0.4, "y": 0.45, "w": 0.2, "h": 0.25},
 		"pts":          map[string]any{"value": now, "timebase": "1/1000"},
@@ -94,7 +111,7 @@ func TestConfidenceFiltersBeforePersistenceAlertsAndFusion(t *testing.T) {
 	setConfidence(t, h, 0.7)
 
 	for _, kind := range []string{"PERSON", "PET", "POSE", "FIRE", "SMOKE", "CRY", "SCREAM", "AUDIO_ALARM", "GLASS_BREAK", "PET_VOCAL"} {
-		sendConfidenceDetection(t, cons, "low_"+kind, kind, 0.69)
+		sendConfidenceDetection(t, cons, rdb, "low_"+kind, kind, 0.69)
 	}
 	detections, err := st.ListDetectionsBetween(ctx, 0, time.Now().UnixMilli()+1000)
 	if err != nil || len(detections) != 0 {
@@ -118,7 +135,7 @@ func TestConfidenceFiltersBeforePersistenceAlertsAndFusion(t *testing.T) {
 	}
 
 	// Equality is accepted, and an earlier rejected detection must not consume cooldown.
-	sendConfidenceDetection(t, cons, "boundary_cry", "CRY", 0.7)
+	sendConfidenceDetection(t, cons, rdb, "boundary_cry", "CRY", 0.7)
 	detections, err = st.ListDetectionsBetween(ctx, 0, time.Now().UnixMilli()+1000)
 	if err != nil || len(detections) != 1 || detections[0].EventID != "boundary_cry" {
 		t.Fatalf("boundary detection not persisted: %+v, error=%v", detections, err)
@@ -136,18 +153,18 @@ func TestConfidenceFiltersBeforePersistenceAlertsAndFusion(t *testing.T) {
 func TestConfidenceFireSmokeWindowsOnlyCountAcceptedDetections(t *testing.T) {
 	for _, kind := range []string{"FIRE", "SMOKE"} {
 		t.Run(kind, func(t *testing.T) {
-			h, cons, st, _, cleanup := setupTestRouter(t)
+			h, cons, st, rdb, cleanup := setupTestRouter(t)
 			defer cleanup()
 			ctx := context.Background()
 			setConfidence(t, h, 0.7)
-			sendConfidenceDetection(t, cons, "low_first", kind, 0.69)
-			sendConfidenceDetection(t, cons, "high_first", kind, 0.7)
-			sendConfidenceDetection(t, cons, "low_second", kind, 0.69)
+			sendConfidenceDetection(t, cons, rdb, "low_first", kind, 0.69)
+			sendConfidenceDetection(t, cons, rdb, "high_first", kind, 0.7)
+			sendConfidenceDetection(t, cons, rdb, "low_second", kind, 0.69)
 			alerts, err := st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 100)
 			if err != nil || len(alerts) != 0 {
 				t.Fatalf("%s alerted with only one accepted hit: %+v, error=%v", kind, alerts, err)
 			}
-			sendConfidenceDetection(t, cons, "high_second", kind, 0.71)
+			sendConfidenceDetection(t, cons, rdb, "high_second", kind, 0.71)
 			alerts, err = st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 100)
 			if err != nil || len(alerts) != 1 {
 				t.Fatalf("%s did not alert after two accepted hits: %+v, error=%v", kind, alerts, err)
@@ -157,16 +174,16 @@ func TestConfidenceFireSmokeWindowsOnlyCountAcceptedDetections(t *testing.T) {
 }
 
 func TestConfidenceCanLowerLegacyPetAndFireSmokeThresholds(t *testing.T) {
-	h, cons, st, _, cleanup := setupTestRouter(t)
+	h, cons, st, rdb, cleanup := setupTestRouter(t)
 	defer cleanup()
 	ctx := context.Background()
 	setConfidence(t, h, 0.3)
 
 	// The seeded pet zone contains this detection's box center.
-	sendConfidenceDetection(t, cons, "pet_above_global", "PET", 0.35)
+	sendConfidenceDetection(t, cons, rdb, "pet_above_global", "PET", 0.35)
 	for _, kind := range []string{"FIRE", "SMOKE"} {
-		sendConfidenceDetection(t, cons, kind+"_first", kind, 0.35)
-		sendConfidenceDetection(t, cons, kind+"_second", kind, 0.35)
+		sendConfidenceDetection(t, cons, rdb, kind+"_first", kind, 0.35)
+		sendConfidenceDetection(t, cons, rdb, kind+"_second", kind, 0.35)
 	}
 	alerts, err := st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 100)
 	if err != nil {

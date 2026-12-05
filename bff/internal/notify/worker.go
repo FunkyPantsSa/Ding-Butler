@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,8 +23,9 @@ type Settings struct {
 }
 
 type Worker struct {
-	st     *store.Store
-	client *http.Client
+	st            *store.Store
+	client        *http.Client
+	fetchFailedAt time.Time
 }
 
 func NewWorker(st *store.Store) *Worker {
@@ -49,19 +51,37 @@ func (w *Worker) Run(ctx context.Context) {
 func (w *Worker) flushOnce(ctx context.Context) {
 	nowMS := time.Now().UnixMilli()
 	items, err := w.st.FetchDueOutbox(ctx, nowMS, 20)
-	if err != nil || len(items) == 0 {
+	if err != nil {
+		if ctx.Err() == nil && w.fetchFailedAt.IsZero() {
+			w.fetchFailedAt = time.Now()
+			log.Printf("[notify] fetch outbox failed reason=%q", store.ConnectionFailureReason(err))
+		}
+		return
+	}
+	if !w.fetchFailedAt.IsZero() {
+		log.Printf("[notify] fetch outbox recovered outage_ms=%d", time.Since(w.fetchFailedAt).Milliseconds())
+		w.fetchFailedAt = time.Time{}
+	}
+	if len(items) == 0 {
 		return
 	}
 	cfg := w.loadSettings(ctx)
 	for _, it := range items {
+		started := time.Now()
 		err := w.deliver(ctx, it, cfg)
 		if err == nil {
+			log.Printf("[notify] delivery succeeded outbox_id=%q event_id=%q channel=%q attempt=%d recovered=%t elapsed_ms=%d", it.ID, it.BusinessEventID, it.Channel, it.Attempts+1, it.Attempts > 0, time.Since(started).Milliseconds())
 			w.st.MarkOutboxSent(ctx, it.ID, it.BusinessEventID)
 			continue
 		}
 		attempts := it.Attempts + 1
 		dead := attempts >= 5
 		backoff := time.Duration(1<<attempts) * 5 * time.Second
+		retryMS := backoff.Milliseconds()
+		if dead {
+			retryMS = 0
+		}
+		log.Printf("[notify] delivery failed outbox_id=%q event_id=%q channel=%q attempt=%d terminal=%t retry_ms=%d reason=%q elapsed_ms=%d", it.ID, it.BusinessEventID, it.Channel, attempts, dead, retryMS, deliveryFailureReason(err), time.Since(started).Milliseconds())
 		w.st.MarkOutboxRetry(ctx, it.ID, attempts, time.Now().Add(backoff).UnixMilli(), err.Error(), dead)
 	}
 }
@@ -107,7 +127,7 @@ func (w *Worker) postJSON(ctx context.Context, url string, body any, feishu ...b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook status %d", resp.StatusCode)
+		return webhookStatusError(resp.StatusCode)
 	}
 	if len(feishu) > 0 && feishu[0] {
 		var result struct {
@@ -126,6 +146,24 @@ func (w *Worker) postJSON(ctx context.Context, url string, body any, feishu ...b
 		}
 	}
 	return nil
+}
+
+type webhookStatusError int
+
+func (e webhookStatusError) Error() string { return fmt.Sprintf("webhook status %d", int(e)) }
+
+// A transport error can contain the full webhook URL, including its secret.
+// Keep only known local failures and HTTP status codes in diagnostic logs.
+func deliveryFailureReason(err error) string {
+	var httpError webhookStatusError
+	if errors.As(err, &httpError) {
+		return httpError.Error()
+	}
+	switch err.Error() {
+	case "webhook URL is not configured", "feishu webhook is not configured", "feishu webhook rejected notification":
+		return err.Error()
+	}
+	return store.ConnectionFailureReason(err)
 }
 
 func (w *Worker) loadSettings(ctx context.Context) Settings {

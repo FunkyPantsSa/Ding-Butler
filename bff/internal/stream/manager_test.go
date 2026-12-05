@@ -28,11 +28,13 @@ type analyzerMock struct {
 	analyzerv1.AnalyzerServiceClient
 	opened  int
 	request *analyzerv1.OpenSessionRequest
+	options []grpc.CallOption
 }
 
-func (m *analyzerMock) OpenSession(_ context.Context, req *analyzerv1.OpenSessionRequest, _ ...grpc.CallOption) (*analyzerv1.SessionAck, error) {
+func (m *analyzerMock) OpenSession(_ context.Context, req *analyzerv1.OpenSessionRequest, opts ...grpc.CallOption) (*analyzerv1.SessionAck, error) {
 	m.opened++
 	m.request = req
+	m.options = opts
 	return &analyzerv1.SessionAck{}, nil
 }
 
@@ -58,6 +60,52 @@ func TestExplicitEmptyDetectorSelectionIsPreserved(t *testing.T) {
 	}
 	if string(cfg["enabled_detectors"]) != "[]" || len(a.request.EnabledDetectors) != 0 {
 		t.Fatalf("empty detector selection lost: %s", a.request.DetectorConfigJson)
+	}
+}
+
+func TestPerStreamAnalysisSettingsReachAnalyzerSession(t *testing.T) {
+	s, err := store.Open(":memory:", migrations.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if err := s.PutSetting(ctx, "notifications", `{"enabled_detectors":["person"],"analysis_fps":8}`); err != nil {
+		t.Fatal(err)
+	}
+	a := &analyzerMock{}
+	m := NewManager(s, nil, nil, a)
+	st, _ := s.GetStream(ctx, "cam1")
+	st.AnalysisResolution = "720p"
+	st.AnalysisFPS = 12
+	if err := m.StartAnalysis(ctx, *st); err != nil {
+		t.Fatal(err)
+	}
+	if a.request.GetTargetFps() != 12 {
+		t.Fatalf("per-stream FPS=%d, want 12", a.request.GetTargetFps())
+	}
+	var cfg map[string]json.RawMessage
+	if err := json.Unmarshal(a.request.DetectorConfigJson, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	var resolution string
+	if err := json.Unmarshal(cfg["analysis_resolution"], &resolution); err != nil || resolution != "720p" {
+		t.Fatalf("analysis resolution in detector config=%q, err=%v", resolution, err)
+	}
+
+	st.AnalysisResolution = "original"
+	st.AnalysisFPS = 0
+	if err := m.StartAnalysis(ctx, *st); err != nil {
+		t.Fatal(err)
+	}
+	if a.request.GetTargetFps() != 8 {
+		t.Fatalf("inherited global FPS=%d, want 8", a.request.GetTargetFps())
+	}
+	if err := json.Unmarshal(a.request.DetectorConfigJson, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(cfg["analysis_resolution"], &resolution); err != nil || resolution != "original" {
+		t.Fatalf("default analysis resolution=%q, err=%v", resolution, err)
 	}
 }
 

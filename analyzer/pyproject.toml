@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ding-butler-analyzer"
 version = "0.1.0"
 description = "Ding-Butler multimodal vision & audio inference service"
+license = {text = "MIT"}
 requires-python = ">=3.9"
 dependencies = [
   "grpcio>=1.80.1",

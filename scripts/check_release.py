@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Check publishable files without printing matched secrets. Requires Python 3.9+ and Git.
 
-The default checks the working tree and staged changes; --staged checks staged
-changes only. This is a local heuristic check, not a scan of Git history.
+The default checks publishable working files and the complete index; --staged
+checks the complete index snapshot. --history REVISION scans every file version
+reachable in that revision range, including files removed by a later commit.
+Matched values are never printed. Ignored local files are left untouched.
 """
 from __future__ import annotations
 
@@ -36,10 +38,11 @@ ENV_SECRET = re.compile(
     r"^\s*(?:export\s+)?(?P<name>[A-Z][A-Z0-9_]*)\s*(?P<separator>[=:])\s*"
     r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s#\"'(){}]+)\s*(?:#.*)?$")
 FIELD_REFERENCE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+,")
+GO_CONCAT_REFERENCE = re.compile(r"`\s*\+\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\+\s*`")
 QUOTED_SECRET = re.compile(
-    r"(?:^|[{,;])\s*(?:(?:const|let|var)\s+)?[\"']?"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_-]*)[\"']?\s*(?::=|=|:)\s*"
-    r"[\"'](?P<value>[^\"'\r\n]*)[\"']")
+    r"(?:^|[{,;])\s*(?:(?:const|let|var)\s+)?(?P<name_quote>[\"']?)"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_-]*)(?P=name_quote)\s*(?::=|=|:)\s*"
+    r"(?P<value_quote>[\"'])(?P<value>[^\"'\r\n]*)(?P=value_quote)")
 SENSITIVE_NAME = re.compile(r"password|passwd|secret|token|api_?key|access_?key", re.I)
 # Match password aliases as words, not the "pass" inside bypass or compass.
 PASS_ALIAS = re.compile(r"(?:^|[_-])pass(?:$|[_-])", re.I)
@@ -53,7 +56,10 @@ ARTIFACT_SUFFIXES = {
     ".tflite", ".exe", ".dll", ".so", ".dylib", ".pyc", ".log",
     ".mp4", ".mov", ".mkv", ".avi", ".zip", ".tar", ".gz", ".tgz", ".7z",
 }
-PRIVATE_DIRS = {"data", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"}
+PRIVATE_DIRS = {
+    "data", "logs", "node_modules", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gocache", "appendonlydir",
+}
 BINARY_MAGIC = (b"\x7fELF", b"MZ", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
                 b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
 
@@ -80,6 +86,7 @@ def forbidden_path(path: str) -> bool:
             p.parts[0] in {"bin", "dist"} or tuple(p.parts[:2]) == ("web", "dist") or
             (not example and (name == ".env" or name.startswith(".env.") or ".env" in p.suffixes)) or
             name.startswith(("mi_creds", "mi_devices", "id_rsa", "id_ed25519")) or
+            name.startswith("cookies") and name.endswith(".txt") or
             "credentials" in name and name.endswith(".json") or
             p.suffix.lower() in ARTIFACT_SUFFIXES or
             bool(re.search(r"\.(?:db|sqlite3?)-(?:wal|shm|journal)$", name)) or
@@ -107,7 +114,14 @@ def scan_content(path: str, data: bytes) -> set[tuple[int, str]]:
             for match in pattern.finditer(line):
                 if category == "URL with credentials":
                     userinfo = match.group().split("://", 1)[1][:-1]
-                    if "${" in userinfo or all(placeholder(part) for part in userinfo.split(":", 1)):
+                    parts = userinfo.split(":", 1)
+                    if ("${" in userinfo or all(placeholder(part) for part in parts) or
+                            all(part and set(part) == {"*"} for part in parts)):
+                        continue
+                    # xiaomi URL userinfo is account:region, not account:password.
+                    # Only permit a placeholder account; real account IDs stay blocked.
+                    if (match.group().lower().startswith("xiaomi://") and
+                            placeholder(parts[0]) and parts[1] in {"cn", "de", "i2", "ru", "sg", "us"}):
                         continue
                 findings.add((number, category))
         for match in IPV4.finditer(line):
@@ -125,7 +139,11 @@ def scan_content(path: str, data: bytes) -> set[tuple[int, str]]:
             if not reference and not placeholder(match["value"]):
                 findings.add((number, "literal credential assignment"))
         for match in QUOTED_SECRET.finditer(line):
-            if sensitive_name(match["name"]) and not placeholder(match["value"]):
+            # A Go raw JSON string can interpolate a variable between backticks.
+            # That complete reference expression is not a hard-coded credential.
+            reference = (Path(path).suffix.lower() == ".go" and
+                         GO_CONCAT_REFERENCE.fullmatch(match["value"]))
+            if sensitive_name(match["name"]) and not reference and not placeholder(match["value"]):
                 findings.add((number, "literal credential assignment"))
         if yaml_file:
             match = YAML_SECRET.match(line)
@@ -160,7 +178,9 @@ def run(root: Path, staged: bool) -> int:
             git(["init", "--bare", "--quiet", temp], root)
         candidates = [] if staged else paths(git(
             ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], root, git_dir).stdout)
-        staged_paths = paths(git(["diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"], root).stdout) if repository else []
+        # Check every indexed file, not only the delta against HEAD: force-added
+        # private files must stay blocked even after an earlier local commit.
+        staged_paths = paths(git(["ls-files", "--cached", "-z"], root).stdout) if repository else []
         findings: set[tuple[str, int, str, str]] = set()
         scanned = 0
         for source, entries in (("worktree", sorted(set(candidates))), ("index", staged_paths)):
@@ -197,8 +217,8 @@ def run(root: Path, staged: bool) -> int:
             # repr prevents filenames with control characters from altering output.
             location = repr(name) + (":" + str(line) if line else "")
             print(f"FAIL {location} [{source}]: {category}")
-        print(f"Checked {scanned} file versions ({'staged changes' if staged else 'publishable worktree and staged changes'}).")
-        print("Scope: heuristic checks; ignored local files and Git history are not scanned.")
+        print(f"Checked {scanned} file versions ({'complete index' if staged else 'publishable worktree and complete index'}).")
+        print("Scope: heuristic checks; ignored local files are excluded. Use --history for committed history.")
         if findings:
             print(f"Release check failed: {len(findings)} finding(s). Matched values are never printed.")
             return 1
@@ -206,12 +226,60 @@ def run(root: Path, staged: bool) -> int:
         return 0
 
 
+def scan_history(root: Path, revision: str) -> int:
+    """Scan distinct path/blob versions in all selected commit trees, not just HEAD."""
+    probe = git(["rev-parse", "--show-toplevel"], root, check=False)
+    if probe.returncode != 0 or Path(os.fsdecode(probe.stdout).strip()).resolve() != root:
+        raise ValueError("--history requires a Git repository at --root")
+    commits = git(["rev-list", "--end-of-options", revision, "--"], root).stdout.splitlines()
+    entries: set[tuple[bytes, bytes, bytes, str]] = set()
+    for commit in commits:
+        tree = git(["ls-tree", "-r", "-z", commit.decode("ascii")], root).stdout
+        for record in tree.split(b"\x00"):
+            if record:
+                metadata, name = record.split(b"\t", 1)
+                mode, kind, oid = metadata.split()
+                entries.add((mode, kind, oid, os.fsdecode(name)))
+    findings: set[tuple[str, int, str]] = set()
+    blobs: dict[bytes, bytes | None] = {}
+    for mode, kind, oid, name in sorted(entries):
+        if forbidden_path(name):
+            findings.add((name, 0, "private data or generated artifact must not be published"))
+        if kind != b"blob" or mode == b"120000":
+            findings.add((name, 0, "symbolic link or submodule; review before publishing"))
+            continue
+        if oid not in blobs:
+            object_id = oid.decode("ascii")
+            size = int(git(["cat-file", "-s", object_id], root).stdout)
+            blobs[oid] = None if size > MAX_BYTES else git(["cat-file", "blob", object_id], root).stdout
+        data = blobs[oid]
+        if data is None:
+            findings.add((name, 0, "file exceeds 10 MiB; review before publishing"))
+        else:
+            for line, category in scan_content(name, data):
+                findings.add((name, line, category))
+    for name, line, category in sorted(findings):
+        location = repr(name) + (":" + str(line) if line else "")
+        print(f"FAIL {location} [history]: {category}")
+    print(f"Checked {len(entries)} file versions across {len(commits)} commit(s).")
+    print("Scope: selected committed history; working files and ignored local files are untouched.")
+    if findings:
+        print(f"Release check failed: {len(findings)} finding(s). Matched values are never printed.")
+        return 1
+    print("Release check passed.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--staged", action="store_true", help="check the actual staged changes only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--staged", action="store_true", help="check the complete index snapshot")
+    mode.add_argument("--history", metavar="REVISION", help="check all file versions in a commit or revision range")
     args = parser.parse_args()
     try:
+        if args.history:
+            return scan_history(args.root.resolve(), args.history)
         return run(args.root.resolve(), args.staged)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         # Do not echo subprocess stderr or file contents, which may contain secrets.

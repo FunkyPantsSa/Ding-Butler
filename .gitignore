@@ -49,6 +49,7 @@ appendonlydir/
 logs/
 
 # Generated build outputs and local tools
+.gocache/
 /bin/
 /dist/
 node_modules/

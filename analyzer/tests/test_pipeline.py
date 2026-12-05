@@ -70,6 +70,20 @@ def test_pipeline_loads_and_processes_fixture():
     assert isinstance(events, list)
 
 
+def test_disabled_optional_model_does_not_mark_pipeline_degraded(monkeypatch):
+    from analyzer.detectors import pipeline as pipeline_module
+
+    monkeypatch.setattr(pipeline_module.YoloOnnx, "try_load", lambda *args, **kwargs: object())
+    pipe = DetectorPipeline(model_dir="/nonexistent/models", enabled=["person"])
+    assert pipe.degraded is False
+
+
+def test_pipeline_with_all_detectors_disabled_is_not_degraded():
+    pipe = DetectorPipeline(model_dir="/nonexistent/models", enabled=[])
+    assert pipe.degraded is False
+    assert pipe.loaded_detectors == ["synthetic_mock"]
+
+
 def test_video_fixture_session_decoding(tmp_path):
     import time
     import cv2

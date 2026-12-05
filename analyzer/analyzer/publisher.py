@@ -4,7 +4,11 @@ import json
 import logging
 import queue
 from typing import Dict, List, Optional
+
 import redis
+
+from analyzer.runtime_log import FailureLog
+from analyzer.startup import failure_reason
 
 logger = logging.getLogger("analyzer.publisher")
 
@@ -20,9 +24,11 @@ class EventPublisher:
             password=password or None,
             db=db,
             decode_responses=True,
+            socket_connect_timeout=3,
             socket_timeout=3,
         )
         self.subscribers: List[queue.Queue] = []
+        self._failures = FailureLog(logger)
 
     def ping(self) -> bool:
         try:
@@ -47,23 +53,28 @@ class EventPublisher:
                     pass
         try:
             msg_id = self.client.xadd("detection.events", fields, maxlen=100000, approximate=True)
+            self._failures.recovered("redis_publish")
             return str(msg_id)
         except Exception as exc:
-            logger.warning("redis xadd failed: %s", exc)
+            self._failures.failed("redis_publish", failure_reason(exc),
+                                  f"stream_id={evt.get('stream_id')!r} session_id={evt.get('session_id')!r}")
             return None
 
     def renew_lease(self, stream_id: str, session_id: str, ttl_sec: int = 30) -> None:
         try:
             self.client.set(f"stream:lease:{stream_id}", self.instance_id, ex=ttl_sec)
             self.client.set(f"stream:session:{stream_id}", session_id, ex=ttl_sec * 2)
+            self._failures.recovered("redis_lease_renew")
         except Exception as exc:
-            logger.debug("lease renew failed for %s: %s", stream_id, exc)
+            self._failures.failed("redis_lease_renew", failure_reason(exc),
+                                  f"stream_id={stream_id!r} session_id={session_id!r}")
 
     def release_lease(self, stream_id: str) -> None:
         try:
             self.client.delete(f"stream:lease:{stream_id}")
-        except Exception:
-            pass
+            self._failures.recovered("redis_lease_release")
+        except Exception as exc:
+            self._failures.failed("redis_lease_release", failure_reason(exc), f"stream_id={stream_id!r}")
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=256)

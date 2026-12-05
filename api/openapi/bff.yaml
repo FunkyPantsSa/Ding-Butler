@@ -5,16 +5,20 @@ info:
   description: Ding-Butler 对外 HTTP/SSE API 契约
 servers:
   - url: /api
+security:
+  - sessionCookie: []
 paths:
   /health:
     get:
+      security: []
       summary: BFF 健康检查
       responses:
         '200':
           description: OK
   /auth/login:
     post:
-      summary: 登录获取会话 Cookie
+      security: []
+      summary: 登录获取可撤销会话 Cookie
       requestBody:
         required: true
         content:
@@ -26,13 +30,82 @@ paths:
                 username: { type: string }
                 password: { type: string }
       responses:
-        '200': { description: Logged in }
+        '200':
+          description: 登录成功，附带 username 和 must_change_password，并设置 HttpOnly Cookie
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionTiming' }
         '401': { description: Unauthorized }
+        '429': { description: 登录尝试过多，按Retry-After重试 }
   /auth/logout:
     post:
-      summary: 登出销毁会话
+      security: []
+      summary: 登出撤销服务端会话并删除 Cookie
       responses:
         '200': { description: Logged out }
+  /auth/me:
+    get:
+      security: []
+      summary: 查询登录状态和绝对有效期
+      responses:
+        '200':
+          description: 当前状态，未认证时 expires_at 为 0
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SessionTiming'
+                  - type: object
+                    properties:
+                      authenticated: { type: boolean }
+                      username: { type: string }
+                      auth_optional: { type: boolean }
+                      must_change_password: { type: boolean }
+  /auth/password:
+    put:
+      summary: 修改密码并使其他旧会话失效
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, description: 12～72字节 }
+      responses:
+        '200':
+          description: 密码已更新并重新签发当前会话，返回 expires_at 和 session_timeout_minutes
+        '400': { description: 当前密码错误或新密码不符合要求 }
+        '401': { description: 会话无效 }
+  /settings/security:
+    get:
+      summary: 获取登录有效期设置
+      responses:
+        '200':
+          description: 登录安全设置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecuritySettings' }
+        '401': { description: 会话无效 }
+    put:
+      summary: 保存登录有效期并重新签发当前会话
+      description: 按绝对期限计时；已有会话收紧有效期，延长不恢复失效会话。当前会话从保存时重新计时。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SecuritySettings' }
+      responses:
+        '200':
+          description: 设置已保存，返回新的到期时间
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionTiming' }
+        '400': { description: 有效期须为1～1440分钟的整数 }
+        '401': { description: 会话无效 }
+        '403': { description: 跨源写请求被拒绝 }
   /streams:
     get:
       summary: 获取视频流列表
@@ -52,6 +125,8 @@ paths:
                 name: { type: string }
                 mi_device_id: { type: string }
                 internal_rtsp_url: { type: string }
+                analysis_resolution: { type: string, enum: [original, 1080p, 720p, 480p, 360p], default: original }
+                analysis_fps: { type: integer, minimum: 0, maximum: 15, description: 0 inherits the global analysis FPS }
                 mode: { type: string, enum: [away, home, pet, night] }
                 enabled: { type: boolean }
       responses:
@@ -107,6 +182,28 @@ paths:
                 mode: { type: string, enum: [away, home, pet, night] }
       responses:
         '200': { description: Mode updated }
+  /streams/{id}/analysis-settings:
+    post:
+      summary: Save per-camera analysis resolution and sampling rate; reload active analysis only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                analysis_resolution: { type: string, enum: [original, 1080p, 720p, 480p, 360p] }
+                analysis_fps: { type: integer, minimum: 0, maximum: 15, description: 0 inherits the global setting }
+      responses:
+        '200': { description: Settings saved; analysis_active indicates whether analysis was active }
+        '400': { description: Invalid analysis settings }
+        '404': { description: Stream not found }
+        '502': { description: Settings saved but active analysis could not be restarted }
   /streams/{id}/live-token:
     get:
       summary: 获取 WebRTC 短期直播 Token
@@ -132,6 +229,315 @@ paths:
       responses:
         '200': { description: Snapshot ref }
         '400': { description: Invalid snapshot purpose }
+  /streams/{id}/diagnostics:
+    get:
+      summary: 查看脱敏的源流轨道和内部 RTSP 实测参数（需登录）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Source and output tracks, model, subtype, traffic, relay_video probe and warnings; credentials are excluded
+        '401': { description: Unauthorized }
+        '404': { description: Stream not found or not registered with media }
+        '502': { description: Media diagnostics unavailable }
+  /streams/{id}/preset-probe:
+    post:
+      summary: 只读检测米家设备是否暴露预置位列表（需登录）
+      description: >-
+        仅由用户点击发起，查询已启用并在 media 登记的 Xiaomi 源对应设备的一个候选米家属性。
+        不使用本地预置位数据库、不走模拟降级，不执行云台移动、设备写入、视频重连或分析重置。
+        只有读到有效非空设备位置列表才返回 supported；空列表、属性不存在、离线、认证及网络异常为 unknown。
+        读取成功也不代表实际回位、保存或删除已验证。相同摄像头检测间隔至少五秒，media 最多同时处理两个检测。
+        当前全局 ONVIF 服务没有单设备绑定，不参与检测。源配置在检测期间改变时丢弃结果。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, maxProperties: 0 }
+            example: {}
+      responses:
+        '200':
+          description: 本次检测证据及无法判断的具体原因；设备能力未知不作为 HTTP 错误
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PresetProbeResult' }
+        '400': { description: 请求不是空对象或摄像头不是 Xiaomi 源 }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头不存在 }
+        '409': { description: 摄像头停用、未在 media 登记、演示流或源配置已改变/尚未同步 }
+        '429':
+          description: 检测进行中、五秒冷却尚未结束或全局并发已满
+          headers:
+            Retry-After:
+              schema: { type: integer, enum: [5] }
+        '502': { description: media 不可达、认证失败、返回无效或无法关联的结果 }
+        '503': { description: media 或米家账号服务不可用 }
+  /streams/{id}/quality-probes:
+    post:
+      summary: 为已启用并在媒体服务登记的米家摄像头创建一次性拉流档位检测（需登录）
+      description: >-
+        服务端串行检测设备默认、hd、sd、auto、0–5 共十个候选；仅使用临时 go2rtc 流，
+        不保存配置或主动重启录像和分析。额外连接可能受设备并发限制，连接失败不表示该档位不支持。
+        同摄像头最多一个活动任务，全局最多一个任务；任务最长约四分钟，终态保留十五分钟。
+        channel/subdid 在任务内固定；省略保留已登记源的值，空字符串清除。
+        请求不接受 URL、设备凭据或自定义候选列表。响应不包含源 URL、设备 DID、令牌或命令输出。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityProbeOptions' }
+      responses:
+        '202':
+          description: 异步任务已受理；任务不依赖当前 HTTP 连接
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProbeTask' }
+        '400': { description: 参数无效、超出长度限制或摄像头不是 Xiaomi 源 }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头不存在 }
+        '409': { description: 摄像头未启用或未在媒体服务登记，或同摄像头已有活动任务 }
+        '429':
+          description: 全局检测任务已满，请稍后重试
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+              description: 建议重试等待秒数
+        '502': { description: 媒体服务不可达、认证失败或返回无效响应 }
+        '503': { description: 媒体服务未配置或检测能力不可用 }
+  /streams/{id}/quality-probes/{probe_id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+      - name: probe_id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^qp_[A-Za-z0-9_-]{1,77}$' }
+    get:
+      summary: 读取检测进度和逐档实测结果（需登录）
+      description: >-
+        返回同一摄像头下的任务。部分档位失败时任务仍可 completed；failed 表示任务自身不能继续。
+        建议每 1–2 秒查询；media 重启或十五分钟保留期结束后任务失效，返回 404，允许重新检测。
+        缺失的声明码率、无效采样和失败档位指标为 null，不以零表示未知数据。
+      responses:
+        '200':
+          description: 任务当前快照，包含已经完成的结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProbeTask' }
+        '400': { description: 摄像头不是 Xiaomi 源 }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头或任务不存在、任务已失效或不属于此摄像头 }
+        '502': { description: 媒体服务不可达、认证失败或响应无效 }
+        '503': { description: 媒体检测服务暂不可用 }
+    delete:
+      summary: 请求取消同一摄像头下的检测任务（需登录）
+      description: >-
+        先验证任务归属，再停止探测消费者并清理临时流。cancelling 仍须轮询至 cancelled。
+        对已结束任务幂等返回当前终态。取消检测不修改正式流配置。
+      responses:
+        '202':
+          description: 已请求取消，任务正在清理
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProbeCancellation' }
+        '200':
+          description: 任务已经结束，返回当前终态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QualityProbeCancellation' }
+        '400': { description: 摄像头不是 Xiaomi 源 }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头或任务不存在、任务已失效或不属于此摄像头 }
+        '502': { description: 媒体服务不可达、认证失败或响应无效 }
+        '503': { description: 媒体检测服务暂不可用 }
+  /streams/{id}/quality:
+    post:
+      summary: 保存小米流清晰度和通道参数并重连媒体流及正在运行的分析（需登录）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [subtype]
+              properties:
+                subtype: { type: string, enum: ['', hd, sd, auto, '0', '1', '2', '3', '4', '5'], description: 空字符串移除 subtype 并采用设备默认值；实际清晰度由型号决定 }
+                channel: { type: string, maxLength: 128, description: Omitted preserves the current query value; empty clears it }
+                subdid: { type: string, maxLength: 128, description: Omitted preserves the current query value; empty clears it }
+      responses:
+        '200':
+          description: Configuration saved; the enabled stream was reconnected and active analysis restarted while stopped analysis remained stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, stream_id, subtype, channel, subdid, reconnected]
+                properties:
+                  ok: { type: boolean }
+                  stream_id: { type: string }
+                  subtype: { type: string, description: Empty when the camera uses its default subtype }
+                  channel: { type: string, description: Empty when unset }
+                  subdid: { type: string, description: Empty when unset }
+                  reconnected: { type: boolean }
+        '400': { description: Invalid subtype or source is not Xiaomi }
+        '401': { description: Unauthorized }
+        '404': { description: Stream not found }
+        '502': { description: Configuration saved but reconnect failed; configuration_saved is true }
+        '503': { description: Configuration saved but media unavailable; configuration_saved is true }
+  /recordings/storage:
+    get:
+      summary: 查看连续录像存储与归档状态（需登录）
+      description: 返回实际本地或S3模式、云端与本地缓存保留期以及已索引录像的归档统计；不是全桶容量扫描。接口不可用时客户端不得默认显示为本地模式。
+      responses:
+        '200':
+          description: Recording storage mode, retention and archive counts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingStorageStatus' }
+        '401': { description: Unauthorized }
+        '502': { description: Media unavailable or invalid upstream reply }
+        '503': { description: Recorder or shared reference database unavailable }
+  /recordings/archive:
+    post:
+      summary: 批量补传现有连续录像到RustFS或S3（需登录）
+      description: S3模式每次最多处理100段，覆盖全部摄像头，不受回放时间筛选限制。新闭片录像与历史本地录像也会后台自动补传；失败保留本地文件，不因本地缓存保留期而删除。partial或pending_count非零时可再次提交一批；客户端不得并发重复提交。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: Actual uploaded, failed and remaining counts for this batch
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingArchiveResult' }
+        '400': { description: Invalid request body or archive configuration }
+        '401': { description: Unauthorized }
+        '409': { description: Object storage is not configured or a recording archive batch is already running }
+        '502': { description: Media unavailable or invalid upstream reply }
+        '503': { description: Recorder, object storage or reference database unavailable }
+  /recordings/exports:
+    post:
+      summary: 拼接已保留录像并保存到 RustFS 或 S3（需登录）
+      description: 根据摄像头和完整起止时间校验连续录像覆盖，使用 ffmpeg 拼接为独立 MP4 对象；当前要求配置 RustFS/S3 与 ffmpeg，最多选择24小时，结果下载链接有效7天。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [stream_id, start_wall_ms, end_wall_ms]
+              properties:
+                stream_id: { type: string }
+                start_wall_ms: { type: integer, minimum: 1, description: Unix 毫秒，包含 }
+                end_wall_ms: { type: integer, minimum: 1, description: Unix 毫秒，不超过起点后24小时 }
+      responses:
+        '200':
+          description: Independent RustFS/S3 MP4 object and a temporary download URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [export_id, stream_id, start_wall_ms, end_wall_ms, filename, size_bytes, download_url, expires_at]
+                properties:
+                  export_id: { type: string }
+                  stream_id: { type: string }
+                  start_wall_ms: { type: integer }
+                  end_wall_ms: { type: integer }
+                  filename: { type: string }
+                  size_bytes: { type: integer }
+                  download_url: { type: string, format: uri }
+                  expires_at: { type: integer, description: Unix 毫秒 }
+        '400': { description: Invalid camera or time range }
+        '401': { description: Unauthorized }
+        '409': { description: RustFS/S3 or ffmpeg is unavailable, or selected recordings are incomplete }
+        '502': { description: Media unavailable or invalid upstream reply }
+        '503': { description: Recorder or RustFS/S3 unavailable }
+        '408': { description: Export was cancelled or timed out }
+  /recordings/cleanup/preview:
+    post:
+      summary: 预览过期连续录像清理范围（需登录）
+      description: >-
+        按小时设置保留时长，最少1小时。all_batches:true 时冻结整个范围的候选清单、文件或归档对象身份及时间边界，
+        candidates_count 和 size_bytes 表示完整清单；一次确认后可按续批令牌处理全部候选，不扩入新产生或变更的录像。
+        省略 all_batches 或传 false 保留旧版单批预览行为，本地最多1000段、RustFS/S3最多500段，partial 表示范围内可能还有后续批次；
+        S3 额外返回归档账本估算的全部匹配总量。预览令牌五分钟有效、单次使用，执行时始终复核身份和引用。
+        保护标定、事件关联素材和待生成事件片段依赖。兼容旧版retain_days，两个保留字段必须且只能提供一个。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [stream_id]
+              oneOf:
+                - required: [retain_hours]
+                - required: [retain_days]
+              properties:
+                retain_hours: { type: integer, minimum: 1, maximum: 87600, description: 保留最近小时数，最少1小时 }
+                retain_days: { type: integer, minimum: 1, maximum: 3650, deprecated: true, description: 兼容旧版请求，按24小时换算为1天 }
+                stream_id: { type: string, description: 空字符串表示全部摄像头 }
+                all_batches: { type: boolean, default: false, description: 冻结完整候选清单，供一次确认后自动续批；省略时兼容旧版单批预览 }
+      responses:
+        '200':
+          description: Preview with fixed cutoff and protected count
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingCleanupPreview' }
+        '400': { description: Invalid cleanup request }
+        '401': { description: Unauthorized }
+        '503': { description: Recorder or shared reference database unavailable }
+  /recordings/cleanup:
+    post:
+      summary: 删除已预览的录像文件和对应数据库索引（需登录）
+      description: >-
+        执行前重新检查文件或对象身份与业务引用；S3模式删除对应云端录像对象、本地缓存与数据库索引。
+        每次返回当前执行块计数，all_batches 预览的剩余候选通过 next_preview_token 继续调用本接口，客户端累计结果；
+        remaining_count 为待处理候选数，省略 next_preview_token 表示没有下一批。续批令牌单次使用、五分钟有效，生成时刷新有效期。
+        执行块最多本地1000段、S3模式500段，约20秒后让出，单对象远程操作最多10秒，HTTP请求最多45秒；一次操作的总量不受执行块大小限制。
+        停止或关闭页面后不再提交下一批，剩余候选需重新预览确认。变化对象跳过，失败项保留索引且不在同一任务中自动重试。
+        独立事件图片和片段仍在历史数据与对象存储页面管理。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceCleanupConfirmation' }
+      responses:
+        '200':
+          description: Current execution block counts with freed bytes, remaining count and optional continuation token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingCleanupResult' }
+        '400': { description: Confirmation required or invalid request }
+        '401': { description: Unauthorized }
+        '409': { description: Preview expired, already used or invalid }
+        '503': { description: Recorder or shared reference database unavailable }
   /streams/{id}/segments:
     get:
       summary: 查询录像分段列表
@@ -181,6 +587,56 @@ paths:
         '400': { description: 流已停用或参数非法 }
         '404': { description: 流不存在 }
         '502': { description: 分析服务不可用 }
+  /streams/{id}/live-detections:
+    get:
+      summary: 当前推理帧的实时检测框，包含尚未达到告警跟踪确认条件的目标
+      description: 每个推理帧替换结果，空帧返回空数组。帧超过3秒、分析停止或会话重建时清空检测框，不读取历史事件。frame_age_ms由服务端计算。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 最新推理帧，始终禁止缓存
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stream_id, session_id, analysis_active, wall_time_ms, frame_age_ms, frame_width, frame_height, confidence_threshold, detections]
+                properties:
+                  stream_id: { type: string }
+                  session_id: { type: string }
+                  analysis_active: { type: boolean }
+                  wall_time_ms: { type: integer, format: int64, nullable: true }
+                  frame_age_ms: { type: integer, format: int64, nullable: true, minimum: 0 }
+                  frame_width: { type: integer, minimum: 0 }
+                  frame_height: { type: integer, minimum: 0 }
+                  confidence_threshold: { type: number, minimum: 0, maximum: 1 }
+                  detections:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        event_id: { type: string }
+                        session_id: { type: string }
+                        stream_id: { type: string }
+                        type: { type: string, enum: [PERSON, PET, FIRE, SMOKE] }
+                        confidence: { type: number }
+                        bbox:
+                          type: object
+                          description: 相对于当前分析帧的归一化坐标，缩放保持原始画面比例
+                          properties:
+                            x: { type: number }
+                            y: { type: number }
+                            w: { type: number }
+                            h: { type: number }
+                        track_id: { type: string, description: 预览不等待跟踪确认，尚无稳定跟踪ID时为空 }
+                        wall_time_ms: { type: integer, format: int64 }
+                        payload: { type: object }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头不存在 }
+        '502': { description: 分析服务不可用或响应非法 }
   /streams/{id}/detections:
     get:
       summary: 查询最近或回放时间范围内的检测事件（含归一化 bbox）
@@ -268,7 +724,7 @@ paths:
                             preset_id: { type: integer }
                             resolution_w: { type: integer }
                             resolution_h: { type: integer }
-                            polygons: { type: object }
+                            polygons: { $ref: '#/components/schemas/ZonePolygons' }
                             created_at: { type: integer }
   /streams/{id}/calibrations:
     get:
@@ -295,7 +751,7 @@ paths:
                         preset_id: { type: integer }
                         resolution_w: { type: integer }
                         resolution_h: { type: integer }
-                        polygons: { type: object }
+                        polygons: { $ref: '#/components/schemas/ZonePolygons' }
                         created_at: { type: integer }
                         snapshot_url: { type: string, nullable: true, description: 该版本保存时的底图快照 }
   /streams/{id}/calibration:
@@ -307,7 +763,7 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        '200': { description: Calibration detail, content: { application/json: { schema: { type: object, properties: { stream_id: { type: string }, version: { type: integer }, preset_id: { type: integer }, resolution_w: { type: integer }, resolution_h: { type: integer }, polygons: { type: object }, snapshot_url: { type: string, nullable: true }, created_at: { type: integer }, stale: { type: boolean } } } } } }
+        '200': { description: Calibration detail, content: { application/json: { schema: { type: object, properties: { stream_id: { type: string }, version: { type: integer }, preset_id: { type: integer }, resolution_w: { type: integer }, resolution_h: { type: integer }, polygons: { $ref: '#/components/schemas/ZonePolygons' }, snapshot_url: { type: string, nullable: true }, created_at: { type: integer }, stale: { type: boolean } } } } } }
     put:
       summary: 提交新版本归一化多边形标定（自动抓取并保存一张底图快照）
       parameters:
@@ -326,12 +782,15 @@ paths:
                 preset_id: { type: integer }
                 resolution_w: { type: integer }
                 resolution_h: { type: integer }
-                polygons: { type: object }
+                polygons: { $ref: '#/components/schemas/ZonePolygons' }
       responses:
-        '200': { description: Calibration updated（含 snapshot_url 字段） }
+        '200': { description: Calibration updated（含 snapshot_url 字段；区域ID编辑后保持稳定） }
+        '400': { description: 非法坐标、自交多边形、重复区域ID或未知字段 }
+        '409': { description: 区域仍被启用规则引用，请先停用或重新绑定后删除 }
   /events:
     get:
       summary: 查询业务事件时间线
+      description: 传入 page 或 page_size 时按 occurred_at DESC、id DESC 分页，仅加载当前页媒体；未传分页参数时保留旧版 limit 查询。统计通过 /events/stats 独立查询。
       parameters:
         - name: stream_id
           in: query
@@ -345,12 +804,16 @@ paths:
         - name: to
           in: query
           schema: { type: integer }
-        - name: cursor
+        - name: page
           in: query
-          schema: { type: string }
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: page_size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
         - name: limit
           in: query
-          schema: { type: integer }
+          description: 仅在未传 page、page_size 时使用；无效或大于 200 时回退到 50。
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
       responses:
         '200':
           description: Event list（每项含 bbox/bbox_type，供前端在告警图片上标注检测位置）
@@ -359,6 +822,9 @@ paths:
               schema:
                 type: object
                 properties:
+                  page: { type: integer, description: 仅分页查询返回，当前页码 }
+                  page_size: { type: integer, description: 仅分页查询返回，每页条数 }
+                  has_more: { type: boolean, description: 仅分页查询返回，是否存在下一页 }
                   events:
                     type: array
                     items:
@@ -375,6 +841,39 @@ paths:
                         bbox_type: { type: string, description: 关联检测类型，如 PET/PERSON }
                         clip_start_wall_ms: { type: integer, description: 已验证的导出视频首帧 Unix 毫秒时间；旧片段或无法验证时省略 }
                         clip_end_wall_ms: { type: integer, description: 已验证的导出视频区间终点 Unix 毫秒时间；旧片段或无法验证时省略 }
+        '400': { description: 分页参数或时间范围无效 }
+  /events/stats:
+    get:
+      summary: 按当前筛选条件统计全部业务事件
+      description: 由数据库聚合统计全部匹配事件，不加载事件详情、快照、片段或检测框。
+      parameters:
+        - name: stream_id
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: to
+          in: query
+          schema: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: 当前筛选范围的事件统计，空范围各项均为 0
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [total, pending, acked, false_positive, high]
+                properties:
+                  total: { type: integer, description: 事件总数 }
+                  pending: { type: integer, description: 未处理事件（除 acked、confirmed、false_positive 外的状态） }
+                  acked: { type: integer, description: 已确认事件（acked 与 confirmed） }
+                  false_positive: { type: integer, description: 已标误报事件 }
+                  high: { type: integer, description: 高等级事件（severity=high） }
+        '400': { description: 时间范围无效 }
   /events/{id}:
     get:
       summary: 获取单个业务事件详情
@@ -582,10 +1081,10 @@ paths:
           application/json:
             schema:
               type: object
-              required: [scope, retain_days]
+              required: [scope, retain_hours]
               properties:
                 scope: { type: string, enum: [detections, history] }
-                retain_days: { type: integer, minimum: 1, maximum: 3650 }
+                retain_hours: { type: integer, minimum: 1, maximum: 87600, description: 手动数据库清理保留最近小时数，最小 1 小时 }
       responses:
         '200':
           description: 固定清理边界及逐表预估条数；当前 BFF 进程内 15 分钟有效、单次使用，重启后须重新预览
@@ -595,7 +1094,7 @@ paths:
                 type: object
                 properties:
                   scope: { type: string }
-                  retain_days: { type: integer }
+                  retain_hours: { type: integer }
                   before_ms: { type: integer, format: int64 }
                   counts: { type: object, additionalProperties: { type: integer, format: int64 } }
         '400': { description: Invalid cleanup scope or retention }
@@ -610,10 +1109,10 @@ paths:
           application/json:
             schema:
               type: object
-              required: [scope, retain_days, before_ms, confirm]
+              required: [scope, retain_hours, before_ms, confirm]
               properties:
                 scope: { type: string, enum: [detections, history] }
-                retain_days: { type: integer, minimum: 1, maximum: 3650 }
+                retain_hours: { type: integer, minimum: 1, maximum: 87600 }
                 before_ms: { type: integer, format: int64 }
                 confirm: { type: boolean, enum: [true] }
       responses:
@@ -645,17 +1144,22 @@ paths:
         '503': { description: Storage administration or service credentials unavailable }
   /storage/objects:
     get:
-      summary: 分页浏览当前存储范围内的对象元数据（需登录）
+      summary: 按目录分页浏览当前存储范围内的文件和文件夹（需登录）
+      description: 提供 directory 参数时仅返回该目录直属文件和文件夹，空值表示根目录；省略时兼容原平铺对象接口。目录项的 size_bytes 与 objects_count 汇总后代文件，size_partial 为 true 时仅为已统计下限，刷新当前目录会从上次进度继续。size_error 表示统计遇到存储读取或权限错误。partial 也可能表示还有下一页或对象引用核验失败，应结合 next_cursor、目录 size_partial 与对象 protection_reason 判断。
       parameters:
+        - name: directory
+          in: query
+          description: 相对媒体路径，以斜杠结尾；空值为根目录。仅限配置的媒体目录范围。
+          schema: { type: string }
         - name: cursor
           in: query
           schema: { type: string }
         - name: limit
           in: query
-          schema: { type: integer, minimum: 1, default: 50 }
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
       responses:
-        '200': { description: Objects with size, modification time, kind, protected and referenced flags; empty next_cursor ends pagination }
-        '400': { description: Invalid cursor or page limit }
+        '200': { description: 'Directory mode returns directory, directories [{key,name,size_bytes,objects_count,last_modified,size_partial,size_error}] and objects with size, modification time, kind, protected and referenced flags; empty next_cursor ends pagination' }
+        '400': { description: Invalid directory, cursor or page limit }
         '401': { description: Unauthorized }
         '502': { description: Media unavailable or invalid upstream reply }
   /storage/cleanup/preview:
@@ -830,8 +1334,340 @@ paths:
                         error: { type: string }
         '401': { description: Unauthorized }
         '503': { description: Analyzer client unavailable }
+  /alert-capabilities:
+    get:
+      summary: 查询可配置能力及实际分析会话运行状态
+      parameters:
+        - { in: query, name: stream_id, schema: { type: string } }
+      responses:
+        '200':
+          description: 支持的能力和各摄像头状态；模型缺失、源不可用或停用均不显示为available，音频还要求最近3秒有真实PCM解码（静音也算）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  confidence_threshold: { type: number }
+                  capabilities: { type: array, items: { $ref: '#/components/schemas/AlertCapability' } }
+  /alert-rules:
+    get:
+      summary: 列出内置与自定义规则（最多200条）
+      responses:
+        '200':
+          description: 当前规则修订、服务端摘要和运行状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer }
+                  rules: { type: array, items: { $ref: '#/components/schemas/AlertRule' } }
+    post:
+      summary: 创建自定义声明式规则
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertRuleRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertRule' }
+        '400': { description: 非法定义、未知字段、无效引用或达到数量上限；字段错误返回errors数组 }
+  /alert-rules/validate:
+    post:
+      summary: 严格校验定义、引用和全局置信度门槛，不保存
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertRuleRequest' }
+      responses:
+        '200':
+          description: valid为false时含字段路径与原因；可用性与定义有效性分别返回
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+                  summary: { type: string }
+                  runtime_status: { type: string }
+                  reason: { type: string }
+                  warnings: { type: array, items: { type: string } }
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        field: { type: string }
+                        message: { type: string }
+        '400': { description: JSON、尺寸或未知字段错误 }
+  /alert-rules/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      summary: 获取单条规则当前版本
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertRule' }
+        '404': { description: Rule not found }
+    put:
+      summary: 按预期revision保存定义并新增审计修订
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/AlertRuleRequest'
+                - { type: object, required: [revision] }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertRule' }
+        '400': { description: Invalid definition or missing revision }
+        '404': { description: Rule not found }
+        '409': { description: revision_conflict，请刷新或合并后重试 }
+    delete:
+      summary: 软删除自定义规则；内置规则停用，历史事件保留
+      parameters:
+        - { in: query, name: revision, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { description: '{deleted:true}' }
+        '409': { description: revision_conflict }
+  /alert-rules/{id}/simulate:
+    post:
+      summary: 基于现存历史检测只读试运行自定义规则，不发送通知
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [from, to]
+              properties:
+                from: { type: integer, format: int64, description: 起始Unix毫秒，范围最多24小时 }
+                to: { type: integer, format: int64 }
+                limit: { type: integer, minimum: 1, maximum: 5000, default: 1000 }
+      responses:
+        '200':
+          description: 使用当前标定和模式的观测预估；history_incomplete恒为true，不代表完整录像回放
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: integer, format: int64 }
+                  to: { type: integer, format: int64 }
+                  observation_count: { type: integer }
+                  truncated: { type: boolean }
+                  history_incomplete: { type: boolean, enum: [true] }
+                  limitations: { type: array, items: { type: string } }
+                  matches: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
+                  steps: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
+        '400': { description: 无效范围、超过5000观测或内置规则不支持历史试运行 }
+        '429': { description: 同实例仅运行一项历史模拟；每秒最多启动一次 }
+  /settings/zone-types:
+    get:
+      summary: 获取服务端区域类型目录
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ZoneTypes' }
+    put:
+      summary: 保存区域类型；保留内置类型，阻止删除仍在使用的类型
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ZoneTypes' }
+      responses:
+        '200': { description: Saved }
+        '400': { description: Invalid or duplicate key/name }
+        '409': { description: Zone type is still used }
 components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: mb_session
   schemas:
+    PresetProbeResult:
+      type: object
+      additionalProperties: false
+      required: [stream_id, checked_at, source, status, reason, message, model, presets, capabilities, warnings]
+      properties:
+        stream_id: { type: string }
+        checked_at: { type: string, format: date-time }
+        source: { type: string, enum: [xiaomi_miot] }
+        status:
+          type: string
+          enum: [supported, unknown]
+          description: supported 仅指读到有效非空设备位置列表，不表示实测移动或写入成功
+        reason:
+          type: string
+          enum: [presets_found, empty_list, property_unsupported, invalid_source, model_unknown, credentials_missing, credentials_invalid, account_mismatch, region_unsupported, auth_failed, device_offline, timeout, cloud_error, invalid_response, cancelled]
+        message: { type: string, description: 固定脱敏说明，不包含原始错误或设备响应 }
+        model: { type: string, maxLength: 128, description: 已接入源配置中的摄像头型号 }
+        presets:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [token, name]
+            properties:
+              token: { type: string, maxLength: 128, description: 设备列表返回的位置 ID，不是小米认证令牌 }
+              name: { type: string, maxLength: 512 }
+        capabilities:
+          type: object
+          additionalProperties: false
+          required: [list, goto, set, remove]
+          properties:
+            list: { type: string, enum: [supported, unsupported, unknown], description: unsupported 仅描述本次候选接口未提供属性，不能推广为硬件不支持 }
+            goto: { type: string, enum: [unknown] }
+            set: { type: string, enum: [unknown] }
+            remove: { type: string, enum: [unknown] }
+        warnings: { type: array, items: { type: string } }
+    QualityProbeOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        channel: { type: string, maxLength: 128, description: 双镜头通道；最多128字节，不接受换行或NUL；省略保留，空字符串清除 }
+        subdid: { type: string, maxLength: 128, description: Hub子设备；最多128字节，不接受换行或NUL；省略保留，空字符串清除；响应不回显 }
+    QualityProbeVideo:
+      type: object
+      additionalProperties: false
+      required: [codec_name, profile, width, height, pix_fmt, avg_frame_rate, declared_bit_rate_bps]
+      properties:
+        codec_name: { type: string }
+        profile: { type: string }
+        width: { type: integer, minimum: 1 }
+        height: { type: integer, minimum: 1 }
+        pix_fmt: { type: string }
+        avg_frame_rate: { type: string, description: RTSP视频轨道帧率，例如15/1；未知可为空 }
+        declared_bit_rate_bps: { type: number, minimum: 0, nullable: true, description: ffprobe视频轨道声明码率；设备未提供时为null，不能当作实测码率 }
+    QualityProbeResult:
+      type: object
+      additionalProperties: false
+      required: [subtype, status, probe_status, video, average_receive_bitrate_bps, measurement_window_seconds, audio_tracks]
+      properties:
+        subtype: { type: string, enum: ['', hd, sd, auto, '0', '1', '2', '3', '4', '5'], description: 空字符串表示设备默认 }
+        status: { type: string, enum: [queued, running, success, connect_failed, timeout, no_video, probe_unavailable, cancelled, internal_error], description: 不设unsupported状态，连接失败或超时仅表示本次未能验证 }
+        probe_status: { type: string, description: 固定脱敏状态说明，不含命令输出 }
+        video:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/QualityProbeVideo'
+        average_receive_bitrate_bps: { type: number, minimum: 0, nullable: true, description: 同一producer的bytes_recv增量换算为bit/s，包含音频及传输开销；计数回退或producer改变时为null }
+        measurement_window_seconds: { type: number, minimum: 0, nullable: true, description: 有效接收速率采样窗口秒数；未知为null }
+        audio_tracks:
+          type: array
+          items: { type: string }
+    QualityProbeTask:
+      type: object
+      additionalProperties: false
+      required: [probe_id, stream_id, state, candidate_count, completed_candidates, current_candidate, created_at, started_at, finished_at, results, warnings]
+      properties:
+        probe_id: { type: string, pattern: '^qp_[A-Za-z0-9_-]{1,77}$' }
+        stream_id: { type: string }
+        state: { type: string, enum: [queued, running, completed, failed, cancelling, cancelled] }
+        candidate_count: { type: integer, enum: [10] }
+        completed_candidates: { type: integer, minimum: 0, maximum: 10 }
+        current_candidate: { type: string, nullable: true, enum: ['', hd, sd, auto, '0', '1', '2', '3', '4', '5', null] }
+        created_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time, nullable: true }
+        finished_at: { type: string, format: date-time, nullable: true }
+        results:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/QualityProbeResult' }
+        warnings:
+          type: array
+          items: { type: string, description: 固定脱敏说明，不含源URL、凭据或命令输出 }
+    QualityProbeCancellation:
+      type: object
+      additionalProperties: false
+      required: [ok, state]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        state: { type: string, enum: [cancelling, cancelled, completed, failed] }
+    SecuritySettings:
+      type: object
+      additionalProperties: false
+      required: [session_timeout_minutes]
+      properties:
+        session_timeout_minutes: { type: integer, minimum: 1, maximum: 1440, default: 30 }
+    SessionTiming:
+      type: object
+      required: [expires_at, session_timeout_minutes]
+      properties:
+        session_timeout_minutes: { type: integer, minimum: 1, maximum: 1440, default: 30 }
+        expires_at: { type: integer, format: int64, description: Unix毫秒时间戳，未认证或免登录时为0 }
+
+    RecordingStorageStatus:
+      type: object
+      required: [storage_mode, archive_retention_days, local_cache_minutes, archived_count, pending_count, unavailable_count, archived_bytes]
+      properties:
+        storage_mode: { type: string, enum: [local, s3] }
+        archive_retention_days: { type: integer, minimum: 0, description: S3连续录像云端保留天数，MEDIA_RECORD_ARCHIVE_RETAIN_DAYS默认7；本地模式不使用 }
+        local_cache_minutes: { type: integer, minimum: 0, description: MEDIA_RECORD_RETAIN_MIN默认120；S3模式仅回收成功上传的本地缓存，上传失败仍保留 }
+        archived_count: { type: integer, minimum: 0 }
+        pending_count: { type: integer, minimum: 0 }
+        unavailable_count: { type: integer, minimum: 0 }
+        archived_bytes: { type: integer, format: int64, minimum: 0 }
+        last_upload_error: { type: string, description: 最近上传失败原因，无错误时可省略 }
+    RecordingArchiveResult:
+      type: object
+      required: [uploaded_count, failed_count, pending_count, partial]
+      properties:
+        uploaded_count: { type: integer, minimum: 0 }
+        failed_count: { type: integer, minimum: 0 }
+        pending_count: { type: integer, minimum: 0 }
+        partial: { type: boolean }
+    RecordingCleanupPreview:
+      type: object
+      required: [preview_token, expires_at, retain_hours, stream_id, before_ms, candidates_count, protected_count, size_bytes, partial]
+      properties:
+        preview_token: { type: string }
+        expires_at: { type: integer, format: int64, description: Unix milliseconds }
+        retain_hours: { type: integer, minimum: 1, maximum: 87600 }
+        retain_days: { type: integer, deprecated: true, description: 仅兼容旧版按天请求时返回 }
+        stream_id: { type: string }
+        before_ms: { type: integer, format: int64 }
+        all_batches: { type: boolean, description: true表示完整冻结候选清单；省略或false表示旧版单批预览 }
+        candidates_count: { type: integer, minimum: 0, description: all_batches为true时表示完整清单数量，否则仅为本批数量 }
+        protected_count: { type: integer }
+        size_bytes: { type: integer, format: int64, minimum: 0, description: 对应候选清单预计大小，实际释放量以执行结果为准 }
+        total_candidates_count: { type: integer, minimum: 0, description: S3模式按当前筛选条件从归档账本估算的全部匹配段数 }
+        total_size_bytes: { type: integer, format: int64, minimum: 0, description: S3模式归档账本估算的全部匹配字节数 }
+        partial: { type: boolean }
+    RecordingCleanupResult:
+      type: object
+      required: [deleted_count, deleted_refs, skipped_count, failed_count, freed_bytes, partial, remaining_count]
+      properties:
+        deleted_count: { type: integer }
+        deleted_refs: { type: integer }
+        skipped_count: { type: integer }
+        failed_count: { type: integer }
+        freed_bytes: { type: integer, format: int64 }
+        partial: { type: boolean }
+        remaining_count: { type: integer, minimum: 0, description: 此冻结清单中尚未处理的候选数，不包含已跳过或失败项 }
+        next_preview_token: { type: string, minLength: 1, description: 存在下一批时返回；五分钟有效且单次使用，原样作为preview_token续调同一清理接口 }
     ResourceCleanupConfirmation:
       type: object
       required: [preview_token, confirm]
@@ -839,3 +1675,170 @@ components:
       properties:
         preview_token: { type: string, minLength: 1 }
         confirm: { type: boolean, enum: [true] }
+
+    AlertCapability:
+      type: object
+      properties:
+        id: { type: string, enum: [PERSON, PET, POSE, FIRE, SMOKE, CRY, SCREAM, AUDIO_ALARM, GLASS_BREAK, PET_VOCAL] }
+        label: { type: string }
+        attributes: { type: object, additionalProperties: { type: array, items: { type: string } } }
+        supports: { type: array, items: { type: string } }
+        spatial: { type: boolean }
+        status: { type: string, enum: [available, disabled, model_missing, source_unavailable, unsupported] }
+        reason: { type: string }
+        streams:
+          type: array
+          items:
+            type: object
+            properties:
+              stream_id: { type: string }
+              status: { type: string }
+              reason: { type: string }
+    AlertRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [definition]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        definition: { $ref: '#/components/schemas/RuleDefinition' }
+    AlertRule:
+      type: object
+      required: [id, revision, definition, summary, runtime_status]
+      properties:
+        id: { type: string }
+        revision: { type: integer, minimum: 1 }
+        builtin_key: { type: string }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+        definition: { $ref: '#/components/schemas/RuleDefinition' }
+        summary: { type: string }
+        runtime_status: { type: string, enum: [available, partial, disabled, model_missing, source_unavailable, calibration_stale, zone_missing, state_unavailable] }
+        reason: { type: string }
+        warnings: { type: array, items: { type: string } }
+    RuleDefinition:
+      type: object
+      additionalProperties: false
+      required: [schema_version, name, enabled, scope, when, then]
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        description: { type: string, maxLength: 1000 }
+        enabled: { type: boolean }
+        scope:
+          type: object
+          additionalProperties: false
+          properties:
+            stream_ids: { type: array, maxItems: 32, items: { type: string } }
+            modes: { type: array, maxItems: 3, items: { type: string, enum: [home, away, night] } }
+            schedule:
+              type: object
+              additionalProperties: false
+              required: [start, end, timezone]
+              properties:
+                start: { type: string, example: '22:00' }
+                end: { type: string, example: '06:00' }
+                timezone: { type: string, example: Asia/Shanghai }
+        when:
+          type: object
+          additionalProperties: false
+          required: [event, entity]
+          properties:
+            event: { type: string, enum: [detection.match, window.count_reached, attribute.threshold, zone.entered, zone.exited, zone.dwell_threshold, legacy.builtin] }
+            entity:
+              type: object
+              additionalProperties: false
+              required: [capability]
+              properties:
+                capability: { type: string }
+                attributes: { type: object, additionalProperties: { type: string }, description: 能力白名单属性，PET.species仅支持cat或dog }
+            zone_id: { type: string, description: 区域规则仅限单摄像头；引用稳定区域ID }
+            confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 省略或0继承全局最低门槛；正值必须不低于全局门槛 }
+            duration_ms: { type: integer, format: int64, minimum: 100, maximum: 86400000 }
+            confirmation:
+              type: object
+              additionalProperties: false
+              properties:
+                inside_hits: { type: integer, minimum: 1, maximum: 20, default: 2 }
+                outside_hits: { type: integer, minimum: 1, maximum: 20, default: 2 }
+                lost_grace_ms: { type: integer, minimum: 100, maximum: 60000, default: 2000 }
+                max_observation_gap_ms: { type: integer, minimum: 100, maximum: 60000, default: 2000 }
+            window:
+              type: object
+              additionalProperties: false
+              required: [window_ms, min_hits]
+              properties:
+                window_ms: { type: integer, minimum: 100, maximum: 3600000 }
+                min_hits: { type: integer, minimum: 1, maximum: 1000 }
+            attribute:
+              type: object
+              additionalProperties: false
+              required: [name, operator, value]
+              properties:
+                name: { type: string, enum: [lying_sec, still_sec, energy, stgcn_prob] }
+                operator: { type: string, enum: [gte, lte, gt, lt, eq] }
+                value: { type: number, minimum: 0, maximum: 86400 }
+        then:
+          type: object
+          additionalProperties: false
+          required: [event_type, severity, channels, deduplication, cooldown_seconds]
+          properties:
+            event_type: { type: string }
+            severity: { type: string, enum: [low, medium, high] }
+            channels: { type: string, enum: [inherit] }
+            deduplication: { type: string, enum: [once_per_visit, rule_camera, rule_entity_session, rule_zone] }
+            cooldown_seconds: { type: integer, minimum: 0, maximum: 86400 }
+            repeat_every_seconds: { type: integer, minimum: 0, maximum: 86400, description: 仅用于区域驻留，0为每次访问仅触发一次 }
+        legacy: { type: object, description: 仅内置模板使用原告警参数，不能通过自定义创建 }
+    RuleSimulationStep:
+      type: object
+      properties:
+        event_id: { type: string }
+        wall_time_ms: { type: integer, format: int64 }
+        matched: { type: boolean }
+        reason: { type: string }
+        evidence: { type: object }
+    ZoneTypes:
+      type: object
+      additionalProperties: false
+      required: [types]
+      properties:
+        types:
+          type: array
+          minItems: 6
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [key, label, builtin]
+            properties:
+              key: { type: string, maxLength: 128 }
+              label: { type: string, minLength: 1, maxLength: 60 }
+              builtin: { type: boolean, description: 服务端根据内置key计算 }
+
+    ZonePolygons:
+      type: object
+      maxProperties: 64
+      description: 按区域类型key分组，单摄像头最多128个区域；旧区域读取时生成确定性ID，编辑时必须保留ID
+      additionalProperties:
+        type: array
+        maxItems: 128
+        items: { $ref: '#/components/schemas/CalibrationZone' }
+    CalibrationZone:
+      type: object
+      additionalProperties: false
+      required: [name, points]
+      properties:
+        id: { type: string, pattern: '^[A-Za-z0-9_-]{1,128}$', description: 新区域可省略由服务端分配；返回时始终提供，后续编辑保持ID }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        type: { type: string }
+        enabled: { type: boolean, default: true }
+        points:
+          type: array
+          minItems: 3
+          maxItems: 128
+          description: 归一化简单多边形，不允许自交、零面积或重复相邻顶点
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items: { type: number, minimum: 0, maximum: 1 }

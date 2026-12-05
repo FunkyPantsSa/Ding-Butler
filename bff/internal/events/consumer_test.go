@@ -1,13 +1,16 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/ding-butler/mi-butler/bff/internal/miniredis"
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
 	"github.com/redis/go-redis/v9"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -150,6 +153,33 @@ func TestCanceledContextDoesNotAcknowledge(t *testing.T) {
 	c.handleMessage(ctx, msg)
 	if pending(t, rdb) != 1 {
 		t.Fatal("canceled work was acknowledged")
+	}
+}
+
+type cancelingEngine struct{ cancel context.CancelFunc }
+
+func (e cancelingEngine) Evaluate(context.Context, rules.DetectionInput, string, *store.Calibration) (*rules.Candidate, error) {
+	e.cancel()
+	return nil, errors.New("interrupted detection")
+}
+
+func TestCancellationDuringDetectionStaysPendingWithoutDatabaseFailureLog(t *testing.T) {
+	c, _, rdb := setupDurableConsumer(t)
+	raw, _ := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	msg := enqueuePending(t, rdb, raw)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.engine = cancelingEngine{cancel: cancel}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
+	c.handleMessage(ctx, msg)
+	if pending(t, rdb) != 1 {
+		t.Fatal("interrupted work was acknowledged")
+	}
+	if output.Len() != 0 {
+		t.Fatalf("shutdown was logged as a detection failure: %s", output.String())
 	}
 }
 

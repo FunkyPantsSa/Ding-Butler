@@ -7,20 +7,24 @@ import (
 )
 
 type SSEMessage struct {
-	Type            string `json:"type"`
-	ID              string `json:"id"`
-	EventType       string `json:"event_type"`
-	Severity        string `json:"severity"`
-	StreamID        string `json:"stream_id"`
-	OccurredAt      int64  `json:"occurred_at"`
-	SnapshotURL     string `json:"snapshot_url,omitempty"`
-	ClipURL         string `json:"clip_url,omitempty"`
-	ClipMIMEType    string `json:"clip_mime_type,omitempty"`
-	ClipStatus      string `json:"clip_status,omitempty"`
-	ClipStartWallMS int64  `json:"clip_start_wall_ms,omitempty"`
-	ClipEndWallMS   int64  `json:"clip_end_wall_ms,omitempty"`
-	Status          string `json:"status,omitempty"`
-	Summary         string `json:"summary"`
+	Type            string         `json:"type"`
+	ID              string         `json:"id"`
+	EventType       string         `json:"event_type"`
+	Severity        string         `json:"severity"`
+	StreamID        string         `json:"stream_id"`
+	OccurredAt      int64          `json:"occurred_at"`
+	SnapshotURL     string         `json:"snapshot_url,omitempty"`
+	ClipURL         string         `json:"clip_url,omitempty"`
+	ClipMIMEType    string         `json:"clip_mime_type,omitempty"`
+	ClipStatus      string         `json:"clip_status,omitempty"`
+	ClipStartWallMS int64          `json:"clip_start_wall_ms,omitempty"`
+	ClipEndWallMS   int64          `json:"clip_end_wall_ms,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	Summary         string         `json:"summary"`
+	RuleID          string         `json:"rule_id,omitempty"`
+	RuleName        string         `json:"rule_name,omitempty"`
+	RuleVersion     int            `json:"rule_version,omitempty"`
+	TriggerEvidence map[string]any `json:"trigger_evidence,omitempty"`
 }
 
 type SSERecord struct {
@@ -51,8 +55,10 @@ func (h *SSEHub) Subscribe() chan SSERecord {
 
 func (h *SSEHub) Unsubscribe(ch chan SSERecord) {
 	h.mu.Lock()
-	delete(h.clients, ch)
-	close(ch)
+	if _, exists := h.clients[ch]; exists {
+		delete(h.clients, ch)
+		close(ch)
+	}
 	h.mu.Unlock()
 }
 
@@ -74,6 +80,11 @@ func (h *SSEHub) Broadcast(msg SSEMessage) {
 		select {
 		case ch <- rec:
 		default:
+			// A lost terminal clip update would leave this connection showing
+			// pending indefinitely. Close it before any later cursor can be
+			// delivered, so EventSource reconnects and replays the missed record.
+			delete(h.clients, ch)
+			close(ch)
 		}
 	}
 	h.mu.Unlock()

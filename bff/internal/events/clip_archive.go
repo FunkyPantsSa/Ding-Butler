@@ -9,6 +9,8 @@ import (
 
 	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const clipArchiveTimeout = 90 * time.Second
@@ -24,11 +26,16 @@ func (c *Consumer) RunClipArchiver(ctx context.Context) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			var claimFailedAt time.Time
 			for ctx.Err() == nil {
 				now := time.Now()
 				job, err := c.st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(clipArchiveTimeout+10*time.Second).UnixMilli())
-				if err != nil {
-					log.Printf("[events] claim clip archive: %v", err)
+				if err != nil && ctx.Err() == nil && claimFailedAt.IsZero() {
+					claimFailedAt = time.Now()
+					log.Printf("[events] claim clip archive failed reason=%q", store.ConnectionFailureReason(err))
+				} else if err == nil && !claimFailedAt.IsZero() {
+					log.Printf("[events] claim clip archive recovered outage_ms=%d", time.Since(claimFailedAt).Milliseconds())
+					claimFailedAt = time.Time{}
 				}
 				if err == nil && job != nil {
 					c.archiveClip(ctx, job)
@@ -46,7 +53,10 @@ func (c *Consumer) RunClipArchiver(ctx context.Context) {
 }
 
 func (c *Consumer) archiveClip(ctx context.Context, job *store.ClipJob) {
+	started := time.Now()
+	log.Printf("[events] clip archive started event_id=%q stream_id=%q attempt=%d", job.BusinessEventID, job.StreamID, job.Attempts)
 	var archiveErr error
+	stage := "export"
 	if job.Attempts > 5 {
 		archiveErr = fmt.Errorf("archive interrupted on final attempt")
 	} else {
@@ -63,6 +73,7 @@ func (c *Consumer) archiveClip(ctx context.Context, job *store.ClipJob) {
 			if clip == nil || clip.Path == "" {
 				archiveErr = fmt.Errorf("media returned an empty clip")
 			} else {
+				stage = "attach_reference"
 				attached, err := c.st.CompleteClipJob(ctx, job, store.MediaRef{
 					RefID: "ref_clip_" + job.BusinessEventID, Path: clip.Path,
 					StartPTS: job.OccurredAt - 25000, EndPTS: job.OccurredAt + 25000,
@@ -74,25 +85,45 @@ func (c *Consumer) archiveClip(ctx context.Context, job *store.ClipJob) {
 					if attached {
 						c.broadcastArchivedEvent(ctx, job.BusinessEventID)
 					}
+					log.Printf("[events] clip archive completed event_id=%q stream_id=%q attempt=%d attached=%t elapsed_ms=%d", job.BusinessEventID, job.StreamID, job.Attempts, attached, time.Since(started).Milliseconds())
 					return
 				}
 			}
 		}
 	}
 	if ctx.Err() != nil {
+		log.Printf("[events] clip archive interrupted event_id=%q stream_id=%q attempt=%d elapsed_ms=%d", job.BusinessEventID, job.StreamID, job.Attempts, time.Since(started).Milliseconds())
 		return // The persistent lease makes shutdown safe to retry after restart.
+	}
+	if status.Code(archiveErr) == codes.FailedPrecondition {
+		if err := c.st.FailClipJob(ctx, job, archiveErr.Error()); err != nil {
+			log.Printf("[events] mark clip failed event_id=%q stream_id=%q error_type=%T", job.BusinessEventID, job.StreamID, err)
+			return
+		}
+		log.Printf("[events] clip archive failed event_id=%q stream_id=%q stage=%s attempt=%d terminal=true code=%s elapsed_ms=%d", job.BusinessEventID, job.StreamID, stage, job.Attempts, status.Code(archiveErr), time.Since(started).Milliseconds())
+		c.broadcastArchivedEvent(ctx, job.BusinessEventID)
+		return
 	}
 	backoff := time.Duration(5*(1<<min(job.Attempts-1, 4))) * time.Second
 	if err := c.st.RetryClipJob(ctx, job, time.Now().Add(backoff).UnixMilli(), archiveErr.Error()); err != nil {
-		log.Printf("[events] reschedule clip %s: %v", job.BusinessEventID, err)
+		log.Printf("[events] reschedule clip failed event_id=%q stream_id=%q error_type=%T", job.BusinessEventID, job.StreamID, err)
 	}
-	log.Printf("[events] clip %s attempt %d: %v", job.BusinessEventID, job.Attempts, archiveErr)
+	retryMS := backoff.Milliseconds()
+	if job.Attempts >= 5 {
+		retryMS = 0
+	}
+	log.Printf("[events] clip archive failed event_id=%q stream_id=%q stage=%s attempt=%d terminal=%t retry_ms=%d code=%s elapsed_ms=%d", job.BusinessEventID, job.StreamID, stage, job.Attempts, job.Attempts >= 5, retryMS, status.Code(archiveErr), time.Since(started).Milliseconds())
 	if job.Attempts >= 5 {
 		c.broadcastArchivedEvent(ctx, job.BusinessEventID)
 	}
 }
 
 func (c *Consumer) broadcastArchivedEvent(ctx context.Context, id string) {
+	// The first snapshot and the clip workers can finish concurrently. Keep
+	// reloading and publishing together so a delayed pending read cannot be
+	// published after the ready/failed update for the same event.
+	c.broadcastMu.Lock()
+	defer c.broadcastMu.Unlock()
 	if be, err := c.st.GetBusinessEvent(ctx, id); err == nil {
 		c.broadcastBusinessEvent(be)
 	}
@@ -106,6 +137,8 @@ func (c *Consumer) broadcastBusinessEvent(be *store.BusinessEvent) {
 			SnapshotURL: be.SnapshotURL, ClipURL: be.ClipURL, ClipMIMEType: be.ClipMIMEType,
 			ClipStatus: be.ClipStatus, Status: be.Status, Summary: be.Summary,
 			ClipStartWallMS: be.ClipStartWallMS, ClipEndWallMS: be.ClipEndWallMS,
+			RuleID: be.RuleID, RuleName: be.RuleName, RuleVersion: be.RuleVersion,
+			TriggerEvidence: be.TriggerEvidence,
 		})
 	}
 }

@@ -108,11 +108,13 @@ type cleanupPlan struct {
 type ReferenceChecker func(context.Context, string) (bool, error)
 
 type Admin struct {
-	backend    adminBackend
-	referenced ReferenceChecker
-	mu         sync.Mutex
-	plans      map[string]cleanupPlan
-	now        func() time.Time
+	backend      adminBackend
+	referenced   ReferenceChecker
+	mu           sync.Mutex
+	plans        map[string]cleanupPlan
+	now          func() time.Time
+	browseSizeMu sync.Mutex
+	browseSizes  map[string]directorySizeProgress
 }
 
 func NewAdmin(st Storage, referenced ReferenceChecker) *Admin {
@@ -366,13 +368,22 @@ func (a *Admin) Cleanup(ctx context.Context, token string, confirm bool) (Cleanu
 			break
 		}
 		current, err := a.backend.stat(ctx, expected.Key)
-		if err != nil || !sameObject(expected, current) {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				result.SkippedCount++
+			} else {
+				result.FailedCount++
+				result.Partial = true
+			}
+			continue
+		}
+		if !sameObject(expected, current) {
 			result.SkippedCount++
 			continue
 		}
 		current, unavailable := a.decorate(ctx, current)
 		if unavailable {
-			result.SkippedCount++
+			result.FailedCount++
 			result.Partial = true
 			continue
 		}
@@ -429,6 +440,9 @@ func classifyObject(key string) (string, string) {
 	}
 	if strings.HasPrefix(key, "segments/") {
 		return "segment", "recording_ring"
+	}
+	if strings.HasPrefix(key, "videos/recordings/") {
+		return "recording", "recording_archive"
 	}
 	ext := strings.ToLower(path.Ext(key))
 	image := ext == ".jpg" || ext == ".jpeg" || ext == ".png"

@@ -15,24 +15,139 @@
     "created_at"
   ],
   "properties": {
-    "id": { "type": "string", "minLength": 1 },
-    "stream_id": { "type": "string", "minLength": 1 },
-    "event_type": { "type": "string", "minLength": 1 },
-    "severity": { "type": "string", "enum": ["high", "medium", "low"] },
-    "dedup_key": { "type": "string", "minLength": 1 },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stream_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event_type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "severity": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "dedup_key": {
+      "type": "string",
+      "minLength": 1
+    },
     "detection_event_ids": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string"
+      }
     },
-    "summary": { "type": "string" },
-    "status": { "type": "string", "enum": ["open", "notified", "acked", "false_positive"] },
-    "snapshot_url": { "type": "string" },
-    "clip_url": { "type": "string" },
-    "clip_mime_type": { "type": "string" },
-    "clip_status": { "type": "string", "enum": ["pending", "ready", "failed"] },
-    "clip_start_wall_ms": { "type": "integer", "description": "Actual first-frame wall time; omitted when unavailable." },
-    "clip_end_wall_ms": { "type": "integer", "description": "Actual exported interval end; omitted when unavailable." },
-    "occurred_at": { "type": "integer" },
-    "created_at": { "type": "integer" }
+    "summary": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "open",
+        "notified",
+        "acked",
+        "false_positive"
+      ]
+    },
+    "snapshot_url": {
+      "type": "string"
+    },
+    "clip_url": {
+      "type": "string"
+    },
+    "clip_mime_type": {
+      "type": "string"
+    },
+    "clip_status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "ready",
+        "failed"
+      ]
+    },
+    "clip_start_wall_ms": {
+      "type": "integer",
+      "description": "Actual first-frame wall time; omitted when unavailable."
+    },
+    "clip_end_wall_ms": {
+      "type": "integer",
+      "description": "Actual exported interval end; omitted when unavailable."
+    },
+    "occurred_at": {
+      "type": "integer"
+    },
+    "created_at": {
+      "type": "integer"
+    },
+    "rule_id": {
+      "type": "string"
+    },
+    "rule_name": {
+      "type": "string",
+      "description": "Rule name snapshot at alert creation."
+    },
+    "rule_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "trigger_evidence": {
+      "type": "object",
+      "description": "Minimal rule evidence; no source credentials or raw detector payload.",
+      "properties": {
+        "capability": {
+          "type": "string"
+        },
+        "species": {
+          "type": "string",
+          "enum": [
+            "cat",
+            "dog"
+          ]
+        },
+        "track_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "zone_id": {
+          "type": "string"
+        },
+        "zone_name": {
+          "type": "string"
+        },
+        "transition": {
+          "type": "string"
+        },
+        "entry_wall_ms": {
+          "type": "integer"
+        },
+        "exit_wall_ms": {
+          "type": "integer"
+        },
+        "observed_duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "detection_event_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
   }
 }

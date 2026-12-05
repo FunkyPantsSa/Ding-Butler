@@ -21,7 +21,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value))
 // No browser, camera, backend, or production data is used by these regressions.
 function loadSource(file, overrides = {}, globals = {}) {
   let source = readFileSync(root + file, 'utf8')
-  const hooks = { mounted: [], unmounted: [] }
+  const hooks = { mounted: [], beforeUnmount: [], unmounted: [] }
   if (file.endsWith('.vue')) {
     source = compileScript(parse(source).descriptor, { id: 'regression' }).content
   }
@@ -32,11 +32,13 @@ function loadSource(file, overrides = {}, globals = {}) {
   let nextTimer = 0
   const timers = new Map()
   const intervals = new Map()
+  const timerDelays = new Map()
+  const intervalDelays = new Map()
   const timerApi = {
-    setTimeout(fn) { const id = ++nextTimer; timers.set(id, fn); return id },
-    clearTimeout(id) { timers.delete(id) },
-    setInterval(fn) { const id = ++nextTimer; intervals.set(id, fn); return id },
-    clearInterval(id) { intervals.delete(id) },
+    setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, fn); timerDelays.set(id, delay); return id },
+    clearTimeout(id) { timers.delete(id); timerDelays.delete(id) },
+    setInterval(fn, delay) { const id = ++nextTimer; intervals.set(id, fn); intervalDelays.set(id, delay); return id },
+    clearInterval(id) { intervals.delete(id); intervalDelays.delete(id) },
   }
   vm.runInNewContext(code, {
     module, exports: module.exports,
@@ -45,26 +47,105 @@ function loadSource(file, overrides = {}, globals = {}) {
       if (id === 'vue') return {
         ...vue,
         onMounted(fn) { hooks.mounted.push(fn) },
+        onBeforeUnmount(fn) { hooks.beforeUnmount.push(fn) },
         onUnmounted(fn) { hooks.unmounted.push(fn) },
       }
       if (id.endsWith('.vue')) return {}
       return require(id)
     },
-    ...timerApi, window: timerApi, console, URL, AbortController,
+    ...timerApi, window: { ...timerApi, localStorage: globals.localStorage }, console, URL, AbortController,
     ...globals,
   }, { filename: file })
-  return { exports: module.exports, hooks, timers, intervals }
+  return { exports: module.exports, hooks, timers, intervals, timerDelays, intervalDelays }
 }
-function component(file, api, store, props = {}, route = { query: {}, fullPath: '/playback' }) {
+function component(file, api, store, props = {}, route = { query: {}, fullPath: '/playback' }, globals = {}) {
   const loaded = loadSource(file, {
     '../api/client': { api },
     '../stores/butler': { useButlerStore: () => store },
     'vue-router': { useRoute: () => vue.reactive(route) },
-  })
+  }, globals)
   return { ...loaded, state: loaded.exports.default.setup(vue.reactive(props), { expose() {}, emit() {} }) }
 }
 function storeWith(api, subscribeEvents = () => () => {}) {
   return loadSource('src/stores/butler.ts', { '../api/client': { api, subscribeEvents } }).exports.useButlerStore(require('pinia').createPinia())
+}
+
+async function flushAsync() {
+  // Drain token, response-body, frame, and Vue watcher continuations.
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+  await vue.nextTick()
+}
+
+function disposeComponent(loaded) {
+  for (const beforeUnmount of loaded.hooks.beforeUnmount) beforeUnmount()
+  for (const unmount of loaded.hooks.unmounted) unmount()
+}
+
+async function fireTimeouts(loaded, delay) {
+  const ids = [...loaded.timerDelays].filter(([, ms]) => ms === delay).map(([id]) => id)
+  assert.ok(ids.length, `expected an active ${delay} ms timeout`)
+  for (const id of ids) {
+    const fn = loaded.timers.get(id)
+    loaded.timers.delete(id)
+    loaded.timerDelays.delete(id)
+    fn?.()
+  }
+  await flushAsync()
+}
+
+function liveToken(id, suffix = '') {
+  return { stream_id: id, frame_url: '', mp4_url: `/live/${id}${suffix}.mp4` }
+}
+
+function liveDetections(id, overrides = {}) {
+  return { stream_id: id, session_id: 'test-session', analysis_active: true, frame_age_ms: 0,
+    wall_time_ms: Date.now(), frame_width: 800, frame_height: 640, confidence_threshold: 0.5, detections: [], ...overrides }
+}
+
+function liveComponent(apiOverrides = {}, globals = {}, mock = false) {
+  const store = vue.reactive({
+    streams: ['A', 'B'].map((id) => ({ id, internal_rtsp_url: `${mock ? 'mock' : 'rtsp'}://${id}`, analysis_active: false })),
+    activeStreamId: 'A', loadStreams: async () => {},
+    get activeStream() { return this.streams.find((stream) => stream.id === this.activeStreamId) },
+  })
+  const api = {
+    getLiveToken: async (id) => liveToken(id),
+    getSystemStatus: async () => ({}),
+    getAnalyzerStatus: async () => ({ sessions: {} }),
+    getPresets: async () => ({ presets: [] }),
+    getLiveDetections: async id => liveDetections(id),
+    ...apiOverrides,
+  }
+  return { store, api, ...component('src/views/LiveView.vue', api, store, {}, undefined, globals) }
+}
+
+function mockVideo(src, released = []) {
+  return vue.markRaw({
+    src, currentSrc: src, videoWidth: 1920, videoHeight: 1080,
+    readyState: 2, paused: false, currentTime: 0,
+    pause() { released.push('pause') },
+    removeAttribute(name) { released.push(`remove:${name}`); this.src = '' },
+    load() { released.push('load') },
+  })
+}
+
+function objectUrls() {
+  const created = []
+  const revoked = []
+  return {
+    created, revoked,
+    URL: class extends URL {
+      static createObjectURL(blob) { const url = `blob:${blob.label}`; created.push(url); return url }
+      static revokeObjectURL(url) { revoked.push(url) }
+    },
+  }
+}
+
+function abortable(promise, signal) {
+  return new Promise((resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    promise.then(resolve, reject)
+  })
 }
 
 test('database browser rejects older table replies and clears the previous record details', async () => {
@@ -86,20 +167,22 @@ test('database browser rejects older table replies and clears the previous recor
   assert.equal(state.page.value, 1)
 })
 
-test('database cleanup preview is invalidated by parameter edits even when the user restores the old value', async () => {
+test('database cleanup supports hourly retention and invalidates previews after parameter edits', async () => {
   const reply = deferred()
   const { state } = component('src/views/DatabaseView.vue', { previewDatabaseCleanup: () => reply.promise }, {})
   const request = state.previewCleanup()
-  state.retainDays.value = 30
-  state.retainDays.value = 7
+  state.retainHours.value = 720
+  state.retainHours.value = 168
   state.confirmed.value = true
-  reply.resolve({ scope: 'detections', retain_days: 7, before_ms: 123456, counts: { detection_events: 120 } })
+  reply.resolve({ scope: 'detections', retain_hours: 168, before_ms: 123456, counts: { detection_events: 120 } })
   await request
   assert.equal(state.cleanupPreview.value, null)
   assert.equal(state.previewLoading.value, false)
-  state.retainDays.value = 0
+  state.retainHours.value = 0
   assert.equal(state.validRetention.value, false)
   assert.equal(state.confirmed.value, false)
+  state.retainHours.value = 1
+  assert.equal(state.validRetention.value, true)
 })
 
 test('database cleanup requires confirmation, preserves the preview cutoff, and prevents duplicate execution', async () => {
@@ -110,19 +193,19 @@ test('database cleanup requires confirmation, preserves the preview cutoff, and 
     getDatabase: async () => ({ driver: 'postgres', size_bytes: 1024, size_kind: 'database', tables: [], retain_days: 7, notes: [] }),
     getDatabaseTable: async () => ({ table: 'detection_events', columns: [], rows: [], total: 0, page: 1, page_size: 25 }),
   }, {})
-  state.cleanupPreview.value = { scope: 'history', retain_days: 30, before_ms: 999, counts: { business_events: 5, detection_events: 10 } }
+  state.cleanupPreview.value = { scope: 'history', retain_hours: 720, before_ms: 999, counts: { business_events: 5, detection_events: 10 } }
   state.cleanupScope.value = 'history'
-  state.retainDays.value = 30
+  state.retainHours.value = 720
   // Parameter edits require a new preview.
   assert.equal(state.cleanupPreview.value, null)
-  state.cleanupPreview.value = { scope: 'history', retain_days: 30, before_ms: 999, counts: { business_events: 5, detection_events: 10 } }
+  state.cleanupPreview.value = { scope: 'history', retain_hours: 720, before_ms: 999, counts: { business_events: 5, detection_events: 10 } }
   await state.executeCleanup()
   assert.equal(calls.length, 0)
   state.confirmed.value = true
   const execution = state.executeCleanup()
   assert.equal(state.cleaning.value, true)
   await state.executeCleanup()
-  assert.deepEqual(calls, [{ scope: 'history', retain_days: 30, before_ms: 999, confirm: true }])
+  assert.deepEqual(calls, [{ scope: 'history', retain_hours: 720, before_ms: 999, confirm: true }])
   cleanup.resolve({ scope: 'history', before_ms: 999, deleted: { business_events: 4, detection_events: 10 } })
   await execution
   assert.equal(state.cleaning.value, false)
@@ -136,7 +219,7 @@ test('failed database cleanup cannot report success or reuse a possibly expired 
   const { state } = component('src/views/DatabaseView.vue', {
     cleanupDatabase: async () => { throw new Error('preview expired') },
   }, {})
-  state.cleanupPreview.value = { scope: 'detections', retain_days: 7, before_ms: 999, counts: { detection_events: 10 } }
+  state.cleanupPreview.value = { scope: 'detections', retain_hours: 168, before_ms: 999, counts: { detection_events: 10 } }
   state.confirmed.value = true
   await state.executeCleanup()
   assert.equal(state.cleanupMessage.value, '')
@@ -268,6 +351,115 @@ test('calibration switches clear drafts, block saving stale zones, and ignore la
   assert.equal(state.polygons.value.danger_zones[0].name, 'B zone')
 })
 
+test('saved calibration cards select the camera, load its saved polygons, and focus the editor', async () => {
+  const store = { activeStreamId: 'A', streams: [{ id: 'A' }, { id: 'B' }], loadStreams: async () => {} }
+  const loaded = component('src/views/CalibrationView.vue', {
+    getCalibration: async (id) => ({ version: id === 'B' ? 7 : 1, preset_id: id === 'B' ? 3 : 0, snapshot_url: `/${id}.jpg`, polygons: { danger_zones: [{ name: `${id} zone`, points: [[0, 0], [1, 0], [1, 1]] }] } }),
+    getCalibrations: async () => ({ items: [] }),
+  }, store)
+  await loaded.hooks.mounted[0]()
+  const calls = []
+  loaded.state.editorRef.value = vue.markRaw({ focus: () => calls.push('focus'), scrollIntoView: () => calls.push('scroll') })
+  loaded.state.draftPoints.value = [[0.2, 0.2]]
+  await loaded.state.selectSavedRegion('B')
+  assert.equal(loaded.state.streamId.value, 'B')
+  assert.equal(store.activeStreamId, 'B')
+  assert.equal(loaded.state.loadedStreamId.value, 'B')
+  assert.equal(loaded.state.snapUrl.value, '/B.jpg')
+  assert.equal(loaded.state.calVersion.value, 7)
+  assert.equal(loaded.state.presetId.value, 3)
+  assert.equal(loaded.state.polygons.value.danger_zones[0].name, 'B zone')
+  assert.deepEqual(plain(loaded.state.draftPoints.value), [])
+  assert.deepEqual(calls, ['focus', 'scroll'])
+  loaded.state.saving.value = true
+  await loaded.state.selectSavedRegion('A')
+  assert.equal(loaded.state.streamId.value, 'B')
+  loaded.state.saving.value = false
+  await loaded.state.selectSavedRegion('missing-camera')
+  assert.equal(loaded.state.streamId.value, 'B')
+  disposeComponent(loaded)
+})
+
+test('calibration keeps custom area types, lets users name them, and saves their polygons', async () => {
+  const values = new Map([['ding-butler.calibration.zone-types', JSON.stringify([
+    { key: 'custom_zones_cat_litter', label: '猫砂盆区', builtin: false },
+  ])]])
+  let saved, serverTypes = [
+    { key: 'rest_zones', label: '休息区', builtin: true },
+    { key: 'danger_zones', label: '危险区/禁区', builtin: true },
+    { key: 'cat_zones', label: '宠物禁区', builtin: true },
+    { key: 'bathroom_zones', label: '卫生间区域', builtin: true },
+    { key: 'bedroom_zones', label: '卧室区域', builtin: true },
+    { key: 'entry_zones', label: '大门区域', builtin: true },
+  ]
+  const loaded = component('src/views/CalibrationView.vue', {
+    getZoneTypes: async () => ({ types: serverTypes }),
+    putZoneTypes: async types => { serverTypes = plain(types); return { types: serverTypes } },
+    getCalibration: async () => ({ version: 3, snapshot_url: '/A.jpg', polygons: {
+      custom_zones_cat_litter: [{ name: '书房猫砂盆', points: [[0.1, 0.1], [0.3, 0.1], [0.2, 0.3]] }],
+      custom_zones_legacy: [{ name: '旧类型区域', points: [[0.4, 0.4], [0.6, 0.4], [0.5, 0.6]] }],
+    } }),
+    getCalibrations: async () => ({ items: [{ stream_id: 'A', snapshot_url: '/A.jpg', calibration: { version: 3, polygons: {
+      custom_zones_cat_litter: [{ name: '书房猫砂盆', points: [[0.1, 0.1], [0.3, 0.1], [0.2, 0.3]] }],
+      custom_zones_legacy: [{ name: '旧类型区域', points: [[0.4, 0.4], [0.6, 0.4], [0.5, 0.6]] }],
+    } } }] }),
+    putCalibration: async (_id, body) => { saved = body; return { version: 4 } },
+  }, { activeStreamId: 'A', streams: [{ id: 'A' }], loadStreams: async () => {} }, {}, undefined, {
+    localStorage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
+  })
+  await loaded.hooks.mounted[0]()
+  assert.equal(loaded.state.zoneLabel('custom_zones_cat_litter'), '猫砂盆区')
+  assert.equal(loaded.state.polygons.value.custom_zones_legacy[0].name, '旧类型区域')
+  assert.deepEqual(Array.from(loaded.state.savedZoneKeys('A')).slice(-2), ['custom_zones_cat_litter', 'custom_zones_legacy'])
+
+  loaded.state.openZoneTypeSettings()
+  loaded.state.newZoneTypeName.value = '饮水区'
+  loaded.state.addZoneType()
+  await loaded.state.saveZoneTypeSettings()
+  const customType = loaded.state.zoneTypes.value.find(type => type.label === '饮水区')
+  assert.ok(customType)
+  assert.equal(serverTypes.some(type => type.key === customType.key), true)
+  assert.equal(serverTypes.some(type => type.key === 'custom_zones_cat_litter'), true)
+
+  loaded.state.zoneType.value = customType.key
+  loaded.state.zoneName.value = '厨房饮水机'
+  loaded.state.draftPoints.value = [[0.6, 0.1], [0.8, 0.1], [0.7, 0.3]]
+  loaded.state.finishPolygon()
+  assert.equal(loaded.state.polygons.value[customType.key][0].name, '厨房饮水机')
+  await loaded.state.save()
+  assert.equal(saved.polygons[customType.key][0].name, '厨房饮水机')
+  assert.match(saved.polygons[customType.key][0].id, /^zone_/)
+  assert.equal(saved.polygons[customType.key][0].enabled, true)
+  assert.equal(saved.polygons.custom_zones_legacy[0].name, '旧类型区域')
+  disposeComponent(loaded)
+})
+
+test('calibration preserves the full source image ratio and saves measured dimensions', async () => {
+  let body
+  const loaded = component('src/views/CalibrationView.vue', {
+    getCalibration: async () => ({ version: 4, preset_id: 2, snapshot_url: '/A.jpg', resolution_w: 640, resolution_h: 360 }),
+    getCalibrations: async () => ({ items: [] }),
+    getLiveToken: async () => ({ frame_url: '' }),
+    putCalibration: async (id, value) => { body = value; return { version: 5 } },
+  }, { activeStreamId: 'A', streams: [{ id: 'A' }], loadStreams: async () => {} })
+  await loaded.hooks.mounted[0]()
+  loaded.state.onBaseImageLoaded({ target: { dataset: { streamId: 'B' }, naturalWidth: 1920, naturalHeight: 1080 } })
+  assert.equal(loaded.state.imageSize.value.width, 640, 'ignore image events from the old camera')
+  loaded.state.onBaseImageLoaded({ target: { dataset: { streamId: 'A' }, naturalWidth: 800, naturalHeight: 640 } })
+  assert.equal(loaded.state.imageSize.value.width, 800)
+  assert.equal(loaded.state.imageSize.value.height, 640)
+  loaded.state.onSavedImageLoaded('A', { target: { naturalWidth: 800, naturalHeight: 640 } })
+  assert.equal(loaded.state.savedAspectRatio('A'), '800 / 640')
+  await loaded.state.startLivePreview()
+  assert.equal(loaded.state.calVersion.value, 4)
+  assert.equal(loaded.state.presetId.value, 2)
+  assert.equal(loaded.state.imageSize.value.width, 800)
+  await loaded.state.save()
+  assert.equal(body.resolution_w, 800)
+  assert.equal(body.resolution_h, 640)
+  disposeComponent(loaded)
+})
+
 test('live camera changes reject detections and presets from the previous camera', async () => {
   const store = vue.reactive({
     streams: [{ id: 'A', internal_rtsp_url: 'mock://A', analysis_active: true }, { id: 'B', internal_rtsp_url: 'mock://B', analysis_active: true }],
@@ -279,25 +471,524 @@ test('live camera changes reject detections and presets from the previous camera
     getSystemStatus: async () => ({}),
     getAnalyzerStatus: async () => ({ sessions: {} }),
     getPresets: async () => ({ presets: [] }),
-    getDetections: async () => ({ detections: [] }),
+    getLiveDetections: async id => liveDetections(id),
   }
   const { state, hooks } = component('src/views/LiveView.vue', api, store)
   await hooks.mounted[0]()
   const oldPresets = deferred()
   const oldDetections = deferred()
   api.getPresets = (id) => id === 'A' ? oldPresets.promise : Promise.resolve({ presets: [{ preset_id: 2, name: 'B preset' }] })
-  api.getDetections = (id) => id === 'A' ? oldDetections.promise : Promise.resolve({ detections: [{ event_id: 'B detection', type: 'PERSON', confidence: 0.9, bbox: {} }] })
+  api.getLiveDetections = (id) => id === 'A' ? oldDetections.promise : Promise.resolve(liveDetections(id, { detections: [{ event_id: 'B detection', type: 'PERSON', confidence: 0.9, bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.4 } }] }))
   const presetRequest = state.loadPresets()
   const detectionRequest = state.loadDetections()
   store.activeStreamId = 'B'
   await vue.nextTick()
   await Promise.resolve()
   oldPresets.resolve({ presets: [{ preset_id: 1, name: 'A preset' }] })
-  oldDetections.resolve({ detections: [{ event_id: 'A detection', type: 'PERSON', confidence: 0.9, bbox: {} }] })
+  oldDetections.resolve(liveDetections('A', { detections: [{ event_id: 'A detection', type: 'PERSON', confidence: 0.9, bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.4 } }] }))
   await Promise.all([presetRequest, detectionRequest])
   assert.equal(state.presets.value[0].name, 'B preset')
   assert.equal(state.boxes.value[0].event_id, 'B detection')
   for (const unmount of hooks.unmounted) unmount()
+})
+
+test('live detection box preference persists, pauses requests, and rejects replies after hiding or stopping analysis', async (t) => {
+  const values = new Map([['ding-butler.live.show-detection-boxes', 'false']])
+  const localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) }
+  const pending = deferred()
+  let calls = 0
+  const loaded = liveComponent({ getLiveDetections: () => { calls++; return pending.promise } }, { localStorage })
+  t.after(() => disposeComponent(loaded))
+  loaded.store.streams[0].analysis_active = true
+  await loaded.hooks.mounted[0]()
+  assert.equal(loaded.state.showDetectionBoxes.value, false)
+  assert.equal(calls, 0, 'hidden overlays do not poll for detection boxes')
+  loaded.state.showDetectionBoxes.value = true
+  await flushAsync()
+  assert.equal(calls, 1)
+  assert.equal(values.get('ding-butler.live.show-detection-boxes'), 'true')
+  loaded.state.showDetectionBoxes.value = false
+  await flushAsync()
+  pending.resolve(liveDetections('A', { detections: [{ event_id: 'late', type: 'PERSON', confidence: 0.9, bbox: { x: 0.1, y: 0.1, w: 0.3, h: 0.6 } }] }))
+  await flushAsync()
+  assert.deepEqual(plain(loaded.state.boxes.value), [])
+  assert.equal(values.get('ding-butler.live.show-detection-boxes'), 'false')
+
+  loaded.state.showDetectionBoxes.value = true
+  await flushAsync()
+  assert.equal(loaded.state.boxes.value[0].event_id, 'late')
+  loaded.api.getLiveDetections = async id => liveDetections(id, { analysis_active: false })
+  await loaded.state.loadDetections()
+  await flushAsync()
+  assert.deepEqual(plain(loaded.state.boxes.value), [])
+  assert.match(loaded.state.detectionOverlayHint.value, /开始分析/)
+})
+
+test('live boxes use the current inference frame, filter invalid results, and follow the contained image', async (t) => {
+  const now = Date.now()
+  const detection = (event_id, track_id, wall_time_ms, changes = {}) => ({
+    event_id, track_id, wall_time_ms, type: 'PERSON', confidence: 0.9,
+    bbox: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 }, ...changes,
+  })
+  const loaded = liveComponent({ getLiveDetections: async id => liveDetections(id, { confidence_threshold: 0.7, detections: [
+    detection('older-position', 'p1', now - 900), detection('new-position', 'p1', now - 100),
+    detection('pet', 'pet1', now - 100, { type: 'PET' }),
+    detection('smoke', 's1', now, { type: 'SMOKE' }), detection('low', 'p3', now, { confidence: 0.6 }),
+    detection('invalid', 'p4', now, { bbox: { x: NaN, y: 0, w: 0.2, h: 0.3 } }),
+  ] }) })
+  t.after(() => disposeComponent(loaded))
+  loaded.store.streams[0].analysis_active = true
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  assert.deepEqual(plain(loaded.state.boxes.value.map(box => box.event_id)), ['smoke', 'new-position', 'pet'])
+
+  loaded.state.videoBoxRef.value = vue.markRaw({ clientWidth: 960, clientHeight: 540 })
+  loaded.state.frameUrl.value = 'blob:frame'
+  const frame = vue.markRaw({ src: 'blob:frame', naturalWidth: 800, naturalHeight: 640 })
+  loaded.state.frameRef.value = frame
+  loaded.state.onFrameLoaded({ currentTarget: frame })
+  assert.deepEqual(plain(loaded.state.overlayStyle.value), { left: '142.5px', top: '0px', width: '675px', height: '540px' })
+  loaded.state.videoBoxRef.value.clientWidth = 600
+  loaded.state.videoBoxRef.value.clientHeight = 600
+  loaded.state.measurePreview()
+  assert.deepEqual(plain(loaded.state.overlayStyle.value), { left: '0px', top: '60px', width: '600px', height: '480px' })
+  const clipped = loaded.state.boxStyle({ bbox: { x: 0.8, y: -0.1, w: 0.4, h: 0.5 } })
+  assert.equal(clipped.left, '80%')
+  assert.equal(clipped.top, '0%')
+  assert.ok(Math.abs(parseFloat(clipped.width) - 20) < 0.001)
+  assert.equal(clipped.height, '40%')
+
+  loaded.api.getLiveDetections = async id => liveDetections(id, { detections: [] })
+  await loaded.state.loadDetections()
+  assert.deepEqual(plain(loaded.state.boxes.value), [], 'an empty inference frame clears previous targets immediately')
+  loaded.api.getLiveDetections = async id => liveDetections(id, { frame_age_ms: 4000, detections: [detection('stale-frame', 'p1', now)] })
+  await loaded.state.loadDetections()
+  assert.deepEqual(plain(loaded.state.boxes.value), [], 'server frame age controls expiry independently of the browser clock')
+})
+
+test('live camera switches release the old video and ignore its late media events', async (t) => {
+  const loaded = liveComponent()
+  t.after(() => disposeComponent(loaded))
+  const { state, store, hooks } = loaded
+  await hooks.mounted[0]()
+  const released = []
+  const oldVideo = mockVideo(state.mp4Src.value, released)
+  state.videoRef.value = oldVideo
+  state.onVideoLoaded({ currentTarget: oldVideo })
+  assert.equal(state.videoReady.value, true)
+
+  store.activeStreamId = 'B'
+  await flushAsync()
+  assert.deepEqual(released, ['pause', 'remove:src', 'load'])
+  assert.equal(state.videoRef.value, null)
+  assert.equal(state.mp4Src.value, '/live/B.mp4')
+
+  const newVideo = mockVideo(state.mp4Src.value)
+  state.videoRef.value = newVideo
+  state.onVideoLoaded({ currentTarget: oldVideo })
+  assert.equal(state.videoReady.value, false)
+  state.onVideoLoaded({ currentTarget: newVideo })
+  assert.equal(state.videoReady.value, true)
+  state.onVideoError({ currentTarget: oldVideo })
+  assert.equal(state.mp4Src.value, '/live/B.mp4')
+  assert.equal(state.videoReady.value, true)
+})
+
+test('changing Xiaomi quality restarts the current player even when the camera id stays the same', async (t) => {
+  let tokens = 0
+  const loaded = liveComponent({ getLiveToken: async (id) => { tokens++; return liveToken(id, `-${tokens}`) } })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  const released = []
+  loaded.state.videoRef.value = mockVideo(loaded.state.mp4Src.value, released)
+  loaded.state.videoStats.value.width = 800
+  loaded.state.videoStats.value.height = 640
+  const before = tokens
+  await loaded.state.onStreamSourceChanged()
+  assert.equal(tokens, before + 1)
+  assert.deepEqual(released, ['pause', 'remove:src', 'load'])
+  assert.equal(loaded.state.videoStats.value.width, 0)
+  assert.match(loaded.state.mp4Src.value, new RegExp(`-${tokens}\\.mp4$`))
+})
+
+test('live MP4 reconnects before its token expires while periodic frame renewal preserves the playing connection', async (t) => {
+  let now = 1_800_000_000_000, calls = 0
+  const loaded = liveComponent({
+    getLiveToken: async id => ({ ...liveToken(id, `-${++calls}`), expires_at: now + 60_000 }),
+  }, { Date: class extends Date { static now() { return now } } })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  const released = [], video = mockVideo(loaded.state.mp4Src.value, released)
+  loaded.state.videoRef.value = video
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  const initialURL = loaded.state.mp4Src.value
+  const initialTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  assert.ok(initialTimer)
+
+  now += 45_000
+  const periodicRefresh = [...loaded.intervalDelays].find(([, delay]) => delay === 45_000)?.[0]
+  await loaded.intervals.get(periodicRefresh)()
+  assert.equal(calls, 2)
+  assert.equal(loaded.state.mp4Src.value, initialURL)
+  assert.equal(loaded.timers.has(initialTimer), true)
+  assert.equal(loaded.state.videoReady.value, true)
+  assert.deepEqual(released, [])
+
+  now += 14_000
+  await fireTimeouts(loaded, 59_000)
+  assert.equal(calls, 3)
+  assert.equal(loaded.state.mp4Src.value, '/live/A-3.mp4')
+  assert.deepEqual(released, ['pause', 'remove:src', 'load'])
+  assert.equal(loaded.state.videoReady.value, false)
+  assert.equal(loaded.timers.has(initialTimer), false)
+  assert.equal([...loaded.timerDelays.values()].includes(59_000), true)
+})
+
+test('camera switches and unmount clear MP4 expiry timers and reject already queued expiry callbacks', async () => {
+  const now = 1_800_000_000_000; let calls = 0
+  const loaded = liveComponent({
+    getLiveToken: async id => ({ ...liveToken(id, `-${++calls}`), expires_at: now + 60_000 }),
+  }, { Date: class extends Date { static now() { return now } } })
+  await loaded.hooks.mounted[0]()
+  const firstTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  const oldCallback = loaded.timers.get(firstTimer)
+  loaded.store.activeStreamId = 'B'
+  await flushAsync()
+  assert.equal(loaded.timers.has(firstTimer), false)
+  const currentTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  assert.ok(currentTimer)
+  oldCallback(); await flushAsync()
+  assert.equal(calls, 2)
+  assert.equal(loaded.timers.has(currentTimer), true)
+  const currentCallback = loaded.timers.get(currentTimer)
+  disposeComponent(loaded)
+  assert.equal(loaded.timers.size, 0)
+  currentCallback(); await flushAsync()
+  assert.equal(calls, 2)
+  assert.equal(loaded.state.mp4Src.value, '')
+})
+
+test('a current live video ending reconnects immediately and stale ended events cannot restart the replacement', async (t) => {
+  const now = 1_800_000_000_000; let calls = 0
+  const loaded = liveComponent({
+    getLiveToken: async id => ({ ...liveToken(id, `-${++calls}`), expires_at: now + 60_000 }),
+  }, { Date: class extends Date { static now() { return now } } })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  const oldVideo = mockVideo(loaded.state.mp4Src.value)
+  loaded.state.videoRef.value = oldVideo
+  loaded.state.onVideoLoaded({ currentTarget: oldVideo })
+  const oldTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  loaded.state.onVideoEnded({ currentTarget: oldVideo })
+  await flushAsync()
+  assert.equal(calls, 2)
+  assert.equal(loaded.state.mp4Src.value, '/live/A-2.mp4')
+  assert.equal(loaded.timers.has(oldTimer), false)
+  const newVideo = mockVideo(loaded.state.mp4Src.value)
+  loaded.state.videoRef.value = newVideo
+  loaded.state.onVideoEnded({ currentTarget: oldVideo })
+  await flushAsync()
+  assert.equal(calls, 2)
+  loaded.state.onVideoEnded({ currentTarget: newVideo })
+  await flushAsync()
+  assert.equal(calls, 3)
+  assert.equal(loaded.state.mp4Src.value, '/live/A-3.mp4')
+})
+
+test('live metadata without a decoded frame keeps the JPEG fallback visible', async (t) => {
+  const loaded = liveComponent()
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  const video = mockVideo(loaded.state.mp4Src.value)
+  video.readyState = 1
+  loaded.state.videoRef.value = video
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  assert.equal(loaded.state.videoReady.value, false)
+  video.readyState = 2
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  assert.equal(loaded.state.videoReady.value, true)
+})
+
+test('live MP4 playback cancels pending JPEG work and rejects its late response body', async (t) => {
+  const urls = objectUrls()
+  const body = deferred()
+  const requests = []
+  const loaded = liveComponent({
+    getLiveToken: async id => ({ ...liveToken(id), frame_url: `/frame/${id}` }),
+  }, {
+    URL: urls.URL,
+    fetch: async (url, options) => {
+      requests.push({ url, signal: options.signal })
+      return { ok: true, blob: () => body.promise }
+    },
+  })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  assert.equal(requests.length, 1)
+  const video = mockVideo(loaded.state.mp4Src.value)
+  loaded.state.videoRef.value = video
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  assert.equal(requests[0].signal.aborted, true)
+  body.resolve({ label: 'late-hidden-frame' })
+  await flushAsync()
+  assert.equal(loaded.state.videoReady.value, true)
+  assert.equal(loaded.state.frameUrl.value, '')
+  assert.deepEqual(urls.created, [])
+})
+
+test('live MP4 playback releases the JPEG image and suppresses polling across token renewal', async (t) => {
+  const urls = objectUrls()
+  const requests = []
+  let tokens = 0
+  const loaded = liveComponent({
+    getLiveToken: async id => ({ ...liveToken(id, `-${++tokens}`), frame_url: `/frame/${id}?token=${tokens}` }),
+  }, {
+    URL: urls.URL,
+    fetch: async url => {
+      requests.push(url)
+      return { ok: true, blob: async () => ({ label: 'startup-preview' }) }
+    },
+  })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  assert.equal(loaded.state.frameUrl.value, 'blob:startup-preview')
+  const video = mockVideo(loaded.state.mp4Src.value)
+  loaded.state.videoRef.value = video
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  await flushAsync()
+  assert.equal(loaded.state.frameUrl.value, '')
+  assert.deepEqual(urls.revoked, ['blob:startup-preview'])
+  const pollId = [...loaded.intervalDelays].find(([, delay]) => delay === 900)?.[0]
+  assert.ok(pollId)
+  loaded.intervals.get(pollId)()
+  await loaded.state.refreshToken()
+  loaded.intervals.get(pollId)()
+  await flushAsync()
+  assert.equal(tokens, 2)
+  assert.equal(loaded.state.videoReady.value, true)
+  assert.equal(loaded.state.mp4Src.value, '/live/A-1.mp4')
+  assert.equal(requests.length, 1, 'playing MP4 must not keep requesting hidden JPEG frames')
+})
+
+test('live MP4 errors resume JPEG immediately with the most recently renewed token', async (t) => {
+  const urls = objectUrls()
+  const requests = []
+  let tokens = 0
+  const loaded = liveComponent({
+    getLiveToken: async id => ({ ...liveToken(id, `-${++tokens}`), frame_url: `/frame/${id}?token=${tokens}` }),
+  }, {
+    URL: urls.URL,
+    fetch: async url => {
+      requests.push(url)
+      return { ok: true, blob: async () => ({ label: `preview-${requests.length}` }) }
+    },
+  })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  const released = [], video = mockVideo(loaded.state.mp4Src.value, released)
+  loaded.state.videoRef.value = video
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  await loaded.state.refreshToken()
+  await flushAsync()
+  assert.equal(requests.length, 1)
+  loaded.state.onVideoError({ currentTarget: video })
+  await flushAsync()
+  assert.deepEqual(released, ['pause', 'remove:src', 'load'])
+  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(loaded.state.videoReady.value, false)
+  assert.equal(requests.length, 2)
+  assert.match(requests[1], /\/frame\/A\?token=2&/)
+  assert.equal(loaded.state.frameUrl.value, 'blob:preview-2')
+})
+
+test('live video startup times out, releases the connection, and keeps JPEG polling', async (t) => {
+  const urls = objectUrls()
+  let frames = 0
+  const loaded = liveComponent({
+    getLiveToken: async (id) => ({ ...liveToken(id), frame_url: `/frame/${id}`, expires_at: Date.now() + 60_000 }),
+  }, {
+    URL: urls.URL,
+    fetch: async () => ({ ok: true, blob: async () => ({ label: `frame-${++frames}` }) }),
+  })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  const released = []
+  const video = mockVideo(loaded.state.mp4Src.value, released)
+  video.readyState = 1
+  loaded.state.videoRef.value = video
+  loaded.state.onVideoLoaded({ currentTarget: video })
+  assert.equal(loaded.state.frameUrl.value, 'blob:frame-1')
+
+  await fireTimeouts(loaded, 8000)
+  assert.deepEqual(released, ['pause', 'remove:src', 'load'])
+  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(loaded.state.videoReady.value, false)
+  assert.equal([...loaded.timerDelays.values()].some(delay => delay > 8000), false, 'JPEG fallback must cancel the old video expiry timer')
+  assert.equal(loaded.state.frameUrl.value, 'blob:frame-2')
+})
+
+test('live frame timeout permits a retry and rejects a body arriving after cancellation', async (t) => {
+  const urls = objectUrls()
+  const body = deferred()
+  const requests = []
+  const loaded = liveComponent({
+    getLiveToken: async (id) => ({ ...liveToken(id), frame_url: `/frame/${id}` }),
+  }, {
+    URL: urls.URL,
+    fetch: async (url, options) => {
+      requests.push({ url, signal: options.signal })
+      return { ok: true, blob: () => requests.length === 1 ? body.promise : Promise.resolve({ label: 'fresh' }) }
+    },
+  }, true)
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  assert.equal(requests.length, 1)
+  loaded.state.frameTick()
+  assert.equal(requests.length, 1, 'do not overlap healthy pending frame requests')
+
+  await fireTimeouts(loaded, 8000)
+  assert.equal(requests[0].signal.aborted, true)
+  loaded.state.frameTick()
+  await flushAsync()
+  assert.equal(requests.length, 2)
+  assert.equal(loaded.state.frameUrl.value, 'blob:fresh')
+  body.resolve({ label: 'late-cancelled-frame' })
+  await flushAsync()
+  assert.equal(loaded.state.frameUrl.value, 'blob:fresh')
+  assert.deepEqual(urls.created, ['blob:fresh'])
+})
+
+test('live token failures retry promptly without blanking an already displayed frame', async (t) => {
+  const urls = objectUrls()
+  let calls = 0
+  const loaded = liveComponent({
+    getLiveToken: async (id) => {
+      calls++
+      if (calls === 2) throw new Error('temporary connection failure')
+      return { ...liveToken(id), frame_url: `/frame/${id}` }
+    },
+  }, { URL: urls.URL, fetch: async () => ({ ok: true, blob: async () => ({ label: 'current' }) }) }, true)
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  assert.equal(loaded.state.frameUrl.value, 'blob:current')
+  await loaded.state.refreshToken()
+  assert.equal(loaded.state.frameUrl.value, 'blob:current')
+  assert.ok([...loaded.intervalDelays.values()].includes(45000))
+  await fireTimeouts(loaded, 2000)
+  assert.equal(calls, 3)
+  assert.equal([...loaded.timerDelays.values()].includes(2000), false)
+})
+
+test('live token timeout aborts the request and retries before the regular renewal', async (t) => {
+  const requests = []
+  const loaded = liveComponent({
+    getLiveToken: (id, signal) => {
+      const reply = deferred()
+      requests.push({ id, signal, reply })
+      return abortable(reply.promise, signal)
+    },
+  })
+  t.after(() => disposeComponent(loaded))
+  const mounting = loaded.hooks.mounted[0]()
+  await flushAsync()
+  assert.equal(requests.length, 1)
+  await fireTimeouts(loaded, 8000)
+  assert.equal(requests[0].signal.aborted, true)
+  await fireTimeouts(loaded, 2000)
+  assert.equal(requests.length, 2)
+  requests[1].reply.resolve(liveToken('A'))
+  await flushAsync()
+  await mounting
+  assert.equal(loaded.state.mp4Src.value, '/live/A.mp4')
+})
+
+test('live A to B to A switches cancel old requests and reject out-of-order tokens and frames', async (t) => {
+  const urls = objectUrls()
+  const oldBody = deferred()
+  const tokens = []
+  const frames = []
+  const loaded = liveComponent({
+    getLiveToken: (id, signal) => {
+      if (!tokens.length) {
+        tokens.push({ id, signal })
+        return Promise.resolve({ ...liveToken(id, '-initial'), frame_url: '/frame/A-initial' })
+      }
+      const reply = deferred()
+      tokens.push({ id, signal, reply })
+      return reply.promise
+    },
+  }, {
+    URL: urls.URL,
+    fetch: async (url, options) => {
+      frames.push({ url, signal: options.signal })
+      return { ok: true, blob: () => frames.length === 1 ? oldBody.promise : Promise.resolve({ label: 'A-final' }) }
+    },
+  })
+  t.after(() => disposeComponent(loaded))
+  await loaded.hooks.mounted[0]()
+  await flushAsync()
+  const oldRenewal = loaded.state.refreshToken()
+  await flushAsync()
+  loaded.store.activeStreamId = 'B'
+  await flushAsync()
+  loaded.store.activeStreamId = 'A'
+  await flushAsync()
+  assert.deepEqual(tokens.map(({ id }) => id), ['A', 'A', 'B', 'A'])
+  assert.equal(tokens[1].signal.aborted, true)
+  assert.equal(tokens[2].signal.aborted, true)
+  assert.equal(frames[0].signal.aborted, true)
+
+  tokens[3].reply.resolve({ ...liveToken('A', '-final'), frame_url: '/frame/A-final' })
+  await flushAsync()
+  assert.equal(loaded.state.mp4Src.value, '/live/A-final.mp4')
+  assert.equal(loaded.state.frameUrl.value, 'blob:A-final')
+  tokens[1].reply.resolve({ ...liveToken('A', '-stale'), frame_url: '/frame/A-stale' })
+  tokens[2].reply.resolve({ ...liveToken('B', '-stale'), frame_url: '/frame/B-stale' })
+  oldBody.resolve({ label: 'A-initial-late' })
+  await oldRenewal
+  await flushAsync()
+  assert.equal(loaded.state.mp4Src.value, '/live/A-final.mp4')
+  assert.equal(loaded.state.frameUrl.value, 'blob:A-final')
+  assert.equal(frames.length, 2)
+})
+
+test('live unmount releases video and cancels pending tokens, frames, and retries', async () => {
+  const pending = deferred()
+  const urls = objectUrls()
+  let tokenSignal
+  let frameSignal
+  const loaded = liveComponent({
+    getLiveToken: async (id) => ({ ...liveToken(id), frame_url: `/frame/${id}` }),
+  }, {
+    URL: urls.URL,
+    fetch: (url, options) => { frameSignal = options.signal; return pending.promise },
+  })
+  await loaded.hooks.mounted[0]()
+  const released = []
+  const video = mockVideo(loaded.state.mp4Src.value, released)
+  loaded.state.videoRef.value = video
+  loaded.api.getLiveToken = (id, signal) => { tokenSignal = signal; return pending.promise }
+  const renewal = loaded.state.refreshToken()
+  await flushAsync()
+  disposeComponent(loaded)
+  assert.deepEqual(released, ['pause', 'remove:src', 'load'])
+  assert.equal(loaded.state.videoRef.value, null)
+  assert.equal(tokenSignal.aborted, true)
+  assert.equal(frameSignal.aborted, true)
+  assert.equal(loaded.timers.size, 0)
+  assert.equal(loaded.intervals.size, 0)
+  pending.resolve({ ...liveToken('A', '-late'), ok: true, blob: async () => ({ label: 'late-after-unmount' }) })
+  await renewal
+  await flushAsync()
+  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(loaded.state.frameUrl.value, '')
+  assert.deepEqual(urls.created, [])
 })
 
 test('quick calibration preview toggles do not leak polling intervals', async () => {
@@ -323,7 +1014,7 @@ test('quick calibration preview toggles do not leak polling intervals', async ()
   assert.equal(intervals.size, 0)
 })
 
-test('playback starts at the oldest recording, seeks within events, and keeps advancing chronologically', async () => {
+test('playback starts at the newest recording, seeks to the event moment, and keeps advancing chronologically', async () => {
   const base = Date.UTC(2026, 11, 4, 10, 0, 0)
   const seg = (id, start, end) => ({ segment_id: id, stream_id: 'A', start_wall_ms: base + start * 1000, end_wall_ms: base + end * 1000, codec: 'h264', media_url: '/' + id })
   const recordings = [seg('third', 50, 70), seg('second', 20, 40), seg('first', 0, 20)]
@@ -331,11 +1022,11 @@ test('playback starts at the oldest recording, seeks within events, and keeps ad
     getSegments: async () => ({ segments: recordings }), getEvents: async () => ({ events: [] }),
   }, { activeStreamId: 'A' })
   await state.load()
-  assert.equal(state.activeSeg.value.segment_id, 'first')
+  assert.equal(state.activeSeg.value.segment_id, 'third')
   assert.equal(state.continuous.value, true)
   state.jumpToEvent({ id: 'event', stream_id: 'A', occurred_at: base + 35000 })
-  assert.equal(state.activeSeg.value.segment_id, 'first')
-  assert.equal(state.startAt.value, 10)
+  assert.equal(state.activeSeg.value.segment_id, 'second')
+  assert.equal(state.startAt.value, 15)
   state.jumpToEvent({ id: 'event', stream_id: 'A', occurred_at: base + 35000 }, 0)
   assert.equal(state.activeSeg.value.segment_id, 'second')
   assert.equal(state.startAt.value, 15)
@@ -349,6 +1040,135 @@ test('playback starts at the oldest recording, seeks within events, and keeps ad
   assert.match(state.playbackMsg.value, /10.0 秒/)
   state.onVideoEnded()
   assert.match(state.playbackMsg.value, /末尾/)
+})
+
+test('playback auto-start preference is persisted and events are shown oldest first', async () => {
+  const preferences = new Map([['ding-butler.playback.auto-start', 'false']])
+  const event = (id, occurred_at) => ({ id, occurred_at })
+  const { state } = component('src/views/PlaybackView.vue', {
+    getSegments: async () => ({ segments: [] }),
+    getEvents: async () => ({ events: [event('later', 200), event('earlier', 100)] }),
+  }, { activeStreamId: 'A' }, {}, undefined, { localStorage: {
+    getItem: key => preferences.get(key) ?? null,
+    setItem: (key, value) => preferences.set(key, value),
+  } })
+  assert.equal(state.autoStart.value, false)
+  await state.load()
+  assert.deepEqual(plain(state.chronologicalEvents.value.map(item => item.id)), ['earlier', 'later'])
+  state.autoStart.value = true
+  await vue.nextTick()
+  assert.equal(preferences.get('ding-butler.playback.auto-start'), 'true')
+})
+
+test('playback exports an independent interval, preserves it across playback filters, and discards changed-back requests', async () => {
+  const pending = deferred()
+  const requests = []
+  let playbackRequests = 0
+  const { state } = component('src/views/PlaybackView.vue', {
+    getSegments: async () => { playbackRequests++; return { segments: [] } },
+    getEvents: async () => ({ events: [] }),
+    exportRecordings: body => {
+      requests.push(plain(body))
+      return requests.length === 1
+        ? Promise.resolve({ export_id: 'saved', stream_id: 'A', filename: 'joined.mp4', size_bytes: 10, download_url: 'https://rustfs.invalid/export', expires_at: Date.now() + 60_000 })
+        : pending.promise
+    },
+  }, { activeStreamId: 'A' })
+  const start = state.toLocalInput(new Date(Date.now() - 60_000))
+  const end = state.toLocalInput(new Date(Date.now() - 10_000))
+  state.exportFromTime.value = start
+  state.exportToTime.value = end
+  await vue.nextTick()
+  assert.equal(state.validExportRange.value, true)
+  assert.equal(playbackRequests, 0, 'editing export times must not reload the player')
+  await state.exportCurrentRange()
+  assert.equal(state.recordingExport.value.filename, 'joined.mp4')
+  state.fromTime.value = state.toLocalInput(new Date(Date.now() - 3_600_000))
+  state.toTime.value = state.toLocalInput(new Date(Date.now() - 120_000))
+  await vue.nextTick()
+  assert.equal(state.exportFromTime.value, start)
+  assert.equal(state.exportToTime.value, end)
+  assert.equal(state.recordingExport.value.filename, 'joined.mp4', 'playback filters do not invalidate an independent export')
+  const exporting = state.exportCurrentRange()
+  await state.exportCurrentRange()
+  assert.equal(requests.length, 2, 'duplicate clicks must not start another export')
+  assert.deepEqual(requests[1], {
+    stream_id: 'A',
+    start_wall_ms: new Date(start).getTime(),
+    end_wall_ms: new Date(end).getTime(),
+  })
+  state.exportToTime.value = state.toLocalInput(new Date(Date.now() - 5_000))
+  state.exportToTime.value = end
+  await vue.nextTick()
+  pending.resolve({ export_id: 'e1', stream_id: 'A', filename: 'joined.mp4', size_bytes: 10, download_url: 'https://rustfs.invalid/export', expires_at: Date.now() + 60_000 })
+  await exporting
+  assert.equal(state.recordingExport.value, null)
+  assert.equal(state.exporting.value, false)
+})
+
+test('export shortcuts copy playback filters explicitly and keep segment endpoints inside retained coverage', async () => {
+  const { state } = component('src/views/PlaybackView.vue', {}, { activeStreamId: 'A' })
+  state.fromTime.value = '2026-12-04T10:00:00'
+  state.toTime.value = '2026-12-04T10:05:00'
+  state.usePlaybackRange()
+  assert.equal(state.exportFromTime.value, state.fromTime.value)
+  assert.equal(state.exportToTime.value, state.toTime.value)
+  assert.equal(state.canUseCurrentSegment.value, false)
+  const start = new Date('2026-12-04T10:01:00').getTime()
+  const end = new Date('2026-12-04T10:01:20').getTime()
+  state.activeSeg.value = { segment_id: 'retained', stream_id: 'A', codec: 'h264', start_wall_ms: start + 123, end_wall_ms: end + 987 }
+  assert.equal(state.canUseCurrentSegment.value, true)
+  state.useCurrentSegmentRange()
+  assert.equal(new Date(state.exportFromTime.value).getTime(), start + 1000)
+  assert.equal(new Date(state.exportToTime.value).getTime(), end)
+  assert.equal(state.fromTime.value, '2026-12-04T10:00:00', 'export shortcuts must preserve playback filters')
+  const exported = [state.exportFromTime.value, state.exportToTime.value]
+  for (const segment of [
+    { ...state.activeSeg.value, codec: 'mjpeg-mock' },
+    { ...state.activeSeg.value, mime_type: 'image/jpeg' },
+    { ...state.activeSeg.value, codec: 'event-clip' },
+    { ...state.activeSeg.value, end_wall_ms: start + 900 },
+  ]) {
+    state.activeSeg.value = segment
+    assert.equal(state.canUseCurrentSegment.value, false)
+    state.useCurrentSegmentRange()
+    assert.deepEqual([state.exportFromTime.value, state.exportToTime.value], exported)
+  }
+})
+
+test('exports reject invalid independent dates locally and discard a reply after switching cameras', async () => {
+  const pending = deferred()
+  let calls = 0
+  const { state } = component('src/views/PlaybackView.vue', {
+    exportRecordings: () => { calls++; return pending.promise },
+  }, { activeStreamId: 'A' })
+  const end = Date.now() - 60_000
+  const start = end - 60_000
+  for (const [from, to, message] of [
+    ['', '', /时间/],
+    ['invalid', 'invalid', /时间/],
+    [state.toLocalInput(new Date(end)), state.toLocalInput(new Date(start)), /晚于|先于|顺序/],
+    [state.toLocalInput(new Date(start)), state.toLocalInput(new Date(end + 3_600_000)), /当前|未来/],
+    [state.toLocalInput(new Date(end - 25 * 3_600_000)), state.toLocalInput(new Date(end)), /24/],
+  ]) {
+    state.exportFromTime.value = from
+    state.exportToTime.value = to
+    assert.equal(state.validExportRange.value, false)
+    assert.match(state.exportRangeError.value, message)
+    await state.exportCurrentRange()
+  }
+  assert.equal(calls, 0)
+  state.exportFromTime.value = state.toLocalInput(new Date(start))
+  state.exportToTime.value = state.toLocalInput(new Date(end))
+  await vue.nextTick()
+  const request = state.exportCurrentRange()
+  state.streamId.value = 'B'
+  state.streamId.value = 'A'
+  await vue.nextTick()
+  pending.resolve({ export_id: 'old-camera', stream_id: 'A', filename: 'joined.mp4', size_bytes: 10, download_url: 'https://rustfs.invalid/export', expires_at: Date.now() + 60_000 })
+  await request
+  assert.equal(state.recordingExport.value, null)
+  assert.equal(state.exporting.value, false)
 })
 
 test('playback uses the same second-precision time window for events and recordings and rejects reversed dates', async () => {
@@ -371,14 +1191,14 @@ test('playback uses the same second-precision time window for events and recordi
 })
 
 test('video seeks after metadata, clamps historical short recordings, and exposes blocked autoplay', async () => {
-  const props = vue.reactive({ src: '/first', isClip: true, mimeType: 'video/mp4', startAt: 10, playRequest: 1 })
+  const props = vue.reactive({ src: '/first', isClip: true, mimeType: 'video/mp4', startAt: 10, playRequest: 1, autoStart: true })
   const loaded = loadSource('src/components/MediaPreview.vue')
   const state = loaded.exports.default.setup(props, { expose() {}, emit() {} })
   await vue.nextTick()
   let playCalls = 0
   const player = vue.markRaw({ readyState: 1, duration: 3.1, currentTime: 0,
-    load() {}, play() { playCalls++; return Promise.resolve() } })
-  state.video.value = player
+    pause() {}, removeAttribute() {}, load() {}, play() { playCalls++; return Promise.resolve() } })
+  state.setVideo(0, player)
   state.onLoadedMetadata()
   await Promise.resolve()
   assert.ok(player.currentTime > 3 && player.currentTime < 3.1)
@@ -399,7 +1219,7 @@ test('video seeks after metadata, clamps historical short recordings, and expose
 
 test('SSE clip readiness merges the event without losing its status or displaying another alarm', async () => {
   let receive
-  const event = { id: 'event', stream_id: 'A', event_type: 'fall', status: 'acked', occurred_at: 150, snapshot_url: '/snapshot' }
+  const event = { id: 'event', stream_id: 'A', event_type: 'fall', status: 'acked', occurred_at: 150, snapshot_url: '/snapshot', rule_id: 'builtin-fall', rule_name: '跌倒检测', rule_version: 4, trigger_evidence: { capability: 'POSE', detection_event_ids: ['de-1'] } }
   const store = storeWith({ getEvents: async () => ({ events: [event] }) }, (fn) => { receive = fn; return () => {} })
   await store.loadEvents({ stream_id: 'A' })
   store.startSSE()
@@ -408,6 +1228,10 @@ test('SSE clip readiness merges the event without losing its status or displayin
   assert.equal(store.events[0].clip_url, '/clip')
   assert.equal(store.events[0].status, 'acked')
   assert.equal(store.events[0].snapshot_url, '/snapshot')
+  assert.equal(store.events[0].rule_id, 'builtin-fall')
+  assert.equal(store.events[0].rule_name, '跌倒检测')
+  assert.equal(store.events[0].rule_version, 4)
+  assert.deepEqual(plain(store.events[0].trigger_evidence), { capability: 'POSE', detection_event_ids: ['de-1'] })
   assert.equal(store.toasts.length, 0)
 })
 
@@ -430,6 +1254,28 @@ test('an event link selects its camera and history and falls back to the saved c
   state.onTimeUpdate(12)
   assert.equal(state.clipElapsed.value, 12)
   assert.equal(state.playheadMS.value, event.occurred_at, 'saved clip duration does not imply an exact wall-clock start')
+  for (const unmount of hooks.unmounted) unmount()
+})
+
+test('event links load at the event timestamp without briefly auto-playing the range start', async () => {
+  const base = Date.UTC(2026, 11, 4, 10, 0, 0)
+  const event = { id: 'event', stream_id: 'A', event_type: 'fall', occurred_at: base + 35000 }
+  const segment = (id, from, to) => ({ segment_id: id, stream_id: 'A', start_wall_ms: base + from * 1000, end_wall_ms: base + to * 1000, codec: 'h264', media_url: `/${id}` })
+  const preferences = new Map([['ding-butler.playback.auto-start', 'false']])
+  const { state, hooks } = component('src/views/PlaybackView.vue', {
+    getEventDetail: async () => event,
+    getSegments: async () => ({ segments: [segment('after', 50, 70), segment('event', 20, 40), segment('before', 0, 20)] }),
+    getEvents: async () => ({ events: [event] }),
+  }, { activeStreamId: 'A' }, {}, {
+    query: { event_id: event.id, time: String(event.occurred_at) }, fullPath: '/playback?event_id=event',
+  }, { localStorage: {
+    getItem: key => preferences.get(key) ?? null,
+    setItem: (key, value) => preferences.set(key, value),
+  } })
+  await hooks.mounted[0]()
+  assert.equal(state.activeSeg.value.segment_id, 'event')
+  assert.equal(state.startAt.value, 15)
+  assert.equal(state.playerAutoStart.value, false)
   for (const unmount of hooks.unmounted) unmount()
 })
 
@@ -514,11 +1360,17 @@ test('video overlays use actual clip time after seeks and preserve the source as
   const loaded = loadSource('src/components/MediaPreview.vue')
   const state = loaded.exports.default.setup(props, { expose() {}, emit() {} })
   await vue.nextTick()
+  let submitFrame
   const player = vue.markRaw({ readyState: 1, duration: 10, currentTime: 0, videoWidth: 1920, videoHeight: 1080,
-    load() {}, play: async () => {} })
-  state.video.value = player
+    pause() {}, removeAttribute() {}, load() {}, play: async () => {},
+    requestVideoFrameCallback(fn) { submitFrame = fn; return 1 }, cancelVideoFrameCallback() {} })
+  state.setVideo(0, player)
   state.onLoadedMetadata()
   assert.equal(state.detectionWallTime.value, 103000)
+  assert.equal(state.mediaReady.value, false, 'metadata does not confirm a displayed frame')
+  player.readyState = 2
+  state.onFrameReady()
+  submitFrame()
   assert.equal(state.mediaReady.value, true)
   assert.match(state.canvasStyle.value.maxWidth, /1\.777/)
   player.currentTime = 8
@@ -531,5 +1383,62 @@ test('video overlays use actual clip time after seeks and preserve the source as
   assert.equal(state.detectionWallTime.value, 101000)
   props.src = '/different-clip'
   await vue.nextTick()
-  assert.equal(state.mediaReady.value, false, 'old frame dimensions and boxes disappear while a new source loads')
+  assert.equal(state.mediaReady.value, false, 'old boxes stay hidden while the incoming frame loads')
+})
+
+test('a replaced short recording refreshes the index once and resumes at the same wall time', async () => {
+  const base = Date.UTC(2026, 11, 5, 8)
+  const short = { segment_id: 'short', stream_id: 'A', start_wall_ms: base + 5000, end_wall_ms: base + 10000, codec: 'h264', media_url: '/short.mp4' }
+  const merged = { ...short, segment_id: 'merged', start_wall_ms: base, end_wall_ms: base + 600000, media_url: '/merged.mp4' }
+  let calls = 0
+  const { state } = component('src/views/PlaybackView.vue', {
+    getSegments: async () => ({ segments: [++calls === 1 ? short : merged] }),
+    getEvents: async () => ({ events: [] }),
+  }, { activeStreamId: 'A' })
+  await state.load()
+  state.onTimeUpdate(2.5)
+  await state.onPlaybackError()
+  assert.equal(calls, 2)
+  assert.equal(state.activeSeg.value.segment_id, 'merged')
+  assert.equal(state.startAt.value, 7.5)
+  assert.equal(state.playheadMS.value, base + 7500)
+  assert.match(state.playbackMsg.value, /重新定位/)
+  await state.onPlaybackError()
+  assert.equal(calls, 2, 'a codec or network error after recovery must not loop through reloads')
+  assert.match(state.playbackMsg.value, /无法播放/)
+})
+
+test('a ten-minute recording starts inside the selected range and stops at its end', async () => {
+  const base = new Date('2026-12-04T10:00:00').getTime()
+  const recording = { segment_id: 'ten-minute', stream_id: 'A', start_wall_ms: base, end_wall_ms: base + 600000, codec: 'h264', media_url: '/complete.mp4' }
+  const { state } = component('src/views/PlaybackView.vue', {
+    getSegments: async () => ({ segments: [recording] }), getEvents: async () => ({ events: [] }),
+  }, { activeStreamId: 'A' })
+  state.fromTime.value = '2026-12-04T10:05:00'
+  state.toTime.value = '2026-12-04T10:08:00'
+  await state.load()
+  assert.equal(state.startAt.value, 300)
+  assert.equal(state.playheadMS.value, base + 300000)
+  let pauses = 0
+  state.preview.value = { pause() { pauses++ } }
+  state.onTimeUpdate(480.2)
+  assert.equal(state.playheadMS.value, base + 480000)
+  assert.equal(pauses, 1)
+  assert.match(state.playbackMsg.value, /末尾/)
+})
+
+test('error recovery resumes a manual playback session once without changing the autoplay preference', async () => {
+  const base = Date.now() - 600000
+  const short = { segment_id: 'short-manual', stream_id: 'A', start_wall_ms: base, end_wall_ms: base + 5000, codec: 'h264', media_url: '/short.mp4' }
+  const merged = { ...short, segment_id: 'merged-manual', end_wall_ms: base + 600000, media_url: '/merged.mp4' }
+  let calls = 0, resumes = 0
+  const { state } = component('src/views/PlaybackView.vue', {
+    getSegments: async () => ({ segments: [++calls === 1 ? short : merged] }), getEvents: async () => ({ events: [] }),
+  }, { activeStreamId: 'A' }, {}, undefined, { localStorage: { getItem: () => 'false' } })
+  await state.load()
+  state.preview.value = { isPlaying: () => true, play() { resumes++ } }
+  await state.onPlaybackError()
+  assert.equal(resumes, 1)
+  assert.equal(state.autoStart.value, false)
+  assert.equal(state.playerAutoStart.value, false, 'manual recovery is a one-off command')
 })

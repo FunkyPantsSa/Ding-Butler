@@ -7,6 +7,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
+import { loadTypeScript } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -21,6 +22,7 @@ function mount(name, api) {
     module, exports: module.exports,
     require(id) {
       if (id === '../api/client') return { api }
+      if (id.endsWith('.vue')) return { default: {} }
       if (id === 'vue') return { ...vue, onMounted(fn) { hooks.mounted.push(fn) }, onUnmounted(fn) { hooks.unmounted.push(fn) } }
       return require(id)
     },
@@ -32,7 +34,7 @@ const redisOverview = () => ({ available: true, mode: 'external', db: 2, total_k
 const redisPage = (overrides = {}) => ({ items: [], next_cursor: '0', limit: 50, ...overrides })
 const redisPreview = (overrides = {}) => ({ preview_token: 'test-preview', expires_at: new Date(Date.now() + 60000).toISOString(), scope: 'cache', keys: [], count: 2, truncated: false, next_cursor: '0', warnings: [], ...overrides })
 const storageOverview = () => ({ driver: 'local', bucket: '', prefix: '', objects_count: 4, size_bytes: 1024, protected_count: 1, referenced_count: 2, scanned_count: 4, partial: false, scope: 'configured media storage', cleanup_supported: true })
-const storagePage = (overrides = {}) => ({ driver: 'local', bucket: '', prefix: '', objects: [], next_cursor: '', partial: false, ...overrides })
+const storagePage = (overrides = {}) => ({ driver: 'local', bucket: '', prefix: '', directory: '', directories: [], objects: [], next_cursor: '', partial: false, ...overrides })
 const storagePreview = (overrides = {}) => ({ preview_token: 'test-preview', expires_at: Date.now() + 60000, retain_days: 30, cutoff: 1, candidates_count: 2, size_bytes: 2048, protected_count: 1, referenced_count: 1, scanned_count: 4, partial: false, next_cursor: '', objects: [], ...overrides })
 
 test('Redis pagination keeps cursor history and changing filters resets the page', async () => {
@@ -171,6 +173,41 @@ test('Storage browsing rejects stale pages and follows opaque cursors', async ()
   assert.equal(page.state.objectPage.value, null)
 })
 
+test('Storage fetches only the opened directory, resets pagination and retains location on refresh', async () => {
+  const calls = []
+  const page = mount('Storage', {
+    getStorage: async () => storageOverview(),
+    getStorageObjects: async (cursor, limit, directory) => {
+      calls.push({ cursor, limit, directory })
+      return storagePage({ directory, next_cursor: cursor ? '' : 'next-page', directories: directory ? [] : [{ key: 'images/', name: 'images', size_bytes: 4096, objects_count: 2, size_partial: false }] })
+    },
+  })
+  await page.state.loadObjects()
+  assert.equal(calls.length, 1, 'listing root must not prefetch child file lists')
+  assert.equal(page.state.objectPage.value.directories[0].size_bytes, 4096)
+  await page.state.nextPage()
+  assert.equal(page.state.cursorHistory.value.length, 1)
+  await page.state.openDirectory('images/')
+  assert.deepEqual(calls.at(-1), { cursor: '', limit: 50, directory: 'images/' })
+  assert.equal(page.state.cursorHistory.value.length, 0)
+  await page.state.openDirectory('images/events/')
+  assert.equal(page.state.parentDirectory.value, 'images/')
+  assert.deepEqual(plain(page.state.breadcrumbs.value), [{ name: 'images', key: 'images/' }, { name: 'events', key: 'images/events/' }])
+  await page.state.refresh()
+  assert.equal(calls.at(-1).directory, 'images/events/')
+  await page.state.openDirectory(page.state.parentDirectory.value)
+  assert.equal(page.state.directory.value, 'images/')
+  page.unmount()
+})
+
+test('Storage rejects flat or mismatched directory replies instead of pretending they are folder contents', async () => {
+  const page = mount('Storage', { getStorageObjects: async () => ({ objects: [{ key: 'images/events/nested.jpg' }] }) })
+  await page.state.loadObjects()
+  assert.equal(page.state.objectPage.value, null)
+  assert.match(page.state.objectsError.value, /当前目录列表/)
+  page.unmount()
+})
+
 test('Storage cleanup preview rejects invalid retention and stale replies after parameter changes', async () => {
   let calls = 0
   const pending = deferred()
@@ -223,7 +260,9 @@ test('Storage protection reasons are explained in Chinese and unknown codes rema
   assert.match(page.state.protectionLabel('recording_ring'), /环形录像/)
   assert.match(page.state.protectionLabel('database_reference'), /数据库.*引用/)
   assert.match(page.state.protectionLabel('reference_check_unavailable'), /无法核验/)
-  assert.match(page.state.protectionLabel('unknown_object'), /未知用途/)
+  assert.match(page.state.protectionLabel('unknown_object'), /未识别用途.*不代表缺少数据库记录/)
+  assert.equal(page.state.kindLabel('recording'), '云端连续录像')
+  assert.equal(page.state.cleanupLabel({ protected: true, referenced: false, protection_reason: 'recording_archive' }), '由录像管理清理')
   assert.equal(page.state.protectionLabel('new_backend_reason'), 'new_backend_reason')
   page.unmount()
 })
@@ -252,17 +291,14 @@ test('Storage cleanup can advance past protected batches and retains continuatio
 
 test('infrastructure API methods encode key cursors and send only preview tokens to execute cleanup', async () => {
   const calls = []
-  const source = readFileSync(root + 'src/api/client.ts', 'utf8')
-  const code = transformSync(source, { loader: 'ts', format: 'cjs', define: { 'import.meta.env': '{}' } }).code
-  const module = { exports: {} }
-  vm.runInNewContext(code, { module, exports: module.exports, URLSearchParams, fetch: async (url, init) => { calls.push({ url, init }); return { ok: true, json: async () => ({}) } } })
-  const api = module.exports.api
+  const { api } = loadTypeScript('src/api/client.ts', { fetch: async (url, init) => { calls.push({ url, init }); return { ok: true, json: async () => ({}) } } })
   await api.getRedisKeys('42', 'rules:key&with=separator')
-  await api.getStorageObjects('opaque+/=')
+  await api.getStorageObjects('opaque+/=', 50, 'images/目录 & 录像/')
   await api.cleanupRedis({ preview_token: 'test-preview', confirm: true })
   await api.cleanupStorage({ preview_token: 'test-preview', confirm: true })
   assert.equal(new URL(calls[0].url, 'https://example.test').searchParams.get('prefix'), 'rules:key&with=separator')
   assert.equal(new URL(calls[1].url, 'https://example.test').searchParams.get('cursor'), 'opaque+/=')
+  assert.equal(new URL(calls[1].url, 'https://example.test').searchParams.get('directory'), 'images/目录 & 录像/')
   for (const call of calls.slice(2)) {
     assert.equal(call.init.method, 'POST')
     assert.equal(call.init.credentials, 'include')

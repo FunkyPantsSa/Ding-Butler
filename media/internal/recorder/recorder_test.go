@@ -3,6 +3,7 @@ package recorder
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -191,6 +192,7 @@ func TestSnapshotPrefersAnalyzerLongLivedFrame(t *testing.T) {
 	}))
 	defer server.Close()
 	r.SetAnalyzerHTTPBase(server.URL)
+	r.SetAnalyzerServiceToken("test-analyzer-service-token")
 
 	key, _, err := r.GetSnapshotForPurpose(context.Background(), "cam1", 0, SnapshotDefault)
 	if err != nil {
@@ -213,6 +215,7 @@ func TestSnapshotFallbackWaitsForFramesAndRejectsBadAnalyzerJPEG(t *testing.T) {
 	}))
 	defer server.Close()
 	r.SetAnalyzerHTTPBase(server.URL)
+	r.SetAnalyzerServiceToken("test-analyzer-service-token")
 
 	key, _, err := r.GetSnapshotForPurpose(context.Background(), "cam1", 0, SnapshotDefault)
 	if err != nil {
@@ -240,6 +243,7 @@ func TestRealStreamSnapshotDoesNotReturnSyntheticImage(t *testing.T) {
 	}))
 	defer server.Close()
 	r.SetAnalyzerHTTPBase(server.URL)
+	r.SetAnalyzerServiceToken("test-analyzer-service-token")
 
 	if _, _, err := r.GetSnapshotForPurpose(context.Background(), "cam1", 0, SnapshotDefault); err == nil {
 		t.Fatal("expected a real-stream snapshot error when neither capture path returns a valid image")
@@ -559,41 +563,116 @@ func TestFFmpegIntegrationIndexesPlayableSegment(t *testing.T) {
 }
 
 func TestClipSegmentsWaitsForClosedPostRoll(t *testing.T) {
-	r, _ := newTestRecorder(t)
-	_, cancel := context.WithCancel(context.Background())
-	r.streamState["cam1"] = streamRecording{cancel: cancel}
-	// Wall time has already passed, but the final MP4 has not been indexed yet.
-	end := time.Now().Add(-100 * time.Millisecond).UnixMilli()
-	inserted := make(chan struct{})
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		_, err := r.db.Exec(`INSERT INTO segments (segment_id, stream_id, path, start_pts, end_pts, start_wall_ms, end_wall_ms, codec, created_at) VALUES ('closed', 'cam1', 'segments/cam1/closed.mp4', ?, ?, ?, ?, 'h264', ?)`, end-5000, end, end-5000, end, end)
-		if err != nil {
-			t.Errorf("index post-roll: %v", err)
-		}
-		close(inserted)
-	}()
-	ctx, stop := context.WithTimeout(context.Background(), time.Second)
-	defer stop()
-	segs, err := r.clipSegments(ctx, "cam1", end-5000, end)
-	<-inserted
-	if err != nil || len(segs) != 1 || segs[0].SegmentID != "closed" {
-		t.Fatalf("did not wait for the final completed recording: %+v, %v", segs, err)
+	for _, age := range []time.Duration{100 * time.Millisecond, time.Minute} {
+		t.Run(age.String(), func(t *testing.T) {
+			r, _ := newTestRecorder(t)
+			_, cancel := context.WithCancel(context.Background())
+			r.streamState["cam1"] = streamRecording{cancel: cancel}
+			// Wall time has already passed, but the final MP4 has not been indexed yet.
+			// The older window reproduces a retry after its event-relative deadline.
+			end := time.Now().Add(-age).UnixMilli()
+			inserted := make(chan struct{})
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				_, err := r.db.Exec(`INSERT INTO segments (segment_id, stream_id, path, start_pts, end_pts, start_wall_ms, end_wall_ms, codec, created_at) VALUES ('closed', 'cam1', 'segments/cam1/closed.mp4', ?, ?, ?, ?, 'h264', ?)`, end-5000, end, end-5000, end, end)
+				if err != nil {
+					t.Errorf("index post-roll: %v", err)
+				}
+				close(inserted)
+			}()
+			ctx, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			segs, err := r.clipSegments(ctx, "cam1", end-5000, end)
+			<-inserted
+			if err != nil || len(segs) != 1 || segs[0].SegmentID != "closed" {
+				t.Fatalf("did not wait for the final completed recording: %+v, %v", segs, err)
+			}
+		})
 	}
 }
 
 func TestClipWaitHonorsCancellationAndMissingPostRoll(t *testing.T) {
 	r, _ := newTestRecorder(t)
-	_, cancel := context.WithCancel(context.Background())
-	r.streamState["cam1"] = streamRecording{cancel: cancel}
+	recordCtx, cancel := context.WithCancel(context.Background())
+	r.streamState["cam1"] = streamRecording{cancel: cancel, ctx: recordCtx}
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer stop()
 	if _, err := r.clipSegments(ctx, "cam1", time.Now().UnixMilli(), time.Now().Add(time.Second).UnixMilli()); err != context.DeadlineExceeded {
 		t.Fatalf("waiting ignored context cancellation: %v", err)
 	}
 	// An old requested window cannot keep waiting for a disconnected camera.
-	if _, err := r.clipSegments(context.Background(), "cam1", 1000, 2000); err == nil {
-		t.Fatal("missing post-roll was reported as a complete clip")
+	cancel()
+	seedTestSegment(t, r, []byte("recorded MP4"))
+	if _, err := r.clipSegments(context.Background(), "cam1", 1000, 7000); err == nil || errors.Is(err, ErrClipRecordingUnavailable) {
+		t.Fatalf("a stopped recorder awaiting its final segment must remain retryable: %v", err)
+	}
+}
+
+func TestClipSegmentsRejectsMissingHistoricalPostRoll(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(strconv.FormatBool(partial), func(t *testing.T) {
+			r, _ := newTestRecorder(t)
+			r.streamState["cam1"] = streamRecording{ctx: context.Background(), cancel: func() {}}
+			end := time.Now().Add(-4 * time.Minute).UnixMilli()
+			if partial {
+				if _, err := r.db.Exec(`INSERT INTO segments VALUES('old','cam1','segments/cam1/old.mp4',?,?,?,?,'h264',?)`, end-50000, end-30000, end-50000, end-30000, end-30000); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Recording restarted several minutes after the requested window.
+			if _, err := r.db.Exec(`INSERT INTO segments VALUES('current','cam1','segments/cam1/current.mp4',?,?,?,?,'h264',?)`, end+180000, end+185000, end+180000, end+185000, end+185000); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, err := r.clipSegments(ctx, "cam1", end-50000, end); !errors.Is(err, ErrClipRecordingUnavailable) {
+				t.Fatalf("historical gap should fail without waiting for current recordings: %v", err)
+			}
+		})
+	}
+}
+
+func TestExportClipDoesNotPreviewStoppedRealStream(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	recordCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.streamState["cam1"] = streamRecording{ctx: recordCtx, cancel: cancel}
+	clip, err := r.ExportClipWithTiming(context.Background(), "cam1", 3000, 3000, 1000, 1000)
+	if err == nil || errors.Is(err, ErrClipRecordingUnavailable) || clip.Path != "" {
+		t.Fatalf("real recorder shutdown must remain retryable without a synthetic preview: clip=%+v err=%v", clip, err)
+	}
+}
+
+func TestClipSegmentsLaterMockDoesNotEndPostRollWait(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	r.streamState["cam1"] = streamRecording{ctx: context.Background(), cancel: func() {}}
+	r.writeSyntheticSegment("cam1", filepath.Join(r.recordDir, "cam1"))
+	end := time.Now().Add(-time.Minute).UnixMilli()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := r.clipSegments(ctx, "cam1", end-50000, end); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("mock heartbeat was treated as completed camera footage: %v", err)
+	}
+}
+
+func TestExportClipFileLockHonorsCancellation(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	r.segmentFilesMu.Lock()
+	defer r.segmentFilesMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := r.ExportClipWithTiming(ctx, "cam1", 3000, 3000, 1000, 1000)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("file lock ignored cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("clip export remained blocked on the consolidation file lock")
 	}
 }
 

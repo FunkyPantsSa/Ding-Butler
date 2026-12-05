@@ -16,7 +16,7 @@ import (
 )
 
 func TestStorageRoutesRequireManagementAuthentication(t *testing.T) {
-	handler := New(config.Config{SignSecret: "test-management-secret"}, nil, nil, nil, nil, nil)
+	handler := New(config.Config{ServiceToken: "test-management-secret"}, nil, nil, nil, nil, nil)
 	for _, path := range []string{"/storage", "/storage/objects", "/storage/cleanup/preview", "/storage/cleanup"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		response := httptest.NewRecorder()
@@ -88,5 +88,30 @@ func TestStorageCleanupHTTPPreviewConfirmationAndRedaction(t *testing.T) {
 	w = request(http.MethodGet, "/storage", "", s.handleStorageOverview)
 	if strings.Contains(w.Body.String(), root) || strings.Contains(w.Body.String(), "test-signing-secret") {
 		t.Fatal("configuration leaked")
+	}
+}
+
+func TestStorageObjectsHTTPDirectoryBrowsingAndValidation(t *testing.T) {
+	root := t.TempDir()
+	name := filepath.Join(root, "images", "events", "cam", "snap_1.jpg")
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte("media"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{storageAdmin: storage.NewAdmin(storage.NewLocal(root, "test-secret"), func(context.Context, string) (bool, error) { return false, nil })}
+	w := httptest.NewRecorder()
+	s.handleStorageObjects(w, httptest.NewRequest(http.MethodGet, "/storage/objects?directory=", nil))
+	var page storage.DirectoryPage
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != http.StatusOK || page.Directory != "" || len(page.Directories) != 1 || page.Directories[0].Key != "images/" || page.Directories[0].SizeBytes != 5 || len(page.Objects) != 0 {
+		t.Fatalf("root browse=%d %s err=%v", w.Code, w.Body, err)
+	}
+	for _, path := range []string{"/storage/objects?directory=../images/", "/storage/objects?directory=private/", "/storage/objects?directory=images/&cursor=videos/", "/storage/objects?directory=images/&limit=201"} {
+		w = httptest.NewRecorder()
+		s.handleStorageObjects(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid path %s returned %d %s", path, w.Code, w.Body)
+		}
 	}
 }

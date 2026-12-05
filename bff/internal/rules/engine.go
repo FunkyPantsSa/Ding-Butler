@@ -5,10 +5,13 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
+	"github.com/ding-butler/mi-butler/bff/internal/diagnostics"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
 	"github.com/redis/go-redis/v9"
 )
@@ -21,6 +24,7 @@ type BBox struct {
 }
 
 type DetectionInput struct {
+	CalibrationStale   bool           `json:"-"`
 	EventID            string         `json:"event_id"`
 	SessionID          string         `json:"session_id"`
 	StreamID           string         `json:"stream_id"`
@@ -36,12 +40,16 @@ type DetectionInput struct {
 }
 
 type Candidate struct {
-	EventType string
-	Severity  string
-	Summary   string
-	DedupKey  string
-	Cell      string
-	Cooldown  time.Duration
+	RuleID      string
+	RuleName    string
+	RuleVersion int
+	Evidence    map[string]any
+	EventType   string
+	Severity    string
+	Summary     string
+	DedupKey    string
+	Cell        string
+	Cooldown    time.Duration
 }
 
 type Engine interface {
@@ -49,8 +57,9 @@ type Engine interface {
 }
 
 type DefaultEngine struct {
-	rdb *redis.Client
-	st  *store.Store
+	rdb      *redis.Client
+	st       *store.Store
+	failures *diagnostics.FailureLog
 }
 
 func NewDefaultEngine(rdb *redis.Client, st ...*store.Store) *DefaultEngine {
@@ -58,7 +67,7 @@ func NewDefaultEngine(rdb *redis.Client, st ...*store.Store) *DefaultEngine {
 	if len(st) > 0 {
 		storeRef = st[0]
 	}
-	return &DefaultEngine{rdb: rdb, st: storeRef}
+	return &DefaultEngine{rdb: rdb, st: storeRef, failures: diagnostics.NewFailureLog(log.Default())}
 }
 
 var neverDowngrade = map[string]bool{
@@ -68,9 +77,14 @@ var neverDowngrade = map[string]bool{
 }
 
 func (e *DefaultEngine) Evaluate(ctx context.Context, det DetectionInput, mode string, cal *store.Calibration) (*Candidate, error) {
-	alertSettings := CurrentAlertSettings(ctx, e.st)
+	alertSettings, err := LoadAlertSettings(ctx, e.st)
+	if err != nil {
+		return nil, err
+	}
 	rule := func(key string) RuleOptions { return alertSettings.Rules[key] }
-	enabled := func(key string) bool { return rule(key).Enabled }
+	enabled := func(key string) bool {
+		return rule(key).Enabled && (!det.CalibrationStale || !legacyRuleUsesZones(key))
+	}
 	nowMS := det.WallTimeMS
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
@@ -79,11 +93,11 @@ func (e *DefaultEngine) Evaluate(ctx context.Context, det DetectionInput, mode s
 	// Track last seen timestamps for absence / pet_unseen / illness cross-signal fusion
 	if e.rdb != nil {
 		if det.Type == "PERSON" || det.Type == "POSE" {
-			_ = e.rdb.Set(ctx, "last_seen:PERSON:"+det.StreamID, fmt.Sprintf("%d", nowMS), 24*time.Hour).Err()
+			e.redisSet(ctx, "last_seen_person", det.StreamID, "last_seen:PERSON:"+det.StreamID, fmt.Sprintf("%d", nowMS), 24*time.Hour)
 		} else if det.Type == "PET" {
-			_ = e.rdb.Set(ctx, "last_seen:PET:"+det.StreamID, fmt.Sprintf("%d", nowMS), 24*time.Hour).Err()
+			e.redisSet(ctx, "last_seen_pet", det.StreamID, "last_seen:PET:"+det.StreamID, fmt.Sprintf("%d", nowMS), 24*time.Hour)
 		} else if (det.Type == "SCREAM" || det.Type == "CRY") && (enabled("illness") || (det.Type == "SCREAM" && enabled("scream")) || (det.Type == "CRY" && enabled("cry"))) {
-			_ = e.rdb.Set(ctx, "recent_audio:distress:"+det.StreamID, "1", 30*time.Second).Err()
+			e.redisSet(ctx, "recent_audio_distress", det.StreamID, "recent_audio:distress:"+det.StreamID, "1", 30*time.Second)
 		}
 	}
 
@@ -113,7 +127,7 @@ func (e *DefaultEngine) Evaluate(ctx context.Context, det DetectionInput, mode s
 				summary = fmt.Sprintf("检测到跌倒（ST-GCN 复核 %.0f%%）", stgcnProb*100)
 			}
 			if e.rdb != nil {
-				_ = e.rdb.Set(ctx, "recent_fall:"+det.StreamID, "1", 10*time.Minute).Err()
+				e.redisSet(ctx, "recent_fall", det.StreamID, "recent_fall:"+det.StreamID, "1", 10*time.Minute)
 			}
 			cand = &Candidate{EventType: evType, Severity: sev, Summary: summary}
 		} else if isChild && inNamedZone(det.BBox, cal, "danger_zones") && enabled("child_danger") {
@@ -139,10 +153,10 @@ func (e *DefaultEngine) Evaluate(ctx context.Context, det DetectionInput, mode s
 			if posture == "lie" && inBath {
 				reasons = append(reasons, "卫生间倒卧")
 			}
-			if e.rdb != nil && e.rdb.Exists(ctx, "recent_fall:"+det.StreamID).Val() > 0 {
+			if e.rdb != nil && e.redisExists(ctx, "recent_fall_probe", det.StreamID, "recent_fall:"+det.StreamID) {
 				reasons = append(reasons, "10 分钟内有跌倒记录")
 			}
-			if e.rdb != nil && e.rdb.Exists(ctx, "recent_audio:distress:"+det.StreamID).Val() > 0 {
+			if e.rdb != nil && e.redisExists(ctx, "recent_audio_probe", det.StreamID, "recent_audio:distress:"+det.StreamID) {
 				reasons = append(reasons, "伴随呼救/呻吟声")
 			}
 
@@ -256,6 +270,14 @@ func (e *DefaultEngine) Evaluate(ctx context.Context, det DetectionInput, mode s
 		return nil, nil
 	}
 	cand.Severity = ruleOptions.Severity
+	if e.st != nil {
+		if r, err := GetRule(ctx, e.st, "builtin_"+ruleKey); err == nil {
+			cand.RuleID = r.ID
+			cand.RuleName = r.Definition.Name
+			cand.RuleVersion = r.Revision
+			cand.Evidence = map[string]any{"capability": det.Type, "session_id": det.SessionID, "track_id": det.TrackID, "detection_event_ids": []string{det.EventID}, "trigger": "legacy.builtin"}
+		}
+	}
 
 	cand.Cell = CellOf(det.BBox)
 
@@ -278,8 +300,10 @@ func (e *DefaultEngine) Evaluate(ctx context.Context, det DetectionInput, mode s
 	if e.rdb != nil {
 		cdKey := fmt.Sprintf("rules:cooldown:%s:%s:%d", ruleKey, det.StreamID, ruleOptions.CooldownSeconds)
 		ok, err := e.rdb.SetNX(ctx, cdKey, det.EventID, cd).Result()
+		e.logRedisResult(ctx, "cooldown_claim", det.StreamID, err)
 		if err == nil && !ok {
 			owner, err := e.rdb.Get(ctx, cdKey).Result()
+			e.logRedisResult(ctx, "cooldown_owner_probe", det.StreamID, err)
 			if err != nil || det.EventID == "" || owner != det.EventID {
 				return nil, nil
 			}
@@ -318,13 +342,52 @@ func (e *DefaultEngine) windowHits(ctx context.Context, rule, streamID, eventID 
 		return 1
 	}
 	key := fmt.Sprintf("rules:window:%s:%s", rule, streamID)
-	_ = e.rdb.ZAdd(ctx, key, redis.Z{Score: float64(nowMS), Member: eventID}).Err()
-	_ = e.rdb.ZRemRangeByScore(ctx, key, "-inf", fmt.Sprintf("%d", nowMS-winMS)).Err()
+	e.logRedisResult(ctx, "window_add", streamID, e.rdb.ZAdd(ctx, key, redis.Z{Score: float64(nowMS), Member: eventID}).Err())
+	e.logRedisResult(ctx, "window_prune", streamID, e.rdb.ZRemRangeByScore(ctx, key, "-inf", fmt.Sprintf("%d", nowMS-winMS)).Err())
 	n, err := e.rdb.ZCard(ctx, key).Result()
+	e.logRedisResult(ctx, "window_count", streamID, err)
 	if err != nil {
 		return 1
 	}
 	return n
+}
+
+func (e *DefaultEngine) redisSet(ctx context.Context, operation, streamID, key, value string, ttl time.Duration) {
+	if e.rdb == nil {
+		return
+	}
+	e.logRedisResult(ctx, operation, streamID, e.rdb.Set(ctx, key, value, ttl).Err())
+}
+
+func (e *DefaultEngine) redisExists(ctx context.Context, operation, streamID, key string) bool {
+	n, err := e.rdb.Exists(ctx, key).Result()
+	e.logRedisResult(ctx, operation, streamID, err)
+	return err == nil && n > 0
+}
+
+func (e *DefaultEngine) logRedisResult(ctx context.Context, operation, streamID string, err error) {
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return
+	}
+	key := "rules." + operation
+	fields := fmt.Sprintf("[rules] operation=%s stream_id=%q", operation, safeRuleStreamID(streamID))
+	if err != nil {
+		e.failures.Failed(key, fields, store.ConnectionFailureReason(err))
+		return
+	}
+	e.failures.Recovered(key, fields)
+}
+
+func safeRuleStreamID(streamID string) string {
+	if len(streamID) == 0 || len(streamID) > 128 {
+		return "<redacted>"
+	}
+	for _, c := range streamID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return "<redacted>"
+		}
+	}
+	return streamID
 }
 
 func dedupHash(rule, streamID, trackID string, bucket int64) string {
@@ -352,7 +415,22 @@ func hasZone(cal *store.Calibration, zoneKey string) bool {
 		return false
 	}
 	rawZones, ok := cal.Polygons[zoneKey].([]any)
-	return ok && len(rawZones) > 0
+	if !ok {
+		return false
+	}
+	for _, item := range rawZones {
+		zone, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if enabled, ok := zone["enabled"].(bool); ok && !enabled {
+			continue
+		}
+		if points, ok := zone["points"].([]any); ok && len(points) >= 3 {
+			return true
+		}
+	}
+	return false
 }
 
 func inNamedZone(bbox *BBox, cal *store.Calibration, zoneKey string) bool {
@@ -370,6 +448,9 @@ func inNamedZone(bbox *BBox, cal *store.Calibration, zoneKey string) bool {
 		if !ok {
 			continue
 		}
+		if enabled, ok := m["enabled"].(bool); ok && !enabled {
+			continue
+		}
 		ptsRaw, ok := m["points"].([]any)
 		if !ok || len(ptsRaw) < 3 {
 			continue
@@ -382,7 +463,7 @@ func inNamedZone(bbox *BBox, cal *store.Calibration, zoneKey string) bool {
 			}
 			poly = append(poly, [2]float64{toFloat(pair[0]), toFloat(pair[1])})
 		}
-		if pointInPoly(cx, cy, poly) {
+		if pointInZone(cx, cy, poly) {
 			return true
 		}
 	}
@@ -401,4 +482,12 @@ func pointInPoly(x, y float64, poly [][2]float64) bool {
 		j = i
 	}
 	return inside
+}
+
+func legacyRuleUsesZones(key string) bool {
+	switch key {
+	case "illness", "lying_long", "inactive", "zone_dwell", "night_wander", "child_danger", "cat_zone", "intrusion":
+		return true
+	}
+	return false
 }

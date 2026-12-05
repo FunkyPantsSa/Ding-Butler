@@ -148,7 +148,7 @@ func (m *Manager) ResolveStreamURL(deviceID, fallbackURL string) (string, bool) 
 		return fallbackURL, false
 	}
 	m.mu.Lock()
-	if ck, ok := m.keyCache[deviceID]; ok && time.Now().Before(ck.expiresAt) {
+	if ck, ok := m.keyCache[deviceID]; ok && time.Now().Before(ck.expiresAt) && (fallbackURL == "" || ck.url == fallbackURL) {
 		m.mu.Unlock()
 		return ck.url, false
 	}

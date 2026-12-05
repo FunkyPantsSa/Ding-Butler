@@ -23,7 +23,7 @@ func TestMediaProxyUsesInternalAddressAndServiceCredential(t *testing.T) {
 		io.WriteString(w, `{"configured":true}`)
 	}))
 	defer srv.Close()
-	h := &Handler{cfg: config.Config{MediaInternalBase: srv.URL, MediaPublicBase: "auto", MediaSignSecret: "service-secret"}}
+	h := &Handler{cfg: config.Config{MediaInternalBase: srv.URL, MediaPublicBase: "auto", MediaSignSecret: "service-secret", MediaServiceToken: "service-secret"}}
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/mi/creds", nil)
 	h.proxyMediaJSON(w, r, http.MethodGet, "/mi/creds")

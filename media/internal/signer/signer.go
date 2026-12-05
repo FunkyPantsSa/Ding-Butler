@@ -39,6 +39,9 @@ func (s *Signer) SignPath(relPath string, ttlSeconds int64) (string, int64) {
 
 // VerifyPath validates HMAC signature and expiry for /files/{relPath}.
 func (s *Signer) VerifyPath(relPath, expiresStr, sig string) bool {
+	if len(s.mediaSecret) == 0 {
+		return false
+	}
 	exp, err := strconv.ParseInt(expiresStr, 10, 64)
 	if err != nil || time.Now().UnixMilli() > exp {
 		return false
@@ -60,16 +63,29 @@ func (s *Signer) IssueLiveToken(streamID string, ttlSeconds int64) (string, int6
 
 // VerifyLiveToken checks a live token for streamID.
 func (s *Signer) VerifyLiveToken(streamID, token string) bool {
+	_, ok := s.LiveTokenExpiry(streamID, token)
+	return ok
+}
+
+// LiveTokenExpiry returns the authenticated expiry for bounding an open HTTP
+// stream as well as its initial handshake.
+func (s *Signer) LiveTokenExpiry(streamID, token string) (time.Time, bool) {
+	if len(s.liveSecret) == 0 || streamID == "" {
+		return time.Time{}, false
+	}
 	parts := strings.SplitN(token, ".", 2)
 	if len(parts) != 2 {
-		return false
+		return time.Time{}, false
 	}
 	exp, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil || time.Now().UnixMilli() > exp {
-		return false
+		return time.Time{}, false
 	}
 	expected := s.compute(s.liveSecret, fmt.Sprintf("live:%s:%d", streamID, exp))
-	return hmac.Equal([]byte(parts[1]), []byte(expected))
+	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(exp), true
 }
 
 func (s *Signer) compute(secret []byte, msg string) string {

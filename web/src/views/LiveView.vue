@@ -10,9 +10,6 @@
           </span>
         </div>
         <div class="row-gap">
-          <select v-model="store.activeStreamId" class="select">
-            <option v-for="s in store.streams" :key="s.id" :value="s.id">{{ s.name }}</option>
-          </select>
           <button class="btn" :disabled="snapshotBusy" @click="takeSnapshot">{{ snapshotBusy ? '抓拍中…' : '抓拍' }}</button>
           <button class="btn" @click="openEdit" v-if="active">编辑</button>
           <button class="btn btn-primary" @click="openAdd">+ 添加摄像头</button>
@@ -20,15 +17,21 @@
         </div>
       </div>
 
+      <div v-if="store.streams.length" class="camera-picker" role="group" aria-label="切换摄像头">
+        <button v-for="stream in store.streams" :key="stream.id" type="button" :class="['camera-choice', { selected: stream.id === store.activeStreamId }]" :aria-pressed="stream.id === store.activeStreamId" @click="selectStream(stream.id)">
+          <span>{{ stream.name }}</span><small>{{ stream.id }}</small>
+        </button>
+      </div>
+
       <div v-if="active?.calibration_stale" class="stale-banner">
         ⚠️ 检测到云台已转动，当前标定区域可能偏移，请前往 <RouterLink to="/calibration" style="text-decoration:underline">区域标定</RouterLink> 重新确认！
       </div>
 
-      <div class="video-box">
+      <div ref="videoBoxRef" class="video-box">
         <video
           v-if="mp4Src"
           v-show="videoReady"
-          :key="'v' + videoKey"
+          :key="`${active?.id}:video:${videoKey}`"
           ref="videoRef"
           :src="mp4Src"
           autoplay
@@ -38,10 +41,12 @@
           @loadedmetadata="onVideoLoaded"
           @loadeddata="onVideoLoaded"
           @playing="onVideoLoaded"
+          @ended="onVideoEnded"
           @error="onVideoError"
         />
         <img
           v-if="!videoReady && frameUrl"
+          :key="`${active?.id}:frame`"
           ref="frameRef"
           :src="frameUrl"
           alt="Live Stream"
@@ -49,14 +54,50 @@
           @load="onFrameLoaded"
           @error="onFrameError"
         />
-        <div v-if="!videoReady && (!frameUrl || !imgLoaded)" class="video-loading">
-          {{ frameUrl ? '画面连接中...' : '正在获取短期直播令牌...' }}
+        <div v-if="!videoReady && (!frameUrl || !imgLoaded)" class="video-loading" role="status">
+          {{ liveError || (active?.internal_rtsp_url.startsWith('mock://') ? '正在加载测试画面…' : '正在连接摄像头，等待真实画面…') }}
         </div>
-        <div v-if="(videoReady || imgLoaded) && boxes.length" class="det-overlay">
+        <div v-if="showDetectionBoxes && (videoReady || imgLoaded) && boxes.length" class="det-overlay" :style="overlayStyle">
           <div v-for="d in boxes" :key="d.event_id" class="det-box" :class="'det-' + d.type.toLowerCase()" :style="boxStyle(d)">
             <span class="det-label">{{ detLabel(d) }}</span>
           </div>
         </div>
+        <svg
+          v-if="showCalibrationRegions && (videoReady || imgLoaded) && visibleCalibrationZones.length"
+          class="zone-overlay"
+          :style="overlayStyle"
+          viewBox="0 0 1 1"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          <polygon
+            v-for="zone in visibleCalibrationZones"
+            :key="zone.id"
+            :points="zone.points.map((point) => point.join(',')).join(' ')"
+            :fill="zoneColor(zone.type, 0.18)"
+            :stroke="zoneColor(zone.type, 0.95)"
+            stroke-width="0.003"
+          />
+        </svg>
+        <div v-if="showCalibrationRegions && calibrationZones.length > 1 && (videoReady || imgLoaded)" class="zone-controls" aria-label="标定区域显隐">
+          <strong>显示区域</strong>
+          <label v-for="zone in calibrationZones" :key="zone.id" class="zone-toggle">
+            <input v-model="visibleCalibrationZoneIds[zone.id]" type="checkbox" />
+            <span :style="{ '--zone-color': zoneColor(zone.type, 1) }">{{ zone.name }}</span>
+          </label>
+        </div>
+      </div>
+      <div class="preview-controls">
+        <label class="box-toggle">
+          <input v-model="showDetectionBoxes" type="checkbox" />
+          显示检测框
+        </label>
+        <label class="box-toggle">
+          <input v-model="showCalibrationRegions" type="checkbox" />
+          显示标定区域
+        </label>
+        <span class="muted overlay-hint" role="status">{{ detectionOverlayHint }}</span>
+        <span v-if="showCalibrationRegions" class="muted overlay-hint" role="status">{{ calibrationOverlayHint }}</span>
       </div>
       <div v-if="snapshotError" class="snapshot-error" role="alert">{{ snapshotError }}</div>
       <div v-if="webrtcNote" class="muted" style="font-size:12px;margin-top:6px">{{ webrtcNote }}</div>
@@ -65,9 +106,9 @@
         <span>分析服务: <strong :class="telemetry.analyzer?.status === 'ok' ? 'ok-txt' : ''">{{ telemetry.analyzer?.status }}</strong></span>
         <span>分析状态: <strong :class="active?.analysis_active ? 'ok-txt' : 'stopped-txt'">{{ active?.analysis_active ? '运行中' : '已停止' }}</strong></span>
         <span>帧率: <strong>{{ telemetry.analyzer?.details?.decode_fps || '0' }} fps</strong></span>
-        <span>已处理帧: <strong>{{ telemetry.analyzer?.details?.frames_processed || '0' }}</strong></span>
-        <span>降级状态: <strong>{{ telemetry.analyzer?.details?.degraded === 'true' ? '姿态降级(缺ST-GCN)' : '完整模型' }}</strong></span>
-        <span>媒体模式: <strong>{{ telemetry.media?.details?.mode || 'mock' }}</strong></span>
+        <span>已处理帧（会话启动以来）: <strong>{{ telemetry.analyzer?.details?.frames_processed || '0' }}</strong></span>
+        <span>模型状态: <strong>{{ analyzerModelStatus }}</strong></span>
+        <span>媒体模式: <strong>{{ telemetry.media?.details?.mode || '未知' }}</strong></span>
       </div>
 
       <div class="card stream-info-card">
@@ -97,7 +138,7 @@
           <div class="info-item"><span>分析推理速度</span><strong>{{ analyzerInferenceFps }}</strong></div>
           <div class="info-item"><span>推理延迟 / 队列</span><strong>{{ analyzerLatency }}</strong></div>
           <div class="info-item"><span>分析帧已处理 / 丢弃</span><strong>{{ analyzerFrames }}</strong></div>
-          <div class="info-item"><span>分析输入分辨率</span><strong>{{ analyzerResolution }}</strong></div>
+          <div class="info-item"><span>原始尺寸 → 送分析尺寸</span><strong>{{ analyzerResolution }}</strong></div>
           <div class="info-item"><span>输入帧率 / 目标帧率</span><strong>{{ analyzerInputFps }}</strong></div>
           <div class="info-item"><span>输入编码 / 解码后端</span><strong>{{ analyzerInputFormat }}</strong></div>
         </div>
@@ -106,7 +147,7 @@
           <div class="advanced-grid">
             <div><span class="muted">媒体源</span><code>{{ sourceLabel }}</code></div>
             <div><span class="muted">readyState / networkState</span><code>{{ videoReadyState }} / {{ videoNetworkState }}</code></div>
-            <div><span class="muted">已处理帧 / 已发事件</span><code>{{ telemetry?.analyzer?.details?.frames_processed || '0' }} / {{ telemetry?.analyzer?.details?.events_emitted || '0' }}</code></div>
+            <div><span class="muted">会话启动以来处理帧 / 已发事件</span><code>{{ telemetry?.analyzer?.details?.frames_processed || '0' }} / {{ telemetry?.analyzer?.details?.events_emitted || '0' }}</code></div>
             <div><span class="muted">模型状态</span><code>{{ modelState }}</code></div>
             <div><span class="muted">媒体服务能力</span><code>{{ mediaCapabilities }}</code></div>
             <div><span class="muted">当前播放位置</span><code>{{ videoStats.currentTime ? `${videoStats.currentTime.toFixed(1)} 秒` : '—' }}</code></div>
@@ -240,7 +281,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, type AnalyzerRuntimeStatus, type AnalyzerSessionStatus, type StreamPreset } from '../api/client'
 import { useButlerStore } from '../stores/butler'
@@ -253,12 +294,16 @@ const imgLoaded = ref(false)
 const videoReady = ref(false)
 const videoKey = ref(0)
 const webrtcNote = ref('')
+const liveError = ref('')
 const snapPreview = ref('')
 const snapshotBusy = ref(false)
 const snapshotError = ref('')
 const webrtcActive = ref(false)
 const videoRef = ref<HTMLVideoElement | null>(null)
 const frameRef = ref<HTMLImageElement | null>(null)
+const videoBoxRef = ref<HTMLElement | null>(null)
+const previewSize = ref({ width: 0, height: 0 })
+let previewObserver: ResizeObserver | undefined
 const ptzMsg = ref('')
 const presets = ref<StreamPreset[]>([])
 const telemetry = ref<any>(null)
@@ -273,6 +318,13 @@ const miHint = ref('')
 const streamForm = ref({ id: '', name: '', internal_rtsp_url: '', mi_device_id: '', mode: 'home', enabled: true })
 const boxes = ref<any[]>([])
 const confidenceThreshold = ref(0.5)
+const showDetectionBoxes = ref(readDetectionBoxPreference())
+const showCalibrationRegions = ref(readCalibrationRegionPreference())
+const calibration = ref<any>(null)
+const calibrationZones = ref<any[]>([])
+const visibleCalibrationZoneIds = ref<Record<string, boolean>>({})
+const detectionError = ref('')
+const detectionFrameStatus = ref<'waiting' | 'fresh' | 'stale'>('waiting')
 let timer: number | undefined
 let telemetryTimer: number | undefined
 let detectionTimer: number | undefined
@@ -281,15 +333,73 @@ let frameBase = '' // frame_url without cache-buster；轮询时拼 &_t=
 let frameGeneration = 0
 let frameInFlight = false
 let frameController: AbortController | null = null
+let frameTimeout: number | undefined
 let frameObjectUrl = ''
+let tokenController: AbortController | null = null
+let tokenTimeout: number | undefined
+let tokenRetryTimer: number | undefined
+let videoLoadTimer: number | undefined
+let videoExpiryTimer: number | undefined
+let videoStreamId = ''
 let pc: RTCPeerConnection | null = null
 let lastStreamId = ''
 let refreshSequence = 0
 let detectionSequence = 0
+let detectionController: AbortController | null = null
+let detectionTimeout: number | undefined
+let detectionExpiryTimer: number | undefined
+let calibrationSequence = 0
+let calibrationController: AbortController | null = null
+let calibrationTimeout: number | undefined
 let presetSequence = 0
 let mounted = false
 
-const streamModeLabel = computed(() => (videoReady.value ? 'MP4 高清流' : '实时预览流'))
+const streamModeLabel = computed(() => (videoReady.value ? 'MP4 实时流' : '实时预览流'))
+const detectionOverlayHint = computed(() => {
+  if (!showDetectionBoxes.value) return '检测框已隐藏'
+  if (!active.value) return '选择摄像头后查看检测框'
+  if (detectionError.value) return detectionError.value
+  if (!active.value.analysis_active) return '开始分析后可显示检测框'
+  if (detectionFrameStatus.value === 'waiting') return '等待当前摄像头完成首帧分析…'
+  if (detectionFrameStatus.value === 'stale') return '分析结果已过期，等待新画面；已隐藏旧框'
+  const threshold = `${Math.round(confidenceThreshold.value * 100)}%`
+  return boxes.value.length ? `${boxes.value.length} 个目标 · 置信度 ≥ ${threshold}` : `当前分析帧暂无置信度达到 ${threshold} 的目标`
+})
+const visibleCalibrationZones = computed(() => calibrationZones.value.filter((zone) => visibleCalibrationZoneIds.value[zone.id] !== false))
+const calibrationOverlayHint = computed(() => {
+  if (!showCalibrationRegions.value) return '标定区域已隐藏'
+  if (!active.value) return '选择摄像头后查看标定区域'
+  if (!calibration.value) return '正在加载标定区域…'
+  if (!calibrationZones.value.length) return '当前摄像头暂无已保存的标定区域'
+  const visible = visibleCalibrationZones.value.length
+  return `${visible}/${calibrationZones.value.length} 个区域可见`
+})
+// Match object-fit: contain so boxes stay on the image when it has black bars.
+const overlayStyle = computed(() => {
+  const { width, height } = previewSize.value
+  const sourceWidth = videoStats.value.width
+  const sourceHeight = videoStats.value.height
+  const scale = sourceWidth > 0 && sourceHeight > 0 ? Math.min(width / sourceWidth, height / sourceHeight) : 0
+  const displayedWidth = sourceWidth * scale
+  const displayedHeight = sourceHeight * scale
+  return {
+    left: `${(width - displayedWidth) / 2}px`, top: `${(height - displayedHeight) / 2}px`,
+    width: `${displayedWidth}px`, height: `${displayedHeight}px`,
+  }
+})
+
+function readDetectionBoxPreference() {
+  try { return window.localStorage.getItem('ding-butler.live.show-detection-boxes') !== 'false' } catch { return true }
+}
+
+function readCalibrationRegionPreference() {
+  try { return window.localStorage.getItem('ding-butler.live.show-calibration-regions') !== 'false' } catch { return true }
+}
+
+function measurePreview() {
+  const element = videoBoxRef.value
+  if (element) previewSize.value = { width: element.clientWidth, height: element.clientHeight }
+}
 
 const modes = [
   { id: 'home', label: '🏠 在家照护' },
@@ -306,12 +416,70 @@ function closePC() {
   webrtcActive.value = false
 }
 
-function onVideoLoaded() {
-  if (videoRef.value && videoRef.value.videoWidth > 0) {
+function isCurrentVideo(event: Event) {
+  return mounted && !!mp4Src.value && videoStreamId === store.activeStreamId
+    && event.currentTarget === videoRef.value
+}
+
+function stopVideoPreview() {
+  if (videoLoadTimer !== undefined) window.clearTimeout(videoLoadTimer)
+  videoLoadTimer = undefined
+  if (videoExpiryTimer !== undefined) window.clearTimeout(videoExpiryTimer)
+  videoExpiryTimer = undefined
+  const video = videoRef.value
+  // Invalidate events before load() cancels the old request. Removing a video
+  // element alone can leave its live MP4 connection streaming in Firefox.
+  videoRef.value = null
+  videoStreamId = ''
+  mp4Src.value = ''
+  videoReady.value = false
+  videoKey.value++
+  if (video) {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+  }
+}
+
+function startVideoPreview(src: string, streamId: string, expiresAt: number) {
+  if (!src) return
+  videoStreamId = streamId
+  mp4Src.value = src
+  const key = videoKey.value
+  videoLoadTimer = window.setTimeout(() => {
+    videoLoadTimer = undefined
+    if (!mounted || key !== videoKey.value || streamId !== store.activeStreamId || videoReady.value) return
+    stopVideoPreview()
+    frameTick()
+    webrtcNote.value = '视频连接超时，已切换至实时帧预览。'
+  }, 8000)
+  if (Number.isFinite(expiresAt)) {
+    // The MP4 connection uses the token it opened with. Renewing frame URLs
+    // cannot extend that connection, so reconnect shortly before its deadline.
+    const expiryTimer = window.setTimeout(() => {
+      if (videoExpiryTimer !== expiryTimer) return
+      videoExpiryTimer = undefined
+      if (!mounted || key !== videoKey.value || streamId !== store.activeStreamId || mp4Src.value !== src) return
+      void reloadVideo()
+    }, Math.max(0, expiresAt - Date.now() - 1000))
+    videoExpiryTimer = expiryTimer
+  }
+}
+
+function onVideoLoaded(event: Event) {
+  if (!isCurrentVideo(event)) return
+  // Metadata only describes dimensions; it does not mean a frame can play.
+  if (videoRef.value && videoRef.value.readyState >= 2 && videoRef.value.videoWidth > 0) {
+    if (videoLoadTimer !== undefined) window.clearTimeout(videoLoadTimer)
+    videoLoadTimer = undefined
     videoReady.value = true
+    // JPEG is only a fallback: cancel its request and release its image once
+    // MP4 has a decoded frame, while retaining the URL for a later fallback.
+    stopFramePreview()
     webrtcNote.value = ''
     videoStats.value.width = videoRef.value.videoWidth
     videoStats.value.height = videoRef.value.videoHeight
+    measurePreview()
     lastVideoTime = null
     videoStallCount = 0
   }
@@ -355,17 +523,27 @@ function updateVideoStats() {
   previousQuality = { time: now, total }
 }
 
-function onVideoError() {
-  mp4Src.value = ''
-  videoReady.value = false
+function onVideoError(event: Event) {
+  if (!isCurrentVideo(event)) return
+  stopVideoPreview()
+  frameTick()
   webrtcNote.value = '浏览器暂不支持直接播放该视频编码（如 H.265），已自动切换至分析服务实时帧预览流。'
+}
+
+function onVideoEnded(event: Event) {
+  if (isCurrentVideo(event)) void reloadVideo()
 }
 
 // 单帧轮询：必须等当前 JPEG 完成后再发下一次请求。
 // 直接定时替换 <img src> 会取消尚未完成的请求，Firefox 会显示为
 // NS_BINDING_ABORTED；网络稍慢时会一直没有一帧能完成。
-function onFrameLoaded() {
-  imgLoaded.value = true
+function onFrameLoaded(event: Event) {
+  if (mounted && !videoReady.value && event.currentTarget === frameRef.value && frameRef.value?.src === frameUrl.value) {
+    imgLoaded.value = true
+    videoStats.value.width = frameRef.value.naturalWidth
+    videoStats.value.height = frameRef.value.naturalHeight
+    measurePreview()
+  }
 }
 
 function onFrameError() {
@@ -373,15 +551,24 @@ function onFrameError() {
 }
 
 function frameTick() {
-  if (!frameBase || frameInFlight || !mounted) return
+  if (!frameBase || frameInFlight || !mounted || videoReady.value) return
 
   const base = frameBase
+  const streamId = store.activeStreamId
   const generation = frameGeneration
   const separator = base.includes('?') ? '&' : '?'
   const src = `${base}${separator}_t=${Date.now()}`
   const controller = new AbortController()
   frameController = controller
   frameInFlight = true
+  const timeout = window.setTimeout(() => {
+    if (frameController !== controller) return
+    frameController = null
+    frameInFlight = false
+    frameTimeout = undefined
+    controller.abort()
+  }, 8000)
+  frameTimeout = timeout
 
   void fetch(src, { cache: 'no-store', signal: controller.signal })
     .then((response) => {
@@ -390,7 +577,8 @@ function frameTick() {
     })
     .then((blob) => {
       // A response for the previous camera must never replace the new camera's frame.
-      if (mounted && generation === frameGeneration && base === frameBase) {
+      if (mounted && !videoReady.value && !controller.signal.aborted && generation === frameGeneration
+        && base === frameBase && streamId === store.activeStreamId) {
         const nextUrl = URL.createObjectURL(blob)
         const previousUrl = frameObjectUrl
         frameObjectUrl = nextUrl
@@ -402,6 +590,8 @@ function frameTick() {
       // The next timer tick retries; aborted requests are expected on stream changes.
     })
     .finally(() => {
+      window.clearTimeout(timeout)
+      if (frameTimeout === timeout) frameTimeout = undefined
       if (frameController === controller) {
         frameController = null
         frameInFlight = false
@@ -409,19 +599,25 @@ function frameTick() {
     })
 }
 
-function resetFramePreview() {
+function stopFramePreview() {
   frameGeneration++
   frameInFlight = false
+  if (frameTimeout !== undefined) window.clearTimeout(frameTimeout)
+  frameTimeout = undefined
   if (frameController) {
     frameController.abort()
     frameController = null
   }
   const previousUrl = frameObjectUrl
   frameObjectUrl = ''
-  frameBase = ''
   frameUrl.value = ''
   imgLoaded.value = false
   if (previousUrl) void nextTick(() => URL.revokeObjectURL(previousUrl))
+}
+
+function resetFramePreview() {
+  stopFramePreview()
+  frameBase = ''
 }
 
 // video 停滞自恢复：mp4 直播流中断（如 go2rtc 重启）时视频会停在最后一帧，
@@ -460,7 +656,7 @@ const analyzerLatency = computed(() => {
 })
 const analyzerFrames = computed(() => analyzerSession.value ? `${analyzerSession.value.frames_processed} / ${analyzerSession.value.frames_dropped}` : '—')
 const analyzerResolution = computed(() => analyzerSession.value?.frame_width && analyzerSession.value.frame_height
-  ? `${analyzerSession.value.frame_width} × ${analyzerSession.value.frame_height}`
+  ? `${analyzerSession.value.frame_width} × ${analyzerSession.value.frame_height} → ${analyzerSession.value.analysis_width || analyzerSession.value.frame_width} × ${analyzerSession.value.analysis_height || analyzerSession.value.frame_height}`
   : '等待首帧')
 const analyzerInputFps = computed(() => analyzerSession.value
   ? `${analyzerSession.value.input_fps > 0 ? `${analyzerSession.value.input_fps.toFixed(2)} fps` : '未上报'} / ${analyzerSession.value.target_fps} fps`
@@ -488,11 +684,12 @@ const sourceLabel = computed(() => {
 const videoReadyState = computed(() => videoRef.value?.readyState ?? 0)
 const videoNetworkState = computed(() => videoRef.value?.networkState ?? 0)
 const modelState = computed(() => {
-  if (analyzerSession.value) return analyzerSession.value.degraded ? '降级模式（部分模型不可用）' : '完整模型'
+  if (analyzerSession.value) return analyzerSession.value.degraded ? '启用模型缺失' : '运行正常'
   const details = telemetry.value?.analyzer?.details || {}
-  if (details.degraded === 'true') return '降级模式（部分模型不可用）'
-  return details.degraded === 'false' ? '完整模型' : '未知'
+  if (details.degraded === 'true') return '启用模型缺失'
+  return details.degraded === 'false' ? '运行正常' : '未知'
 })
+const analyzerModelStatus = computed(() => modelState.value === '启用模型缺失' ? '降级运行' : modelState.value)
 const mediaCapabilities = computed(() => {
   const details = telemetry.value?.media?.details || {}
   return `go2rtc:${details.has_go2rtc === 'true' ? '有' : '无'} · ffmpeg:${details.has_ffmpeg === 'true' ? '有' : '无'}`
@@ -500,7 +697,7 @@ const mediaCapabilities = computed(() => {
 
 function checkVideoStall() {
   const v = videoRef.value
-  if (!v || !videoReady.value || v.paused || v.readyState < 2) return
+  if (!v || !videoReady.value) return
   const t = v.currentTime
   if (lastVideoTime !== null && Math.abs(t - lastVideoTime) < 0.05) {
     videoStallCount++
@@ -515,62 +712,110 @@ function checkVideoStall() {
 }
 
 async function reloadVideo() {
-  mp4Src.value = ''
-  videoReady.value = false
-  videoKey.value++
+  stopVideoPreview()
   if (!store.activeStreamId) return
   await refreshToken()
   lastVideoTime = null
   videoStallCount = 0
 }
 
+function cancelTokenRequest() {
+  if (tokenTimeout !== undefined) window.clearTimeout(tokenTimeout)
+  tokenTimeout = undefined
+  if (tokenRetryTimer !== undefined) window.clearTimeout(tokenRetryTimer)
+  tokenRetryTimer = undefined
+  tokenController?.abort()
+  tokenController = null
+}
+
+function retryToken(sequence: number, streamId: string) {
+  if (!mounted || sequence !== refreshSequence || store.activeStreamId !== streamId) return
+  liveError.value = '直播连接失败，正在重试…'
+  if (tokenRetryTimer !== undefined) return
+  tokenRetryTimer = window.setTimeout(() => {
+    tokenRetryTimer = undefined
+    if (mounted && sequence === refreshSequence && store.activeStreamId === streamId) void refreshToken()
+  }, 2000)
+}
+
 async function refreshToken() {
   const streamId = store.activeStreamId
   if (!mounted) return
+  const sequence = ++refreshSequence
+  cancelTokenRequest()
   if (!streamId) {
-    refreshSequence++
     lastStreamId = ''
-    mp4Src.value = ''
-    videoReady.value = false
+    stopVideoPreview()
     boxes.value = []
+    cancelDetectionRequest()
+    cancelCalibrationRequest()
+    calibration.value = null
+    calibrationZones.value = []
+    visibleCalibrationZoneIds.value = {}
     presets.value = []
+    liveError.value = ''
     resetFramePreview()
     return
   }
-  const sequence = ++refreshSequence
   const switched = lastStreamId !== streamId
   lastStreamId = streamId
   if (switched) {
     videoStats.value = { width: 0, height: 0, fps: 0, dropped: 0, total: 0, bufferAhead: 0, bitrateKbps: 0, currentTime: 0 }
     previousQuality = { time: 0, total: 0 }
     webrtcNote.value = ''
-    imgLoaded.value = false
-    videoReady.value = false
-    mp4Src.value = ''
+    liveError.value = ''
+    stopVideoPreview()
     boxes.value = []
+    cancelDetectionRequest()
+    cancelCalibrationRequest()
+    calibration.value = null
+    calibrationZones.value = []
+    visibleCalibrationZoneIds.value = {}
     resetFramePreview()
     lastVideoTime = null
     videoStallCount = 0
-    videoKey.value++
     loadPresets()
     loadDetections()
+    if (showCalibrationRegions.value) void loadCalibration()
   }
   closePC()
+  // Detach the preceding media elements before mounting another camera's source.
+  await nextTick()
+  if (!mounted || sequence !== refreshSequence || store.activeStreamId !== streamId) return
+  const controller = new AbortController()
+  tokenController = controller
+  const timeout = window.setTimeout(() => {
+    if (tokenController !== controller) return
+    tokenTimeout = undefined
+    controller.abort()
+    retryToken(sequence, streamId)
+  }, 8000)
+  tokenTimeout = timeout
   try {
-    const res = await api.getLiveToken(streamId)
+    const res = await api.getLiveToken(streamId, controller.signal)
     // A slower token response from an earlier selection is stale.
-    if (!mounted || sequence !== refreshSequence || store.activeStreamId !== streamId) return
+    if (!mounted || controller.signal.aborted || sequence !== refreshSequence || store.activeStreamId !== streamId) return
+    liveError.value = ''
     frameBase = res.frame_url
     frameTick()
     const stream = store.streams.find((item) => item.id === streamId)
     if (stream && !stream.internal_rtsp_url.startsWith('mock://')) {
       if (switched || !mp4Src.value) {
-        mp4Src.value = res.mp4_url
+        startVideoPreview(res.mp4_url, streamId, res.expires_at)
       }
     }
   } catch {
-    if (sequence === refreshSequence && store.activeStreamId === streamId) resetFramePreview()
+    retryToken(sequence, streamId)
+  } finally {
+    window.clearTimeout(timeout)
+    if (tokenTimeout === timeout) tokenTimeout = undefined
+    if (tokenController === controller) tokenController = null
   }
+}
+
+function selectStream(streamId: string) {
+  if (streamId === store.activeStreamId || !store.streams.some(stream => stream.id === streamId)) return
+  store.activeStreamId = streamId
 }
 
 async function takeSnapshot() {
@@ -620,6 +865,19 @@ async function saveStream() {
   await refreshToken()
 }
 
+async function onStreamSourceChanged() {
+  const stream = store.activeStreamId
+  try {
+    await store.loadStreams()
+    if (!mounted || store.activeStreamId !== stream) return
+    lastStreamId = ''
+    await refreshToken()
+    await loadTelemetry()
+  } catch {
+    if (mounted && store.activeStreamId === stream) liveError.value = '清晰度配置更新后刷新失败，请重新连接摄像头。'
+  }
+}
+
 async function switchMode(mode: string) {
   if (!active.value) return
   await api.setMode(active.value.id, mode)
@@ -663,32 +921,182 @@ async function toggleAnalysis(enabled: boolean) {
 
 async function loadDetections() {
   const stream = active.value?.id
-  const sequence = ++detectionSequence
-  if (!active.value || !active.value.analysis_active) {
+  if (!showDetectionBoxes.value || !stream) {
+    cancelDetectionRequest()
     boxes.value = []
+    detectionError.value = ''
     return
   }
+  if (detectionController) return
+  const sequence = ++detectionSequence
+  const controller = new AbortController()
+  detectionController = controller
+  detectionTimeout = window.setTimeout(() => controller.abort(), 5000)
   try {
-    const res = await api.getDetections(stream!, '', 5000, 10)
-    if (!mounted || sequence !== detectionSequence || active.value?.id !== stream) return
+    const res = await api.getLiveDetections(stream, controller.signal)
+    if (!mounted || sequence !== detectionSequence || active.value?.id !== stream || !showDetectionBoxes.value) return
+    if (res.stream_id !== stream) throw new Error('检测结果与当前摄像头不匹配')
+    detectionError.value = ''
+    if (active.value) active.value.analysis_active = res.analysis_active
     const threshold = Number(res.confidence_threshold)
     if (Number.isFinite(threshold) && threshold >= 0 && threshold <= 1) {
       confidenceThreshold.value = threshold
     }
-    boxes.value = (res.detections || []).filter((d) =>
-      d.bbox && (d.type === 'PET' || d.type === 'PERSON') && Number(d.confidence) >= confidenceThreshold.value,
-    )
+    if (detectionExpiryTimer !== undefined) window.clearTimeout(detectionExpiryTimer)
+    detectionExpiryTimer = undefined
+    const age = res.frame_age_ms
+    detectionFrameStatus.value = age === null || !Number.isFinite(age) ? 'waiting' : age < 0 || age >= 3000 ? 'stale' : 'fresh'
+    boxes.value = !res.analysis_active || age === null || !Number.isFinite(age) || age < 0 || age >= 3000 ? [] : selectDetectionBoxes(res.detections || [])
+    if (boxes.value.length) {
+      const expiryTimer = window.setTimeout(() => {
+        if (detectionExpiryTimer !== expiryTimer) return
+        detectionExpiryTimer = undefined
+        boxes.value = []
+        detectionFrameStatus.value = 'stale'
+      }, Math.max(0, 3000 - Number(age)))
+      detectionExpiryTimer = expiryTimer
+    }
   } catch {
-    if (sequence === detectionSequence && active.value?.id === stream) boxes.value = []
+    if (mounted && sequence === detectionSequence && active.value?.id === stream) {
+      boxes.value = []
+      detectionError.value = '检测结果暂不可用，正在重试…'
+    }
+  } finally {
+    if (detectionController === controller) {
+      if (detectionTimeout !== undefined) window.clearTimeout(detectionTimeout)
+      detectionTimeout = undefined
+      detectionController = null
+    }
   }
 }
 
+const calibrationZoneTypes = ['rest_zones', 'danger_zones', 'cat_zones', 'bathroom_zones', 'bedroom_zones', 'entry_zones']
+const calibrationZoneLabels: Record<string, string> = {
+  rest_zones: '休息区',
+  danger_zones: '危险区',
+  cat_zones: '宠物禁区',
+  bathroom_zones: '卫生间',
+  bedroom_zones: '卧室',
+  entry_zones: '大门',
+}
+
+function zoneColor(type: string, alpha: number) {
+  if (type === 'danger_zones') return `rgba(239, 68, 68, ${alpha})`
+  if (type === 'cat_zones') return `rgba(245, 158, 11, ${alpha})`
+  if (type === 'bathroom_zones') return `rgba(168, 85, 247, ${alpha})`
+  if (type === 'bedroom_zones') return `rgba(56, 189, 248, ${alpha})`
+  if (type === 'entry_zones') return `rgba(236, 72, 153, ${alpha})`
+  return `rgba(34, 197, 94, ${alpha})`
+}
+
+function normalizeCalibrationZones(value: any) {
+  const zones: any[] = []
+  const types = [...calibrationZoneTypes, ...Object.keys(value?.polygons || {}).filter((key: string) => !calibrationZoneTypes.includes(key))]
+  for (const type of types) {
+    const source = Array.isArray(value?.polygons?.[type]) ? value.polygons[type] : []
+    source.forEach((zone: any, index: number) => {
+      const points = Array.isArray(zone?.points)
+        ? zone.points
+          .filter((point: any) => Array.isArray(point) && point.length >= 2)
+          .map((point: any) => [Number(point[0]), Number(point[1])])
+          .filter((point: number[]) => point.every((item) => Number.isFinite(item) && item >= 0 && item <= 1))
+        : []
+      if (points.length < 3) return
+      zones.push({
+        id: `${type}:${index}`,
+        type,
+        name: String(zone?.name || `${calibrationZoneLabels[type] || type} ${index + 1}`),
+        points,
+      })
+    })
+  }
+  return zones
+}
+
+async function loadCalibration() {
+  const stream = active.value?.id
+  if (!showCalibrationRegions.value || !stream) {
+    cancelCalibrationRequest()
+    calibration.value = null
+    calibrationZones.value = []
+    visibleCalibrationZoneIds.value = {}
+    return
+  }
+  const sequence = ++calibrationSequence
+  calibrationController?.abort()
+  const controller = new AbortController()
+  calibrationController = controller
+  if (calibrationTimeout !== undefined) window.clearTimeout(calibrationTimeout)
+  calibrationTimeout = window.setTimeout(() => controller.abort(), 5000)
+  try {
+    const result = await api.getCalibration(stream, controller.signal)
+    if (!mounted || controller.signal.aborted || sequence !== calibrationSequence || active.value?.id !== stream || !showCalibrationRegions.value) return
+    calibration.value = result
+    const zones = normalizeCalibrationZones(result)
+    calibrationZones.value = zones
+    visibleCalibrationZoneIds.value = Object.fromEntries(zones.map((zone) => [zone.id, true]))
+    const width = Number(result?.resolution_w)
+    const height = Number(result?.resolution_h)
+    if (width > 0 && height > 0 && (!videoStats.value.width || !videoStats.value.height)) {
+      videoStats.value.width = width
+      videoStats.value.height = height
+    }
+  } catch {
+    if (mounted && sequence === calibrationSequence && active.value?.id === stream) {
+      calibration.value = null
+      calibrationZones.value = []
+      visibleCalibrationZoneIds.value = {}
+    }
+  } finally {
+    if (calibrationController === controller) {
+      if (calibrationTimeout !== undefined) window.clearTimeout(calibrationTimeout)
+      calibrationTimeout = undefined
+      calibrationController = null
+    }
+  }
+}
+
+function cancelCalibrationRequest() {
+  calibrationSequence++
+  calibrationController?.abort()
+  calibrationController = null
+  if (calibrationTimeout !== undefined) window.clearTimeout(calibrationTimeout)
+  calibrationTimeout = undefined
+}
+
+function cancelDetectionRequest() {
+  detectionSequence++
+  detectionController?.abort()
+  detectionController = null
+  if (detectionTimeout !== undefined) window.clearTimeout(detectionTimeout)
+  if (detectionExpiryTimer !== undefined) window.clearTimeout(detectionExpiryTimer)
+  detectionTimeout = undefined
+  detectionExpiryTimer = undefined
+  detectionError.value = ''
+  detectionFrameStatus.value = 'waiting'
+}
+
+function selectDetectionBoxes(detections: any[]) {
+  const tracks = new Set<string>()
+  return [...detections].sort((a, b) => Number(b.wall_time_ms || 0) - Number(a.wall_time_ms || 0)).filter((d) => {
+    const box = d.bbox
+    if (!box || !['PERSON', 'PET', 'FIRE', 'SMOKE'].includes(d.type) || !Number.isFinite(Number(d.confidence)) || Number(d.confidence) < confidenceThreshold.value || Number(d.confidence) > 1) return false
+    if (![box.x, box.y, box.w, box.h].every(Number.isFinite) || box.w <= 0 || box.h <= 0 || box.x >= 1 || box.y >= 1 || box.x + box.w <= 0 || box.y + box.h <= 0) return false
+    const key = d.track_id ? `${d.type}:${d.track_id}` : d.event_id
+    if (tracks.has(key)) return false
+    tracks.add(key)
+    return true
+  })
+}
+
 function boxStyle(d: any) {
+  const left = Math.max(0, d.bbox.x)
+  const top = Math.max(0, d.bbox.y)
   return {
-    left: pct(d.bbox.x),
-    top: pct(d.bbox.y),
-    width: pct(d.bbox.w),
-    height: pct(d.bbox.h),
+    left: pct(left),
+    top: pct(top),
+    width: pct(Math.min(1, d.bbox.x + d.bbox.w) - left),
+    height: pct(Math.min(1, d.bbox.y + d.bbox.h) - top),
   }
 }
 
@@ -697,7 +1105,8 @@ function pct(v: number) {
 }
 
 function detLabel(d: any) {
-  return (d.type === 'PET' ? '宠物' : '人员') + ' ' + Math.round((d.confidence || 0) * 100) + '%'
+  const names: Record<string, string> = { PERSON: '人员', PET: '宠物', FIRE: '火焰', SMOKE: '烟雾' }
+  return (names[d.type] || d.type) + ' ' + Math.round((d.confidence || 0) * 100) + '%'
 }
 
 async function scanLAN() {
@@ -740,7 +1149,7 @@ async function pickMiDevice(d: any) {
   streamForm.value.id = `mi_${d.did}`
   streamForm.value.name = d.name || d.model
   streamForm.value.mi_device_id = d.did
-  streamForm.value.internal_rtsp_url = `xiaomi://${uid}:cn@${d.localip}?did=${d.did}&model=${d.model}&subtype=2`
+  streamForm.value.internal_rtsp_url = `xiaomi://${uid}:cn@${d.localip}?did=${d.did}&model=${d.model}`
 }
 
 async function removeStream() {
@@ -758,9 +1167,14 @@ async function loadTelemetry() {
 
 onMounted(async () => {
   mounted = true
+  measurePreview()
+  if (typeof ResizeObserver !== 'undefined' && videoBoxRef.value) {
+    previewObserver = new ResizeObserver(measurePreview)
+    previewObserver.observe(videoBoxRef.value)
+  }
   timer = window.setInterval(refreshToken, 45000)
   telemetryTimer = window.setInterval(loadTelemetry, 5000)
-  detectionTimer = window.setInterval(loadDetections, 1200)
+  detectionTimer = window.setInterval(loadDetections, 500)
   frameTimer = window.setInterval(frameTick, 900)
   stallTimer = window.setInterval(checkVideoStall, 2000)
   metricsTimer = window.setInterval(updateVideoStats, 1000)
@@ -772,11 +1186,33 @@ onMounted(async () => {
   loadDetections()
 })
 
-watch(() => store.activeStreamId, () => { void refreshToken() })
+watch(() => store.activeStreamId, () => { void refreshToken() }, { flush: 'sync' })
+watch(showDetectionBoxes, (visible) => {
+  try { window.localStorage.setItem('ding-butler.live.show-detection-boxes', String(visible)) } catch { /* Storage may be disabled. */ }
+  cancelDetectionRequest()
+  boxes.value = []
+  detectionError.value = ''
+  if (visible) void loadDetections()
+})
+watch(showCalibrationRegions, (visible) => {
+  try { window.localStorage.setItem('ding-butler.live.show-calibration-regions', String(visible)) } catch { /* Storage may be disabled. */ }
+  if (!visible) {
+    cancelCalibrationRequest()
+  } else if (!calibration.value) {
+    void loadCalibration()
+  }
+})
+
+// Vue clears template refs before onUnmounted; release media while it still exists.
+onBeforeUnmount(stopVideoPreview)
 
 onUnmounted(() => {
   mounted = false
+  previewObserver?.disconnect()
   refreshSequence++
+  cancelDetectionRequest()
+  cancelCalibrationRequest()
+  cancelTokenRequest()
   if (timer) clearInterval(timer)
   if (telemetryTimer) clearInterval(telemetryTimer)
   if (detectionTimer) clearInterval(detectionTimer)
@@ -798,6 +1234,11 @@ onUnmounted(() => {
   background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; width: 100%; min-width: 0; max-width: 100%;
 }
 .header-row .select { width: auto; max-width: min(240px, 100%); }
+.camera-picker { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 12px; }
+.camera-choice { display: grid; gap: 2px; flex: 0 0 auto; padding: 8px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); cursor: pointer; text-align: left; }
+.camera-choice small { color: var(--muted); font-size: 11px; }
+.camera-choice.selected { border-color: var(--accent); background: var(--panel-alt); }
+.camera-choice.selected > span { color: var(--accent); }
 .video-box {
   position: relative; background: #020617; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9;
   display: flex; align-items: center; justify-content: center; border: 1px solid var(--border);
@@ -805,11 +1246,28 @@ onUnmounted(() => {
 .video-img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .snapshot-error { margin-top: 8px; color: var(--danger); font-size: 13px; }
 .video-loading { position: absolute; color: var(--muted); font-size: 13px; padding: 12px; text-align: center; }
-.det-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+.preview-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; font-size: 13px; }
+.box-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; flex-shrink: 0; }
+.box-toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
+.overlay-hint { font-size: 12px; }
+.det-overlay { position: absolute; pointer-events: none; z-index: 5; }
+.zone-overlay { position: absolute; pointer-events: none; z-index: 4; overflow: visible; }
+.zone-controls {
+  position: absolute; right: 10px; bottom: 10px; z-index: 8; display: flex; flex-direction: column; gap: 5px;
+  max-width: min(240px, calc(100% - 20px)); padding: 8px 10px; border: 1px solid rgba(255,255,255,.2);
+  border-radius: 8px; background: rgba(2, 6, 23, .82); color: #fff; font-size: 12px; backdrop-filter: blur(4px);
+  max-height: 50%; overflow-y: auto; pointer-events: auto; box-shadow: 0 4px 16px rgba(0,0,0,.24);
+}
+.zone-toggle { display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }
+.zone-toggle input { width: 14px; height: 14px; flex: 0 0 auto; accent-color: var(--zone-color, var(--accent)); }
+.zone-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zone-toggle span::before { content: ''; display: inline-block; width: 7px; height: 7px; margin: 0 5px 1px 0; border-radius: 50%; background: var(--zone-color, var(--accent)); }
 .det-box { position: absolute; border: 2px solid; border-radius: 4px; box-sizing: border-box; }
 .det-box.det-pet { border-color: #f59e0b; }
 .det-box.det-person { border-color: #38bdf8; }
-.det-label { position: absolute; top: -20px; left: -2px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+.det-box.det-fire { border-color: #ef4444; }
+.det-box.det-smoke { border-color: #c4b5fd; }
+.det-label { position: absolute; top: 0; left: 0; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 2px; white-space: nowrap; }
 .telemetry-bar {
   display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; padding: 8px 12px;
   background: var(--panel-alt); border-radius: 8px; font-size: 12px; color: var(--muted);

@@ -157,13 +157,10 @@ func (s *S3Storage) Put(relPath string, data []byte) error {
 	return err
 }
 
-// SignURL presigns a GET URL for archived images, base maps and clips,
-// including legacy paths stored in the database. Paths under "segments/"
-// are not managed by S3 (they stay on local disk), so ok=false for them.
+// SignURL presigns a GET URL for archived media, including uploaded recordings.
+// The caller must check its upload ledger before signing a recording path:
+// an older local-only segment may not exist in the object store.
 func (s *S3Storage) SignURL(relPath string, ttlSec int64) (string, int64, bool) {
-	if strings.HasPrefix(relPath, "segments/") {
-		return "", 0, false
-	}
 	if ttlSec <= 0 {
 		ttlSec = 300
 	}

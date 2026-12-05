@@ -78,7 +78,7 @@ func TestDatabaseCleanupPreviewAndProtectedHistory(t *testing.T) {
 	adminExec(t, s, `UPDATE calibrations SET snapshot_ref = 'linked-calibration'`)
 	adminExec(t, s, `INSERT INTO segments (segment_id,stream_id,path,start_pts,end_pts,start_wall_ms,end_wall_ms,created_at) VALUES ('seg','cam1','active.mp4',1,2,?, ?,?)`, old, old+1, old)
 
-	request := CleanupRequest{Scope: "history", RetainDays: 7}
+	request := CleanupRequest{Scope: "history", RetainHours: 168}
 	preview, err := s.PreviewDatabaseCleanup(ctx, request)
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestDatabaseCleanupPreviewAndProtectedHistory(t *testing.T) {
 func TestDatabaseCleanupUsesFixedPreviewBoundaryAndConfirmation(t *testing.T) {
 	s := openTestStore(t, ":memory:")
 	ctx := context.Background()
-	preview, err := s.PreviewDatabaseCleanup(ctx, CleanupRequest{Scope: "detections", RetainDays: 7})
+	preview, err := s.PreviewDatabaseCleanup(ctx, CleanupRequest{Scope: "detections", RetainHours: 168})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,20 +129,37 @@ func TestDatabaseCleanupUsesFixedPreviewBoundaryAndConfirmation(t *testing.T) {
 		}
 	}
 	for _, request := range []CleanupRequest{
-		{Scope: "detections", RetainDays: 7, BeforeMS: preview.BeforeMS},
-		{Scope: "detections", RetainDays: 7, BeforeMS: time.Now().UnixMilli(), Confirm: true},
-		{Scope: "detections", RetainDays: 7, BeforeMS: preview.BeforeMS - (16 * time.Minute).Milliseconds(), Confirm: true},
-		{Scope: "all", RetainDays: 7, BeforeMS: preview.BeforeMS, Confirm: true},
-		{Scope: "history", RetainDays: 0, BeforeMS: preview.BeforeMS, Confirm: true},
-		{Scope: "history", RetainDays: 3651, BeforeMS: preview.BeforeMS, Confirm: true},
+		{Scope: "detections", RetainHours: 168, BeforeMS: preview.BeforeMS},
+		{Scope: "detections", RetainHours: 168, BeforeMS: time.Now().UnixMilli(), Confirm: true},
+		{Scope: "detections", RetainHours: 168, BeforeMS: preview.BeforeMS - (16 * time.Minute).Milliseconds(), Confirm: true},
+		{Scope: "all", RetainHours: 168, BeforeMS: preview.BeforeMS, Confirm: true},
+		{Scope: "history", RetainHours: 0, BeforeMS: preview.BeforeMS, Confirm: true},
+		{Scope: "history", RetainHours: 87601, BeforeMS: preview.BeforeMS, Confirm: true},
 	} {
 		if _, err := s.CleanupDatabase(ctx, request); !errors.Is(err, ErrCleanupRequest) {
 			t.Fatalf("invalid request accepted: %+v: %v", request, err)
 		}
 	}
-	deleted, err := s.CleanupDatabase(ctx, CleanupRequest{Scope: "detections", RetainDays: 7, BeforeMS: preview.BeforeMS, Confirm: true})
+	deleted, err := s.CleanupDatabase(ctx, CleanupRequest{Scope: "detections", RetainHours: 168, BeforeMS: preview.BeforeMS, Confirm: true})
 	if err != nil || deleted["detection_events"] != 1 || adminCount(t, s, "detection_events") != 2 {
 		t.Fatalf("cutoff was moved: deleted=%v err=%v", deleted, err)
+	}
+}
+
+func TestDatabaseCleanupSupportsOneHourRetention(t *testing.T) {
+	s := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	started := time.Now()
+	preview, err := s.PreviewDatabaseCleanup(ctx, CleanupRequest{Scope: "detections", RetainHours: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.UnixMilli(preview.BeforeMS)
+	if cutoff.Before(started.Add(-time.Hour-time.Second)) || cutoff.After(time.Now().Add(-time.Hour+time.Second)) {
+		t.Fatalf("one-hour cleanup cutoff = %s, expected about one hour ago", cutoff)
+	}
+	if preview.RetainHours != 1 {
+		t.Fatalf("preview returned %d retention hours, want 1", preview.RetainHours)
 	}
 }
 
@@ -153,11 +170,11 @@ func TestDatabaseCleanupRollbackIsAtomic(t *testing.T) {
 	adminEvent(t, s, "acked", "acked", old)
 	adminOutbox(t, s, "sent", "acked", "sent", old)
 	adminExec(t, s, `CREATE TRIGGER protect_events BEFORE DELETE ON business_events BEGIN SELECT RAISE(ABORT, 'test failure'); END`)
-	preview, err := s.PreviewDatabaseCleanup(ctx, CleanupRequest{Scope: "history", RetainDays: 7})
+	preview, err := s.PreviewDatabaseCleanup(ctx, CleanupRequest{Scope: "history", RetainHours: 168})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CleanupDatabase(ctx, CleanupRequest{Scope: "history", RetainDays: 7, BeforeMS: preview.BeforeMS, Confirm: true}); err == nil {
+	if _, err := s.CleanupDatabase(ctx, CleanupRequest{Scope: "history", RetainHours: 168, BeforeMS: preview.BeforeMS, Confirm: true}); err == nil {
 		t.Fatal("forced delete failure was ignored")
 	}
 	if adminCount(t, s, "notification_outbox") != 1 || adminCount(t, s, "business_events") != 1 {
@@ -234,4 +251,72 @@ func TestAutomaticRetentionKeepsAlertsAndRetryableWork(t *testing.T) {
 func jsonInt(value int) string {
 	raw, _ := json.Marshal(value)
 	return string(raw)
+}
+
+func TestDatabaseCleanupKeepsPromotedAndLegacyCalibrationReferences(t *testing.T) {
+	for _, automatic := range []bool{false, true} {
+		for _, referenceForm := range []string{"id", "url", "path", "kind", "segment"} {
+			for _, attached := range []bool{false, true} {
+				name := referenceForm + "/automatic=" + jsonBool(automatic) + "/event=" + jsonBool(attached)
+				t.Run(name, func(t *testing.T) {
+					s := openTestStore(t, ":memory:")
+					ctx := context.Background()
+					old := time.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+					ref := MediaRef{RefID: "protected", StreamID: "cam1", Kind: "snapshot", Path: "images/snapshots/cam1/snap_base.jpg", ExpiresAt: old, CreatedAt: old}
+					if attached {
+						adminEvent(t, s, "calibration-source", "acked", old)
+						ref.BusinessEventID = "calibration-source"
+					}
+					if referenceForm == "kind" {
+						ref.Kind = "calibration"
+					}
+					if err := s.InsertMediaRef(ctx, ref); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.InsertMediaRef(ctx, MediaRef{RefID: "expired", StreamID: "cam1", Kind: "snapshot", Path: "images/snapshots/cam1/snap_unused.jpg", ExpiresAt: old, CreatedAt: old}); err != nil {
+						t.Fatal(err)
+					}
+					switch referenceForm {
+					case "id":
+						adminExec(t, s, `UPDATE calibrations SET snapshot_ref = ?`, ref.RefID)
+					case "url":
+						adminExec(t, s, `UPDATE calibrations SET snapshot_ref = ?`, "/api/media/"+ref.RefID)
+					case "path":
+						adminExec(t, s, `UPDATE calibrations SET snapshot_ref = ?`, ref.Path)
+					case "segment":
+						adminExec(t, s, `INSERT INTO segments (segment_id,stream_id,path,start_pts,end_pts,start_wall_ms,end_wall_ms,created_at) VALUES ('seg','cam1',?,1,2,?,?,?)`, ref.Path, old, old+1, old)
+					}
+					var deleted map[string]int64
+					var err error
+					if automatic {
+						deleted, err = s.PurgeRetentionData(ctx, time.Now().Add(-7*24*time.Hour).UnixMilli())
+					} else {
+						preview, previewErr := s.PreviewDatabaseCleanup(ctx, CleanupRequest{Scope: "history", RetainHours: 168})
+						if previewErr != nil || preview.Counts["media_refs"] != 1 || preview.Counts["business_events"] != 0 {
+							t.Fatalf("protected media appeared in preview: %+v %v", preview, previewErr)
+						}
+						deleted, err = s.CleanupDatabase(ctx, CleanupRequest{Scope: "history", RetainHours: 168, BeforeMS: preview.BeforeMS, Confirm: true})
+					}
+					if err != nil || deleted["media_refs"] != 1 {
+						t.Fatalf("cleanup=%v err=%v", deleted, err)
+					}
+					if _, err := s.GetMediaRef(ctx, ref.RefID); err != nil {
+						t.Fatalf("protected calibration/recording reference was removed: %v", err)
+					}
+					if attached {
+						if _, err := s.GetBusinessEvent(ctx, ref.BusinessEventID); err != nil {
+							t.Fatalf("owning event was removed: %v", err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func jsonBool(value bool) string {
+	if value {
+		return "true"
+	}
+	return "false"
 }

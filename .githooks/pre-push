@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+# Git supplies one record per updated ref. A deletion sends no local objects.
+while read -r local_ref local_oid remote_ref remote_oid; do
+    case "$local_oid" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+    case "$remote_oid" in
+        *[!0]*) revision="$remote_oid..$local_oid" ;;
+        *) revision="$local_oid" ;;
+    esac
+    # Scan every outgoing commit tree, including secrets deleted before HEAD.
+    python3 "$root/scripts/check_release.py" --root "$root" --history "$revision"
+done

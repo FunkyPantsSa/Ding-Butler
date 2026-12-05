@@ -77,7 +77,7 @@ func (h *Handler) proxyAnalyzerModels(w http.ResponseWriter, r *http.Request, pa
 	if r.Method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := analyzerModelHTTPClient.Do(req)
+	resp, err := doServiceRequest(analyzerModelHTTPClient, req, "analyzer")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "analyzer unavailable; check BFF_ANALYZER_HTTP and analyzer service"})
 		return

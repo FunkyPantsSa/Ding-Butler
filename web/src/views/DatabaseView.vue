@@ -17,6 +17,7 @@
         <h3>数据为什么会增长？</h3>
         <p>分析器会持续写入原始检测结果，同一摄像头每秒可能产生多条记录；告警、通知投递记录、抓拍与录像索引也会逐步累积。图片和视频存放在媒体目录或对象存储中。</p>
         <p class="muted">自动清理使用设置中的 {{ overview.retain_days }} 天保留期。下方手动清理只删除数据库记录，不删除图片、视频或对象存储文件。删除告警媒体引用后，相关历史媒体将无法从页面访问。</p>
+        <p class="muted">回收 RustFS / S3 或本地媒体空间：先清理下方“原始检测与已完成历史”，再前往 <RouterLink to="/storage">对象存储与媒体清理</RouterLink> 预览并删除已解除引用的过期文件。<RouterLink to="/playback">录像分段清理</RouterLink> 在录像回放页单独操作。</p>
         <ul v-if="overview.notes?.length" class="muted"><li v-for="note in overview.notes" :key="note">{{ note }}</li></ul>
         <details>
           <summary>切换 SQLite / PostgreSQL</summary>
@@ -66,16 +67,19 @@ PostgreSQL：BFF_DB_DRIVER=postgres / MEDIA_DB_DRIVER=postgres
     <section v-if="overview" class="card cleanup">
       <h3>清理历史数据</h3>
       <p class="muted">先预览影响范围，再确认删除。摄像头配置、区域标定、预置位和系统设置会保留。</p>
+      <p class="muted">保留小时按当前时间向前计算；最小支持 1 小时。只匹配所选范围、截止时间之前且允许清理的记录。</p>
       <fieldset :disabled="cleaning"><legend>选择清理范围</legend>
         <label class="scope-option"><input v-model="cleanupScope" type="radio" value="detections" /><span><strong>仅原始检测记录</strong><small class="muted">清理过期的逐帧检测数据；保留告警事件。旧录像的检测叠加信息会减少。</small></span></label>
         <label class="scope-option"><input v-model="cleanupScope" type="radio" value="history" /><span><strong>原始检测与已完成历史</strong><small class="muted">同时清理已确认或标记误报的旧告警及关联记录、旧已发送通知和已过期临时媒体引用。未处理告警、通知待发送或失败、待生成片段的事件会保留。</small></span></label>
-        <div class="retention-row"><label for="retain-days">保留最近</label><input id="retain-days" v-model.number="retainDays" type="number" min="1" max="3650" step="1" class="input days-input" /><span>天的数据</span><button class="btn" :disabled="!validRetention || previewLoading" @click="previewCleanup">{{ previewLoading ? '计算中…' : '预览清理范围' }}</button></div>
+        <div class="retention-row"><label for="retain-hours">保留最近</label><input id="retain-hours" v-model.number="retainHours" type="number" min="1" max="87600" step="1" class="input hours-input" /><span>小时的数据</span><button class="btn" :disabled="!validRetention || previewLoading" @click="previewCleanup">{{ previewLoading ? '计算中…' : '预览清理范围' }}</button></div>
       </fieldset>
-      <p v-if="!validRetention" class="error">保留天数须为 1–3650 的整数。</p>
+      <p v-if="!validRetention" class="error">保留小时须为 1–87600 的整数。</p>
       <p v-if="cleanupError" class="error" role="alert">{{ cleanupError }}</p>
       <p v-if="cleanupMessage" class="success" role="status">{{ cleanupMessage }}</p>
+      <p v-if="cleanupMessage" class="muted">下一步：<RouterLink to="/storage">预览回收未引用的本地 / RustFS 媒体</RouterLink>。对象文件仍需单独确认，已引用的文件会保留。</p>
       <div v-if="cleanupPreview" class="preview-box">
         <strong>预计删除 {{ formatCount(previewTotal) }} 条记录</strong><p class="muted">仅处理 {{ formatTime(cleanupPreview.before_ms) }} 之前的数据。预览有效期为 15 分钟；执行时会再次检查记录状态。</p>
+        <p v-if="previewTotal === 0" class="muted">此范围没有可清理的过期记录；最近 {{ cleanupPreview.retain_hours }} 小时内的数据及受保护记录会保留。此数量不包含录像分段或 RustFS / S3 对象文件。</p>
         <dl class="cleanup-counts"><template v-for="(count, table) in cleanupPreview.counts" :key="table"><dt>{{ tableLabel(String(table)) }}</dt><dd>{{ formatCount(count) }} 条</dd></template></dl>
         <label class="confirm-label"><input v-model="confirmed" type="checkbox" :disabled="cleaning" /><span>我已确认清理范围，了解删除无法撤销；媒体文件需另行管理。</span></label>
         <button class="btn btn-danger" :disabled="!confirmed || cleaning || previewTotal === 0" @click="executeCleanup">{{ cleaning ? '正在清理…' : '确认删除上述历史记录' }}</button>
@@ -102,7 +106,7 @@ const tableLoading = ref(false)
 const tableError = ref('')
 const detailRow = ref<Record<string, unknown> | null>(null)
 const cleanupScope = ref<DatabaseCleanupScope>('detections')
-const retainDays = ref(7)
+const retainHours = ref(168)
 const cleanupPreview = ref<DatabaseCleanupPreview | null>(null)
 const confirmed = ref(false)
 const previewLoading = ref(false)
@@ -114,8 +118,8 @@ let overviewSequence = 0
 let tableSequence = 0
 let previewSequence = 0
 let initializedRetention = false
-const signature = computed(() => `${cleanupScope.value}:${retainDays.value}`)
-const validRetention = computed(() => Number.isInteger(retainDays.value) && retainDays.value >= 1 && retainDays.value <= 3650)
+const signature = computed(() => `${cleanupScope.value}:${retainHours.value}`)
+const validRetention = computed(() => Number.isInteger(retainHours.value) && retainHours.value >= 1 && retainHours.value <= 87600)
 const totalRows = computed(() => overview.value?.tables.reduce((sum, table) => sum + table.row_count, 0) || 0)
 const largestTable = computed(() => Math.max(1, ...(overview.value?.tables.map((table) => table.row_count) || [])))
 const previewTotal = computed(() => Object.values(cleanupPreview.value?.counts || {}).reduce((sum, count) => sum + count, 0))
@@ -142,7 +146,7 @@ async function loadOverview() {
     if (!active || sequence !== overviewSequence) return
     overview.value = data
     if (!initializedRetention) {
-      retainDays.value = data.retain_days
+      retainHours.value = data.retain_days * 24
       initializedRetention = true
     }
     if (!data.tables.some((table) => table.name === selectedTable.value)) selectedTable.value = data.tables[0]?.name || ''
@@ -200,7 +204,7 @@ async function previewCleanup() {
   const currentSignature = signature.value
   previewLoading.value = true
   try {
-    const data = await api.previewDatabaseCleanup({ scope: cleanupScope.value, retain_days: retainDays.value })
+    const data = await api.previewDatabaseCleanup({ scope: cleanupScope.value, retain_hours: retainHours.value })
     if (!active || sequence !== previewSequence || currentSignature !== signature.value) return
     cleanupPreview.value = data
   } catch (error) {
@@ -211,12 +215,12 @@ async function previewCleanup() {
 }
 async function executeCleanup() {
   const preview = cleanupPreview.value
-  if (!preview || !confirmed.value || cleaning.value || !validRetention.value || preview.scope !== cleanupScope.value || preview.retain_days !== retainDays.value || previewTotal.value === 0) return
+  if (!preview || !confirmed.value || cleaning.value || !validRetention.value || preview.scope !== cleanupScope.value || preview.retain_hours !== retainHours.value || previewTotal.value === 0) return
   cleaning.value = true
   cleanupError.value = ''
   cleanupMessage.value = ''
   try {
-    const result = await api.cleanupDatabase({ scope: preview.scope, retain_days: preview.retain_days, before_ms: preview.before_ms, confirm: true })
+    const result = await api.cleanupDatabase({ scope: preview.scope, retain_hours: preview.retain_hours, before_ms: preview.before_ms, confirm: true })
     if (!active) return
     const deleted = Object.values(result.deleted).reduce((sum, count) => sum + count, 0)
     cleanupPreview.value = null
@@ -285,7 +289,7 @@ legend { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
 .scope-option small { display: block; margin-top: 4px; }
 input[type='checkbox'], input[type='radio'] { accent-color: var(--accent); margin: 4px 0 0; flex-shrink: 0; width: 16px; height: 16px; }
 .retention-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 14px; font-size: 14px; }
-.days-input { width: 110px; }
+.hours-input { width: 110px; }
 .preview-box { padding: 16px; border: 1px solid #92400e; background: rgba(245,158,11,.05); margin-top: 16px; border-radius: 10px; }
 .preview-box p { margin-top: 8px; }
 .cleanup-counts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; max-width: 540px; font-size: 13px; }

@@ -24,6 +24,7 @@ class FireSmokeDetector:
         self.window_sec = window_sec
         self.min_hits = min_hits
         self.hits: collections.deque = collections.deque()
+        self.latest_detections: list[dict] = []
 
     @classmethod
     def try_load(cls, model_dir: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD) -> Optional["FireSmokeDetector"]:
@@ -34,8 +35,10 @@ class FireSmokeDetector:
 
     def reset(self) -> None:
         self.hits.clear()
+        self.latest_detections = []
 
     def update(self, frame: np.ndarray, now: float) -> Optional[dict]:
+        self.latest_detections = []
         h, w = frame.shape[:2]
         dets = []
         for d in self.model(frame, self.score_th):
@@ -45,6 +48,7 @@ class FireSmokeDetector:
             label = self.names[d["cls"]] if d["cls"] < len(self.names) else "fire"
             dets.append((now, label, float(d["score"]), d["bbox"]))
         self.hits.extend(dets)
+        self.latest_detections = [{"label": label, "score": score, "bbox": bbox} for _, label, score, bbox in dets]
         while self.hits and now - self.hits[0][0] > self.window_sec:
             self.hits.popleft()
         if not dets:

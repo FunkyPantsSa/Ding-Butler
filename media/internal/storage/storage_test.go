@@ -102,10 +102,20 @@ func TestS3SignURL(t *testing.T) {
 		t.Fatalf("expiresAtMS <= 0: %d", exp)
 	}
 
-	// Segments are not managed by S3 storage.
-	_, _, ok = st.SignURL("segments/cam1/s.mp4", 300)
-	if ok {
-		t.Fatalf("SignURL segments should be ok=false")
+	// Uploaded recording segments can be signed once their upload ledger says
+	// they are stored here; local-only legacy segments are filtered by callers.
+	u, _, ok = st.SignURL("segments/cam1/s.mp4", 300)
+	if !ok || !strings.Contains(u, "segments/cam1/s.mp4") {
+		t.Fatalf("SignURL uploaded recording failed")
+	}
+	filename := "export_20261205_120000_12345678.mp4"
+	u, exp, ok = st.SignDownloadURL("videos/exports/2026/12/05/20/cam1/"+filename, filename, 600)
+	parsed, err := url.Parse(u)
+	if !ok || err != nil || exp <= 0 || parsed.Query().Get("X-Amz-Signature") == "" || parsed.Query().Get("response-content-disposition") != `attachment; filename="`+filename+`"` {
+		t.Fatalf("export URL does not request an attachment: %q %d %v", u, exp, err)
+	}
+	if _, _, ok := st.SignDownloadURL("videos/exports/cam1/export.mp4", `bad"\r\nfile.mp4`, 60); ok {
+		t.Fatal("unsafe download filename accepted")
 	}
 }
 

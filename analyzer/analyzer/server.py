@@ -1,26 +1,52 @@
 from __future__ import annotations
 
+import argparse
+import functools
 import json
 import logging
+import re
 import signal
 import threading
 import time
 from concurrent import futures
 from typing import Dict
 
-import grpc
-
-from analyzer.pb.analyzer.v1 import analyzer_pb2, analyzer_pb2_grpc
-from analyzer.pb.common.v1 import types_pb2
 from analyzer.config import AnalyzerConfig
-from analyzer.confidence import threshold_from_config
-from analyzer.health import start_health_server
-from analyzer.model_manager import ModelManager
-from analyzer.publisher import EventPublisher
-from analyzer.session import StreamSession
+from analyzer.startup import check_redis, load_startup_config, run_check
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("analyzer.server")
+
+# Diagnose configuration before importing the inference/runtime dependencies.
+# --check never constructs a servicer, loads models or opens listening ports.
+_cli_config = None
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Analyzer service with masked startup diagnostics")
+    parser.add_argument("--check", action="store_true", help="check configuration, Python dependencies and Redis without starting the service")
+    args = parser.parse_args()
+    _cli_config = load_startup_config(logger)
+    if _cli_config is None:
+        raise SystemExit(1)
+    if args.check:
+        raise SystemExit(run_check(_cli_config, logger))
+
+try:
+    import grpc
+
+    from analyzer.analysis_resolution import resolution_from_config
+    from analyzer.auth import ServiceAuthInterceptor
+    from analyzer.confidence import DEFAULT_CONFIDENCE_THRESHOLD, threshold_from_config
+    from analyzer.health import start_health_server
+    from analyzer.model_manager import ModelManager
+    from analyzer.pb.analyzer.v1 import analyzer_pb2, analyzer_pb2_grpc
+    from analyzer.pb.common.v1 import types_pb2
+    from analyzer.publisher import EventPublisher
+    from analyzer.session import StreamSession
+except (ImportError, RuntimeError, OSError):
+    if __name__ == "__main__":
+        logger.error("[analyzer] Python dependency check FAILED; install the analyzer package dependencies")
+        raise SystemExit(1) from None
+    raise
 
 DET_TYPE_MAP = {
     "PERSON": types_pb2.PERSON,
@@ -50,6 +76,31 @@ def enabled_detectors_from_request(request):
     return list(request.enabled_detectors) or ["person", "pet", "pose", "fire", "smoke", "audio", "stgcn"]
 
 
+def _logged_session_operation(method):
+    @functools.wraps(method)
+    def wrapped(self, request, context):
+        started = time.monotonic()
+        request_id = ""
+        if context is not None:
+            for key, value in context.invocation_metadata():
+                if key == "x-request-id" and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+                    request_id = value
+                    break
+        fields = (f"operation={method.__name__} stream_id={request.stream_id!r} "
+                  f"session_id={request.session_id!r} request_id={request_id!r}")
+        logger.info("%s status=started", fields)
+        try:
+            result = method(self, request, context)
+        except Exception as exc:
+            # Runtime exception text can include the private source URL.
+            logger.error("%s status=failed elapsed_ms=%.0f reason=%s", fields,
+                         (time.monotonic() - started) * 1000, type(exc).__name__)
+            raise
+        logger.info("%s status=ok elapsed_ms=%.0f", fields, (time.monotonic() - started) * 1000)
+        return result
+    return wrapped
+
+
 class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
     def __init__(self, cfg: AnalyzerConfig, publisher: EventPublisher) -> None:
         self.cfg = cfg
@@ -58,10 +109,13 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
         self.lock = threading.Lock()
         self.sessions: Dict[str, StreamSession] = {}
 
+    @_logged_session_operation
     def OpenSession(self, request, context):
         with self.lock:
             old = self.sessions.pop(request.stream_id, None)
             if old is not None:
+                logger.info("operation=session_replace stream_id=%r old_session_id=%r session_id=%r",
+                            request.stream_id, old.session_id, request.session_id)
                 old.stop()
             sess = StreamSession(
                 session_id=request.session_id,
@@ -75,10 +129,13 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                 publisher=self.publisher,
                 mock_fallback=self.cfg.mock_fallback,
                 confidence_threshold=threshold_from_config(request.detector_config_json),
+                analysis_resolution=resolution_from_config(request.detector_config_json),
             )
             sess.start()
             self.sessions[request.stream_id] = sess
-            logger.info("Opened session %s for stream %s (degraded=%s)", sess.session_id, sess.stream_id, sess.pipeline.degraded)
+            logger.info("operation=session_open stream_id=%r session_id=%r loaded_detectors=%r model_version=%r degraded=%s",
+                        sess.stream_id, sess.session_id, sess.pipeline.loaded_detectors,
+                        sess.pipeline.model_version, sess.pipeline.degraded)
             return analyzer_pb2.SessionAck(
                 session_id=sess.session_id,
                 analyzer_instance=self.cfg.instance_id,
@@ -87,20 +144,29 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                 degraded=sess.pipeline.degraded,
             )
 
+    @_logged_session_operation
     def CloseSession(self, request, context):
         with self.lock:
             sess = self.sessions.get(request.stream_id)
             if sess is not None and (not request.session_id or request.session_id == sess.session_id):
                 del self.sessions[request.stream_id]
                 sess.stop()
+            else:
+                logger.warning("operation=session_close status=ignored stream_id=%r session_id=%r reason=%s",
+                               request.stream_id, request.session_id, "session_missing" if sess is None else "session_mismatch")
         return types_pb2.Empty()
 
+    @_logged_session_operation
     def ResetSession(self, request, context):
         with self.lock:
             sess = self.sessions.get(request.stream_id)
             if sess is not None and (not request.session_id or request.session_id == sess.session_id):
                 sess.reset(request.calibration_version)
-                logger.info("Reset session for stream %s -> cal_v=%d", request.stream_id, sess.calibration_version)
+                logger.info("operation=session_reset stream_id=%r session_id=%r calibration_version=%d",
+                            request.stream_id, sess.session_id, sess.calibration_version)
+            else:
+                logger.warning("operation=session_reset status=ignored stream_id=%r session_id=%r reason=%s",
+                               request.stream_id, request.session_id, "session_missing" if sess is None else "session_mismatch")
         return types_pb2.Empty()
 
     def Heartbeat(self, request, context):
@@ -193,6 +259,9 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                     "target_fps": s.target_fps,
                     "frame_width": s.frame_width,
                     "frame_height": s.frame_height,
+                    "analysis_resolution": s.analysis_resolution,
+                    "analysis_width": s.analysis_width,
+                    "analysis_height": s.analysis_height,
                     "input_fps": s.input_fps,
                     "input_codec": s.input_codec,
                     "decoder_backend": s.decoder_backend,
@@ -202,6 +271,7 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                     "loaded_detectors": list(s.pipeline.loaded_detectors),
                     "model_version": s.pipeline.model_version,
                     "audio_listener_active": s.audio_listener is not None,
+                    "audio_source_available": s.audio_listener.source_available if s.audio_listener is not None else False,
                     "degraded": s.pipeline.degraded,
                 }
                 for sid, s in self.sessions.items()
@@ -224,6 +294,17 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             return None
         return sess.get_latest_camera_jpeg()
 
+    def get_live_detections(self, stream_id: str) -> dict:
+        with self.lock:
+            sess = self.sessions.get(stream_id)
+        if sess is not None:
+            return sess.get_live_detections()
+        return {
+            "stream_id": stream_id, "session_id": "", "analysis_active": False,
+            "wall_time_ms": None, "frame_age_ms": None, "frame_width": 0, "frame_height": 0,
+            "confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD, "detections": [],
+        }
+
     def shutdown(self) -> None:
         with self.lock:
             for s in list(self.sessions.values()):
@@ -231,15 +312,23 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             self.sessions.clear()
 
 
-def serve() -> None:
-    cfg = AnalyzerConfig()
+def serve(cfg: AnalyzerConfig | None = None) -> None:
+    if cfg is None:
+        cfg = load_startup_config(logger)
+        if cfg is None:
+            raise SystemExit(1)
+    logger.info("[analyzer] Python dependency check OK")
     publisher = EventPublisher(cfg.redis_host, cfg.redis_port, cfg.instance_id, password=cfg.redis_password, db=cfg.redis_db)
+    if not check_redis(cfg, logger, publisher.client):
+        logger.warning("[analyzer] continuing with Redis unavailable; detection delivery requires Redis to recover")
     servicer = AnalyzerServicer(cfg, publisher)
     model_manager = ModelManager(cfg.model_dir)
     health_srv = start_health_server(cfg.http_addr, servicer.status_dict, servicer.get_snapshot,
-                                     model_manager, model_token=cfg.model_token)
+                                     model_manager, model_token=cfg.model_token, service_token=cfg.service_token,
+                                     live_detections_fn=servicer.get_live_detections)
 
-    grpc_srv = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    grpc_srv = grpc.server(futures.ThreadPoolExecutor(max_workers=8),
+                           interceptors=(ServiceAuthInterceptor(cfg.service_token),))
     analyzer_pb2_grpc.add_AnalyzerServiceServicer_to_server(servicer, grpc_srv)
     grpc_srv.add_insecure_port(cfg.grpc_addr)
     grpc_srv.start()
@@ -262,4 +351,4 @@ def serve() -> None:
 
 
 if __name__ == "__main__":
-    serve()
+    serve(_cli_config)
