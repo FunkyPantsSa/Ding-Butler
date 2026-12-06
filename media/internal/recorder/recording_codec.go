@@ -10,9 +10,14 @@ import (
 	"time"
 )
 
-// Keep the browser playback contract. Unknown streams and H.265 still use the
-// recorder's existing H.264 encoder. Audio retains the existing AAC output.
-func (r *Recorder) canCopyRecordingVideo(ctx context.Context, source string) bool {
+// Probe once per connection. Compatible packet streams can be remuxed
+// without running an encoder for the lifetime of the camera connection.
+type recordingTracks struct {
+	video string
+	aac   bool
+}
+
+func (r *Recorder) probeRecordingTracks(ctx context.Context, source string) recordingTracks {
 	probe := filepath.Join(filepath.Dir(r.ffmpegBin), "ffprobe")
 	if filepath.Ext(r.ffmpegBin) == ".exe" {
 		probe += ".exe"
@@ -21,26 +26,51 @@ func (r *Recorder) canCopyRecordingVideo(ctx context.Context, source string) boo
 		var err error
 		probe, err = exec.LookPath("ffprobe")
 		if err != nil {
-			return false
+			return recordingTracks{}
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	args := []string{"-v", "error"}
 	if strings.HasPrefix(source, "rtsp://") || strings.HasPrefix(source, "rtsps://") {
 		args = append(args, "-rtsp_transport", "tcp")
 	}
-	args = append(args, "-select_streams", "v", "-show_entries", "stream=codec_name,pix_fmt", "-of", "json", "-i", source)
+	args = append(args, "-show_entries", "stream=codec_type,codec_name,pix_fmt", "-of", "json", "-i", source)
 	out, err := exec.CommandContext(probeCtx, probe, args...).Output()
 	if err != nil {
-		return false
+		return recordingTracks{}
 	}
 	var tracks struct {
 		Streams []struct {
+			Type        string `json:"codec_type"`
 			Codec       string `json:"codec_name"`
 			PixelFormat string `json:"pix_fmt"`
 		} `json:"streams"`
 	}
-	return json.Unmarshal(out, &tracks) == nil && len(tracks.Streams) == 1 &&
-		tracks.Streams[0].Codec == "h264" && tracks.Streams[0].PixelFormat == "yuv420p"
+	var result recordingTracks
+	if json.Unmarshal(out, &tracks) != nil {
+		return result
+	}
+	audioSeen := false
+	for _, track := range tracks.Streams {
+		switch track.Type {
+		case "video":
+			if result.video != "" {
+				continue
+			}
+			result.video = "transcode"
+			if track.PixelFormat == "yuv420p" && track.Codec == "h264" {
+				result.video = "h264"
+			}
+			if track.Codec == "hevc" && !r.requireAVC {
+				result.video = "hevc"
+			}
+		case "audio":
+			if !audioSeen {
+				result.aac = track.Codec == "aac"
+				audioSeen = true
+			}
+		}
+	}
+	return result
 }

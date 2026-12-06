@@ -47,7 +47,7 @@ func (c *Consumer) RunClipArchiver(ctx context.Context) {
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(time.Second):
+				case <-time.After(30 * time.Second):
 				}
 			}
 		}()

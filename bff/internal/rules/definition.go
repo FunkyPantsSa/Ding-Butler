@@ -364,8 +364,11 @@ func SummaryForZone(d Definition, zoneName string) string {
 	case "window.count_reached":
 		if w := d.When.Window; w != nil {
 			event = fmt.Sprintf("在 %.1f 秒内命中至少 %d 次", float64(w.WindowMS)/1000, w.MinHits)
+			if d.When.ZoneID != "" {
+				event = "在「" + zoneName + "」" + event
+			}
 			if w.TriggerMode == "threshold_crossing" {
-				event += "，首次达标时触发"
+				event += "（首次达标）"
 			}
 		}
 	case "attribute.threshold":
@@ -384,7 +387,8 @@ func SummaryForZone(d Definition, zoneName string) string {
 	}
 	result := fmt.Sprintf("当%s%s%s时，产生%s等级告警「%s」", label, event, filters, map[string]string{"low": "低", "medium": "中", "high": "高"}[d.Then.Severity], d.Name)
 	if d.Then.CooldownSeconds > 0 {
-		result += fmt.Sprintf("，冷却 %d 秒", d.Then.CooldownSeconds)
+		scope := map[string]string{"rule_camera": "同一摄像头", "rule_entity_session": "同一跟踪目标", "rule_zone": "同一区域", "once_per_visit": "本次区域访问"}[d.Then.Deduplication]
+		result += fmt.Sprintf("，%s冷却 %d 秒", scope, d.Then.CooldownSeconds)
 	}
 	return result
 }

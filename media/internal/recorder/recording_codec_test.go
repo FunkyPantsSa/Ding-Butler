@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestCopyRecordingVideoRequiresSingleCompatibleTrack(t *testing.T) {
+func TestCopyRecordingVideoSelectsFirstVideoTrack(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ffprobe stand-in is a POSIX shell script")
 	}
@@ -19,10 +19,10 @@ func TestCopyRecordingVideoRequiresSingleCompatibleTrack(t *testing.T) {
 		name, streams string
 		compatible    bool
 	}{
-		{"h264", `[{"codec_name":"h264","pix_fmt":"yuv420p"}]`, true},
-		{"hevc", `[{"codec_name":"hevc","pix_fmt":"yuv420p"}]`, false},
-		{"10-bit", `[{"codec_name":"h264","pix_fmt":"yuv420p10le"}]`, false},
-		{"multiple", `[{"codec_name":"h264","pix_fmt":"yuv420p"},{"codec_name":"h264","pix_fmt":"yuv420p"}]`, false},
+		{"h264", `[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p"}]`, true},
+		{"hevc", `[{"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p"}]`, true},
+		{"10-bit", `[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p10le"}]`, false},
+		{"multiple", `[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p"},{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p"}]`, true},
 		{"unknown", `[]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -30,7 +30,8 @@ func TestCopyRecordingVideoRequiresSingleCompatibleTrack(t *testing.T) {
 			if err := os.WriteFile(probe, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if got := rec.canCopyRecordingVideo(context.Background(), "rtsp://example.test/stream"); got != tc.compatible {
+			tracks := rec.probeRecordingTracks(context.Background(), "rtsp://example.test/stream")
+			if got := tracks.video == "h264" || tracks.video == "hevc"; got != tc.compatible {
 				t.Fatalf("copy compatible = %t, want %t", got, tc.compatible)
 			}
 		})

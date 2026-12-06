@@ -97,7 +97,7 @@
 
           <div class="ev-actions">
             <div class="ev-action-group">
-              <RouterLink class="btn ev-play" :to="{ path: '/playback', query: { stream_id: ev.stream_id, event_id: ev.id, time: String(ev.occurred_at) } }">回放</RouterLink>
+              <RouterLink class="btn ev-play" :to="{ path: '/playback', query: { stream_id: ev.stream_id, event_id: ev.id, time: String(ev.occurred_at) } }">定位录像</RouterLink>
               <button v-if="ev.clip_url" type="button" class="btn" aria-label="播放事件前后录像" :disabled="mediaLoading" @click="openMedia(ev, true)">片段</button>
               <button type="button" class="btn" @click="inspectEvent(ev)">详情</button>
             </div>

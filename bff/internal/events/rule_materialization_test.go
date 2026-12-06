@@ -134,16 +134,16 @@ func TestCatZonePipelineRecoversConfirmedMatchAndArchivesOnce(t *testing.T) {
 	assertAlertCount(t, st, 3)
 	alerts, _ := st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 10)
 	for _, alert := range alerts {
-		if alert.RuleVersion != 1 || alert.SnapshotURL == "" || alert.ClipStatus != "pending" || alert.TriggerEvidence["species"] != "cat" {
+		if alert.RuleVersion != 1 || alert.SnapshotURL == "" || alert.ClipStatus != "" || alert.TriggerEvidence["species"] != "cat" {
 			t.Fatalf("alert escaped existing pipeline: %+v", alert)
 		}
 		if alert.EventType == "zone.exited" && alert.TriggerEvidence["observed_duration_ms"] != float64(1600) {
 			t.Fatalf("incorrect observed visit duration: %+v", alert.TriggerEvidence)
 		}
 	}
-	for _, table := range []string{"event_clip_jobs", "media_refs"} {
+	for table, want := range map[string]int{"event_clip_jobs": 0, "media_refs": 3} {
 		var n int
-		if err := st.DB().QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %s", table)).Scan(&n); err != nil || n != 3 {
+		if err := st.DB().QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %s", table)).Scan(&n); err != nil || n != want {
 			t.Fatalf("%s count=%d err=%v", table, n, err)
 		}
 	}

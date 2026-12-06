@@ -140,8 +140,9 @@ media 使用宿主机网络接入米家摄像头，内部 RTSP 绑定 Docker 网
 
 ### 连续录像与事件视频
 
-- **连续录像**默认每 5 秒生成短段供即时回放，后台将连续短段无重编码合并成约 10 分钟一条，断流或编码变化按实际边界分开保存。S3 模式自动归档，页面也可补传现有本地录像，每批最多 100 段。
-- **事件视频**在后台从已录制内容取告警前后各约 25 秒，待后段闭片后生成独立 MP4。告警和快照可先显示，录像不足或合并失败时，页面会显示归档状态。
+- **连续录像**默认以 30 秒为目标按关键帧闭片。H.264、HEVC 和 AAC 可直接转封装；RustFS / S3 按原片归档，上传失败保留本地文件供重试。
+- **事件回放**按告警保存的摄像头与发生时间定位连续录像。需要单独的视频文件时，可在回放页选取时间范围导出。HEVC 播放需设备支持，手动导出生成 H.264。
+- **每日静默**在「告警规则」中设置，按北京时间执行。选择暂停分析可释放推理资源，也可仅暂停告警并保留检测记录。两种方式均继续录像。
 - **独立保留期**默认本地 120 分钟（`MEDIA_RECORD_RETAIN_MIN`），S3 连续录像归档 7 天（`MEDIA_RECORD_ARCHIVE_RETAIN_DAYS`）。可在「录像管理与上传」调整本地时间，保存值优先。S3 模式的独立本地缓存回收只处理已确认归档的副本，上传失败的录像留待重试。
 
 [录像合并与资源评估](docs/recording-consolidation.md)
@@ -206,7 +207,7 @@ flowchart LR
 | API 正常但直播、图片或录像打不开 | 检查浏览器到 media 或对象存储的连通性、公开地址、签名有效期和 BFF／media 的配对密钥。 |
 | 新录像可播，部分老录像无法播放 | 检查历史文件是否为浏览器不支持的 HEVC 编码。当前录制沿用兼容的 H.264 源或转码为 H.264，旧文件需另行转换。 |
 | 分析显示降级或没有检测框 | 到「分析服务」确认对应检测器已加载、当前会话正在运行，并检查摄像头画质、音轨和标定状态。 |
-| 告警已出现但视频还没生成 | 等待事件后侧约 25 秒和当前分段闭片；检查事件归档状态、录像覆盖范围与 ffmpeg。 |
+| 刚发生的告警暂时无法定位录像 | 等待当前分段闭片后刷新。历史告警请检查对应摄像头的录像覆盖范围和保留期。 |
 | 部署启动失败 | 本地执行 `make dev-check`。标准 Compose 可用 `docker compose --env-file .env -f deploy/docker-compose.yml logs --tail=100 bff media analyzer` 查看各服务的启动日志。 |
 
 本地三个后端的 `/healthz` 和 `/metrics` 默认可从 BFF（8080）、media（8091）、analyzer（8092）端口访问。登录后也可用 `/api/system/status` 查看依赖状态。各服务启动日志会显示脱敏后的有效配置与依赖检查结果。
@@ -227,7 +228,7 @@ python3 scripts/check_release.py --staged
 
 - [运维手册](docs/runbook.md) · [架构设计](docs/architecture.md) · [接口契约](docs/contracts.md)
 - [BFF OpenAPI](api/openapi/bff.yaml) · [前端入口与接口映射](docs/frontend-api-coverage.md) · [开发文档](开发文档.md)
-- [模型安装与授权](models/README.md) · [自定义规则](docs/custom-alert-rules-implementation.md) · [录像合并](docs/recording-consolidation.md)
+- [模型安装与授权](models/README.md) · [自定义规则](docs/custom-alert-rules-implementation.md) · [录像归档与事件回放](docs/runbook.md#25-环形录像与事件前后回放)
 
 项目源码采用 [MIT License](LICENSE)。第三方依赖、工具、模型与训练数据适用各自的许可证。
 

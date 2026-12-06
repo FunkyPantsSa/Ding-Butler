@@ -31,17 +31,22 @@ type recordingManifest struct {
 	session string
 	started time.Time
 	offset  int64
+	codec   string
 }
 
-func newRecordingManifest(dir, session string, started time.Time) recordingManifest {
-	name := session + "_" + strconv.FormatInt(started.UnixMilli(), 10) + ".csv"
-	return recordingManifest{path: filepath.Join(dir, name), session: session, started: started}
+func newRecordingManifest(dir, session string, started time.Time, codec string) recordingManifest {
+	name := session + "_" + strconv.FormatInt(started.UnixMilli(), 10)
+	if codec == "hevc" {
+		name += "_hevc"
+	}
+	name += ".csv"
+	return recordingManifest{codec: codec, path: filepath.Join(dir, name), session: session, started: started}
 }
 
 func (r *Recorder) watchRecordingManifest(ctx context.Context, stop context.CancelFunc, cmd *exec.Cmd, streamID string, manifest recordingManifest) (int, error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	progressAt := time.Now()
 	var size int64
@@ -119,7 +124,7 @@ func (r *Recorder) readRecordingManifest(ctx context.Context, streamID string, m
 		row.FieldsPerRecord = 3
 		entry, err := row.Read()
 		if err == nil && recordingSession(Segment{StreamID: streamID, Path: entry[0], Codec: "h264"}) == streamID+"/"+manifest.session {
-			err = r.indexFFmpegSegment(ctx, streamID, filepath.Join(r.recordDir, streamID), manifest.started, entry)
+			err = r.indexFFmpegSegment(ctx, streamID, filepath.Join(r.recordDir, streamID), manifest.started, entry, manifest.codec)
 			if err != nil && !errors.Is(err, errInvalidRecordingEntry) {
 				return closed, err
 			}
@@ -168,6 +173,11 @@ func (r *Recorder) recoverRecordingManifests(ctx context.Context) error {
 			}
 			session, started, ok := strings.Cut(strings.TrimSuffix(name, ".csv"), "_")
 			id, idErr := uuid.Parse(session)
+			started, hevc := strings.CutSuffix(started, "_hevc")
+			codec := "h264"
+			if hevc {
+				codec = "hevc"
+			}
 			ms, msErr := strconv.ParseInt(started, 10, 64)
 			if !ok || idErr != nil || id.String() != session || msErr != nil || ms <= 0 {
 				continue
@@ -178,7 +188,7 @@ func (r *Recorder) recoverRecordingManifests(ctx context.Context) error {
 			if active {
 				continue
 			}
-			manifest := recordingManifest{path: filepath.Join(path, file.Name()), session: session, started: time.UnixMilli(ms)}
+			manifest := recordingManifest{codec: codec, path: filepath.Join(path, file.Name()), session: session, started: time.UnixMilli(ms)}
 			if _, err := r.readRecordingManifest(ctx, dir.Name(), &manifest); err != nil {
 				lastErr = err
 				continue

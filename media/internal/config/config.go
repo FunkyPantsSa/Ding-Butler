@@ -65,7 +65,7 @@ func Load() Config {
 		RecordDir:            envOr("MEDIA_RECORD_DIR", "./data/segments"),
 		SnapshotDir:          envOr("MEDIA_SNAPSHOT_DIR", "./data/snapshots"),
 		ClipDir:              envOr("MEDIA_CLIP_DIR", "./data/clips"),
-		SegmentSec:           envInt("MEDIA_RECORD_SEGMENT_SEC", 5),
+		SegmentSec:           envInt("MEDIA_RECORD_SEGMENT_SEC", 30),
 		RetainMinutes:        envInt("MEDIA_RECORD_RETAIN_MIN", 120),
 		ArchiveRetainDays:    envInt("MEDIA_RECORD_ARCHIVE_RETAIN_DAYS", 7),
 		FFmpegBin:            envOr("MEDIA_FFMPEG_BIN", ""),

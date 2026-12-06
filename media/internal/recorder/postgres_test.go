@@ -55,10 +55,10 @@ func TestPostgresSegmentIndexAndRetention(t *testing.T) {
 	}
 	start := time.Now().Add(-time.Minute)
 	entry := []string{"test.mp4", "0", "5"}
-	if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry); err != nil {
+	if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry, "h264"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry); err != nil {
+	if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry, "h264"); err != nil {
 		t.Fatalf("duplicate index: %v", err)
 	}
 	rows, err := r.QuerySegments("cam1", start.UnixMilli(), time.Now().UnixMilli())

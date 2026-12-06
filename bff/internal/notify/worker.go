@@ -17,12 +17,13 @@ import (
 )
 
 type Settings struct {
-	Channels         []string   `json:"channels"`
-	WebhookURL       string     `json:"webhook_url"`
-	FeishuWebhook    string     `json:"feishu_webhook"`
-	QQBot            QQSettings `json:"qq_bot"`
-	RetainDays       int        `json:"retain_days"`
-	EnabledDetectors []string   `json:"enabled_detectors"`
+	QuietHours       store.QuietHours `json:"quiet_hours"`
+	Channels         []string         `json:"channels"`
+	WebhookURL       string           `json:"webhook_url"`
+	FeishuWebhook    string           `json:"feishu_webhook"`
+	QQBot            QQSettings       `json:"qq_bot"`
+	RetainDays       int              `json:"retain_days"`
+	EnabledDetectors []string         `json:"enabled_detectors"`
 }
 
 const (
@@ -85,7 +86,7 @@ func (w *Worker) flushOnce(ctx context.Context) {
 	}
 	cfg := w.loadSettings(ctx)
 	for _, it := range items {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || cfg.QuietHours.Active(time.Now()) {
 			return
 		}
 		started := time.Now()

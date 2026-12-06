@@ -386,7 +386,7 @@ async function onPlaybackError() {
   const failed = activeSeg.value
   if (!failed || recoveringPlayback) return
   if (isImage(failed) || failed.codec === 'event-clip' || lastRecoverySegment === failed.segment_id) {
-    playbackMsg.value = '此段录像无法播放，可选择其他时刻继续查看。'
+    playbackMsg.value = failed.codec === 'hevc' ? '此段使用 HEVC 编码。可用支持 HEVC 的播放器查看，或在本页导出该时段的 H.264 文件。' : '此段录像无法播放，可选择其他时刻继续查看。'
     return
   }
   // Background consolidation can replace a short source while an old page is
@@ -652,7 +652,7 @@ function jumpToEvent(ev: BusinessEvent, preSeconds = 0) {
   } else if (ev.clip_url || ev.snapshot_url) playEventClip(ev)
   else {
     selectSeg(null)
-    playbackMsg.value = (ev.clip_status === 'pending' || ev.clip_status === 'processing') ? '事件片段正在生成' : ''
+    playbackMsg.value = (ev.clip_status === 'pending' || ev.clip_status === 'processing') ? '事件片段正在生成' : '该时刻暂无已完成的录像。若告警刚发生，请稍后刷新。'
   }
 }
 

@@ -573,7 +573,7 @@ printf '"%s",5.000000,10.000000\n' "$second" >> "$list"
 	}
 	r.ffmpegBin = bin
 	before := time.Now().UnixMilli()
-	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", "rtsp://example.test/live", streamDir, false); err != nil {
+	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", "rtsp://example.test/live", streamDir, recordingTracks{}); err != nil {
 		t.Fatal(err)
 	}
 	segs, err := r.QuerySegments("cam1", before, before+20000)
@@ -672,37 +672,33 @@ func TestFFmpegIntegrationIndexesPlayableSegment(t *testing.T) {
 		t.Skip("set MEDIA_TEST_FFMPEG to run with a real ffmpeg binary")
 	}
 	r, _ := newTestRecorder(t)
-	input := filepath.Join(t.TempDir(), "input.mp4")
-	cmd := exec.Command(bin, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10", "-t", "2", "-c:v", "libx264", input)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("generate input: %v: %s", err, out)
-	}
-	streamDir := filepath.Join(r.recordDir, "cam1")
-	if err := os.MkdirAll(streamDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	r.ffmpegBin = bin
-	for _, mode := range []struct {
-		name      string
-		copyVideo bool
-	}{{"transcode", false}, {"copy", true}} {
+	for _, mode := range []struct{ name, inputCodec, copyCodec string }{{"transcode", "libx264", ""}, {"copy", "libx264", "h264"}, {"native-hevc", "libx265", "hevc"}} {
 		t.Run(mode.name, func(t *testing.T) {
+			input := filepath.Join(t.TempDir(), "input.mp4")
+			cmd := exec.Command(bin, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10", "-t", "2", "-c:v", mode.inputCodec, input)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("generate input: %v: %s", err, out)
+			}
 			id := "cam-" + mode.name
 			dir := filepath.Join(r.recordDir, id)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := r.recordFFmpegSegments(context.Background(), id, input, dir, mode.copyVideo); err != nil {
+			if _, err := r.recordFFmpegSegments(context.Background(), id, input, dir, recordingTracks{video: mode.copyCodec}); err != nil {
 				t.Fatal(err)
 			}
 			segs, err := r.QuerySegments(id, 0, 0)
 			if err != nil || len(segs) != 1 {
 				t.Fatalf("real ffmpeg index: %v, %v", segs, err)
 			}
+			if mode.copyCodec != "" && segs[0].Codec != mode.copyCodec {
+				t.Fatalf("incorrect codec: %s", segs[0].Codec)
+			}
 			if segs[0].EndWallMS-segs[0].StartWallMS < 1900 {
 				t.Fatalf("segment duration too short: %+v", segs[0])
 			}
-			cmd := exec.Command(bin, "-loglevel", "error", "-i", filepath.Join(r.dataRoot(), segs[0].Path), "-f", "null", "-")
+			cmd = exec.Command(bin, "-loglevel", "error", "-i", filepath.Join(r.dataRoot(), segs[0].Path), "-f", "null", "-")
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("indexed MP4 cannot decode: %v: %s", err, out)
 			}
@@ -927,7 +923,7 @@ func TestFFmpegIntegrationExportsPlayableMultiSegmentClip(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.ffmpegBin, r.hasFFmpeg = bin, true
-	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir, false); err != nil {
+	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir, recordingTracks{}); err != nil {
 		t.Fatal(err)
 	}
 	segs, err := r.QuerySegments("cam1", 0, 0)

@@ -89,7 +89,9 @@ def test_decode_logs_failed_open_and_recovery_without_source_url(monkeypatch, ca
             return 0
         def getBackendName(self):
             return "test"
-        def read(self):
+        def grab(self):
+            return True
+        def retrieve(self):
             sess._stop.set()
             return True, np.zeros((20, 40, 3), np.uint8)
         def release(self):

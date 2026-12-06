@@ -133,29 +133,24 @@ func (r *Recorder) StartRecordingArchiver(ctx context.Context) {
 		defer ticker.Stop()
 		var lastRecovery time.Time
 		for {
-			// Keep fresh short segments playable, then consolidate closed groups
-			// before uploading. Stream-copying never adds a second video encoder.
 			batchCtx, cancel := context.WithTimeout(r.shutdownCtx, 55*time.Second)
 			stop := context.AfterFunc(ctx, cancel)
 			now := time.Now()
-			if now.Sub(lastRecovery) >= 15*time.Second {
+			if now.Sub(lastRecovery) >= time.Minute {
 				lastRecovery = now
 				if err := r.recoverRecordingManifests(batchCtx); err != nil && batchCtx.Err() == nil {
 					log.Printf("[recorder] recording index recovery failed reason=%s", observability.ErrorKind(err))
 				}
-			}
-			if _, err := r.compactRecordingBatch(batchCtx, time.Now()); err != nil && batchCtx.Err() == nil {
-				log.Printf("[recorder] recording consolidation failed reason=%s", observability.ErrorKind(err))
-			}
-			if err := r.cleanupCompactedSources(batchCtx, time.Now()); err != nil && batchCtx.Err() == nil {
-				log.Printf("[recorder] consolidated source cleanup failed reason=%s", observability.ErrorKind(err))
+				if err := r.cleanupCompactedSources(batchCtx, now); err != nil && batchCtx.Err() == nil {
+					log.Printf("[recorder] consolidated source cleanup failed reason=%s", observability.ErrorKind(err))
+				}
 			}
 			stop()
 			cancel()
 			if _, ok := r.Storage().(storage.RecordingStorage); ok {
 				batchCtx, cancel := context.WithTimeout(r.shutdownCtx, 55*time.Second)
 				stop := context.AfterFunc(ctx, cancel)
-				result, err := r.ArchivePendingRecordings(batchCtx, 100)
+				result, err := r.archivePendingRecordings(batchCtx, 100, false)
 				stop()
 				cancel()
 				if err != nil && !errors.Is(err, ErrRecordingArchiveBusy) && ctx.Err() == nil && r.shutdownCtx.Err() == nil {
@@ -178,6 +173,10 @@ func (r *Recorder) StartRecordingArchiver(ctx context.Context) {
 }
 
 func (r *Recorder) ArchivePendingRecordings(ctx context.Context, limit int) (RecordingArchiveResult, error) {
+	return r.archivePendingRecordings(ctx, limit, true)
+}
+
+func (r *Recorder) archivePendingRecordings(ctx context.Context, limit int, reportStatus bool) (RecordingArchiveResult, error) {
 	result := RecordingArchiveResult{}
 	st, ok := r.Storage().(storage.RecordingStorage)
 	if !ok {
@@ -198,26 +197,18 @@ func (r *Recorder) ArchivePendingRecordings(ctx context.Context, limit int) (Rec
 	rows, err := r.db.QueryContext(ctx, r.bind(`SELECT g.segment_id,g.stream_id,g.path,g.start_pts,g.end_pts,g.start_wall_ms,g.end_wall_ms,g.codec
  FROM segments g LEFT JOIN segment_archives a ON a.segment_id=g.segment_id LEFT JOIN segment_archive_attempts f ON f.segment_id=g.segment_id
  WHERE a.segment_id IS NULL AND NOT EXISTS (SELECT 1 FROM segment_compaction_sources c WHERE c.source_id=g.segment_id)
- ORDER BY COALESCE(f.attempted_at,0),g.end_wall_ms,g.segment_id LIMIT 4096`))
+ ORDER BY COALESCE(f.attempted_at,0),g.end_wall_ms,g.segment_id LIMIT ?`), limit)
 	if err != nil {
 		return result, err
 	}
 	var pending []Segment
-	now := time.Now()
 	for rows.Next() {
 		var s Segment
 		if err = rows.Scan(&s.SegmentID, &s.StreamID, &s.Path, &s.StartPTS, &s.EndPTS, &s.StartWallMS, &s.EndWallMS, &s.Codec); err != nil {
 			rows.Close()
 			return result, err
 		}
-		// Waiting fresh segments must not consume the upload batch and starve
-		// a completed recording from another stream behind them in the queue.
-		if !r.deferShortRecordingArchive(s, now) {
-			pending = append(pending, s)
-			if len(pending) >= limit {
-				break
-			}
-		}
+		pending = append(pending, s)
 	}
 	err = rows.Err()
 	rows.Close()
@@ -241,6 +232,9 @@ func (r *Recorder) ArchivePendingRecordings(ctx context.Context, limit int) (Rec
 			result.UploadedCount++
 			_, _ = r.db.ExecContext(ctx, r.bind(`DELETE FROM segment_archive_attempts WHERE segment_id=?`), seg.SegmentID)
 		}
+	}
+	if !reportStatus {
+		return result, nil
 	}
 	status, statusErr := r.RecordingStorageStatus(ctx)
 	if statusErr != nil {

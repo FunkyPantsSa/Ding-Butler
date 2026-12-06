@@ -263,7 +263,7 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             sess_info = {
                 sid: {
                     "session_id": s.session_id,
-                    "status": "stalled" if s.get_latest_jpeg() is not None and now - s._last_frame_ts > 10.0 else "running",
+                    "status": "stalled" if s.has_frame and now - s._last_frame_ts > 10.0 else "running",
                     "decode_fps": s.decode_fps,
                     "inference_fps": s.inference_fps,
                     "infer_latency_ms": s.infer_latency_ms,
@@ -273,8 +273,8 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                     "frames_dropped": s.frames_dropped,
                     "events_emitted": s.events_emitted,
                     "last_detection_at": s.last_detection_at or None,
-                    "has_frame": s.get_latest_jpeg() is not None,
-                    "last_frame_age_sec": round(max(0.0, now - s._last_frame_ts), 2) if s.get_latest_jpeg() is not None else None,
+                    "has_frame": s.has_frame,
+                    "last_frame_age_sec": round(max(0.0, now - s._last_frame_ts), 2) if s.has_frame else None,
                     "target_fps": s.target_fps,
                     "frame_width": s.frame_width,
                     "frame_height": s.frame_height,

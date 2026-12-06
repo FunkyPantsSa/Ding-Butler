@@ -29,7 +29,7 @@ func TestDetectionEligibilityCurrentConfigurationAndSession(t *testing.T) {
 		if err := st.PutSetting(ctx, "notifications", tc.settings); err != nil {
 			t.Fatal(err)
 		}
-		got, err := c.detectionEligible(ctx, p, stream)
+		got, _, err := c.detectionEligible(ctx, p, stream)
 		if got != tc.want || (err != nil) != tc.bad {
 			t.Fatalf("%s eligible=%v err=%v", tc.settings, got, err)
 		}
@@ -40,28 +40,28 @@ func TestDetectionEligibilityCurrentConfigurationAndSession(t *testing.T) {
 	if err := rdb.Set(ctx, "stream:session:cam1", "new-session", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := c.detectionEligible(ctx, p, stream); err != nil || got {
+	if got, _, err := c.detectionEligible(ctx, p, stream); err != nil || got {
 		t.Fatal("old session eligible", got, err)
 	}
 	p.SessionID = "new-session"
-	if got, err := c.detectionEligible(ctx, p, stream); err != nil || !got {
+	if got, _, err := c.detectionEligible(ctx, p, stream); err != nil || !got {
 		t.Fatal("active session rejected", got, err)
 	}
 	if err := rdb.Set(ctx, "stream:analysis:off:cam1", "1", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := c.detectionEligible(ctx, p, stream); err != nil || got {
+	if got, _, err := c.detectionEligible(ctx, p, stream); err != nil || got {
 		t.Fatal("analysis off eligible", got, err)
 	}
 	_ = rdb.Del(ctx, "stream:analysis:off:cam1").Err()
 	stream.Enabled = false
-	if got, err := c.detectionEligible(ctx, p, stream); err != nil || got {
+	if got, _, err := c.detectionEligible(ctx, p, stream); err != nil || got {
 		t.Fatal("disabled stream eligible", got, err)
 	}
 	stream.Enabled = true
 	p.Type = "SCREAM"
 	_ = rdb.Close()
-	if got, err := c.detectionEligible(ctx, p, stream); err != nil || !got {
+	if got, _, err := c.detectionEligible(ctx, p, stream); err != nil || !got {
 		t.Fatal("metadata failure blocked independent audio", got, err)
 	}
 }
@@ -128,4 +128,25 @@ func TestDisabledDetectorAndOldSessionDoNotSeedRuleState(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAlertCount(t, st, 0)
+}
+
+func TestQuietHoursUseObservationTimeBeforeCreatingAlerts(t *testing.T) {
+	c, st, _ := setupConsumer(t)
+	ctx := context.Background()
+	const when = "2026-01-02T01:00:00+08:00"
+	at, _ := time.Parse(time.RFC3339, when)
+	stream, _ := st.GetStream(ctx, "cam1")
+	p := rawDetectionPayload{StreamID: "cam1", Type: "PET", WallTimeMS: at.UnixMilli()}
+	for _, tc := range []struct {
+		mode            string
+		eligible, muted bool
+	}{{"off", true, false}, {"pause_analysis", false, false}, {"mute_alerts", true, true}} {
+		if err := st.PutSetting(ctx, "notifications", `{"quiet_hours":{"mode":"`+tc.mode+`","start":"23:00","end":"07:00"}}`); err != nil {
+			t.Fatal(err)
+		}
+		eligible, muted, err := c.detectionEligible(ctx, p, stream)
+		if err != nil || eligible != tc.eligible || muted != tc.muted {
+			t.Fatalf("%s got %v %v %v", tc.mode, eligible, muted, err)
+		}
+	}
 }

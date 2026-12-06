@@ -82,7 +82,7 @@ func TestDurableAnalysisStopBlocksDetectionsAfterRedisLoss(t *testing.T) {
 	if err := st.PutSetting(ctx, "stream:analysis:off:cam1", "1"); err != nil {
 		t.Fatal(err)
 	}
-	eligible, err := c.detectionEligible(ctx, rawDetectionPayload{StreamID: "cam1", SessionID: "active", Type: "PET"}, stream)
+	eligible, _, err := c.detectionEligible(ctx, rawDetectionPayload{StreamID: "cam1", SessionID: "active", Type: "PET"}, stream)
 	if err != nil || eligible {
 		t.Fatalf("durably stopped stream accepted observations: eligible=%v err=%v", eligible, err)
 	}

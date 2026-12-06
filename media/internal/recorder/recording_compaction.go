@@ -36,22 +36,6 @@ func recordingSession(s Segment) string {
 	return s.StreamID + "/" + match[1]
 }
 
-// Give the newest closed segments time to form a ten-minute recording. If the
-// encoder is unavailable, merging fails repeatedly, or the stream stops, short
-// recordings still follow the ordinary durable upload path.
-func (r *Recorder) deferShortRecordingArchive(s Segment, now time.Time) bool {
-	if !r.hasFFmpeg || recordingSession(s) == "" || s.EndWallMS-s.StartWallMS >= recordingCompactDurationMS {
-		return false
-	}
-	// A stopped/reconnected session needs the same quiet window as the
-	// consolidator. Uploading its freshly closed tail immediately would make
-	// those files ineligible before a short final recording can be assembled.
-	if s.EndWallMS > now.Add(-30*time.Second).UnixMilli() {
-		return true
-	}
-	return s.EndWallMS > now.Add(-11*time.Minute).UnixMilli() && r.isRecordingRealStream(s.StreamID)
-}
-
 func (r *Recorder) compactRecordingBatch(ctx context.Context, now time.Time) (int, error) {
 	if !r.hasFFmpeg || !r.compactionMu.TryLock() {
 		return 0, nil

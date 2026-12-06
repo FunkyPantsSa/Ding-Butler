@@ -362,3 +362,66 @@ def test_explicit_empty_detectors_emit_no_real_or_mock_events(monkeypatch):
     sess._infer_frame(FRAME, 1000, 1.0)
     assert sess.frames_processed == 1
     assert sess.publisher.events == []
+
+
+def test_preview_encodes_once_on_demand(monkeypatch):
+    from analyzer import session as module
+    encode = module.cv2.imencode
+    calls = []
+
+    def counted(*args):
+        calls.append(True)
+        return encode(*args)
+
+    monkeypatch.setattr(module.cv2, "imencode", counted)
+    sess = session()
+    sess._update_latest_jpeg(FRAME)
+    sess._update_latest_jpeg(FRAME)
+    assert sess.has_frame and not calls
+    assert sess.get_latest_camera_jpeg() == sess.get_latest_jpeg()
+    assert len(calls) == 1
+
+
+def test_hardware_decode_failure_releases_process_and_falls_back(monkeypatch):
+    from analyzer import session as module
+    sess = session()
+    closed = []
+
+    class FailedHardware:
+        codec = "hevc"
+        input_fps = 20
+
+        def __init__(self, *args):
+            pass
+
+        def read(self):
+            raise EOFError("decoder unavailable")
+
+        def release(self):
+            closed.append("hardware")
+
+    class Software:
+        def isOpened(self):
+            return True
+
+        def getBackendName(self):
+            return "test"
+
+        def get(self, prop):
+            return 0
+
+        def grab(self):
+            return True
+
+        def retrieve(self):
+            sess._stop.set()
+            return True, FRAME
+
+        def release(self):
+            closed.append("software")
+
+    monkeypatch.setenv("ANALYZER_VIDEO_DECODER", "vaapi")
+    monkeypatch.setattr(module, "IntelCapture", FailedHardware)
+    monkeypatch.setattr(module.cv2, "VideoCapture", lambda *args: Software())
+    sess._decode_loop()
+    assert sess.has_frame and closed == ["hardware", "software"]

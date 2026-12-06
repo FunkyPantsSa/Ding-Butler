@@ -60,6 +60,7 @@ type Recorder struct {
 	retainMinutes int
 	mockFallback  bool
 	hasFFmpeg     bool
+	requireAVC    bool
 	ffmpegBin     string
 	h264Encoder   string
 	go2rtcAPI     string
@@ -303,6 +304,7 @@ func NewWithDatabase(opts DatabaseOptions, recordDir, snapshotDir, clipDir strin
 		retainMinutes:           maxInt(retainMinutes, 10),
 		mockFallback:            mockFallback,
 		ffmpegBin:               bin,
+		requireAVC:              strings.EqualFold(os.Getenv("MEDIA_RECORD_REQUIRE_H264"), "true"),
 		h264Encoder:             h264Encoder,
 		hasFFmpeg:               bin != "",
 		streamState:             make(map[string]streamRecording),
@@ -598,9 +600,15 @@ func (r *Recorder) runFFmpegSegmenter(ctx context.Context, streamID, rtspURL, st
 		}
 		attempt++
 		started := time.Now()
-		copyVideo := tryCopy && r.canCopyRecordingVideo(ctx, rtspURL)
-		closed, err := r.recordFFmpegSegments(ctx, streamID, rtspURL, streamDir, copyVideo)
+		tracks := r.probeRecordingTracks(ctx, rtspURL)
+		if !tryCopy {
+			tracks.video = ""
+		}
+		copyVideo := tracks.video == "h264" || tracks.video == "hevc"
+		closed, err := r.recordFFmpegSegments(ctx, streamID, rtspURL, streamDir, tracks)
 		if ctx.Err() == nil {
+			// Retry the native codec on a new connection after one fallback run.
+			tryCopy = true
 			if copyVideo && (closed == 0 || errors.Is(err, errRecordingStalled)) {
 				tryCopy = false
 				log.Printf("[recorder] copy recording stalled stream_id=%q next_mode=transcode", streamID)
@@ -617,7 +625,7 @@ func (r *Recorder) runFFmpegSegmenter(ctx context.Context, streamID, rtspURL, st
 	}
 }
 
-func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, streamDir string, copyVideo bool) (int, error) {
+func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, streamDir string, tracks recordingTracks) (int, error) {
 	startedAt := time.Now()
 	sessionID := uuid.NewString()
 	pattern := filepath.Join(streamDir, "seg_"+sessionID+"_%06d.mp4")
@@ -625,7 +633,11 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
 		return 0, err
 	}
-	manifest := newRecordingManifest(manifestDir, sessionID, startedAt)
+	codec := "h264"
+	if tracks.video == "hevc" {
+		codec = "hevc"
+	}
+	manifest := newRecordingManifest(manifestDir, sessionID, startedAt, codec)
 	sessionKey := streamID + "/" + sessionID
 	r.mu.Lock()
 	r.activeRecordingSessions[sessionKey] = struct{}{}
@@ -641,15 +653,22 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 	if strings.HasPrefix(rtspURL, "rtsp://") || strings.HasPrefix(rtspURL, "rtsps://") {
 		args = append(args, "-rtsp_transport", "tcp")
 	}
-	args = append(args, "-i", rtspURL)
-	if copyVideo {
+	args = append(args, "-i", rtspURL, "-map", "0:v:0", "-map", "0:a:0?")
+	copyVideo := tracks.video == "h264" || tracks.video == "hevc"
+	if tracks.video == "hevc" {
+		args = append(args, "-c:v", "copy", "-tag:v", "hvc1")
+	} else if copyVideo {
 		args = append(args, "-c:v", "copy", "-tag:v", "avc1")
 	} else {
 		args = append(args, r.h264EncodingArgs()...)
 		args = append(args, "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)")
 	}
+	if tracks.aac {
+		args = append(args, "-c:a", "copy")
+	} else {
+		args = append(args, "-c:a", "aac", "-ac", "1", "-b:a", "96k")
+	}
 	args = append(args,
-		"-c:a", "aac", "-ac", "1", "-b:a", "96k",
 		"-f", "segment",
 		"-segment_time", fmt.Sprintf("%d", r.segmentSec),
 		"-reset_timestamps", "1",
@@ -674,7 +693,7 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 	}
 	encoder := r.h264Encoder
 	if copyVideo {
-		encoder = "copy"
+		encoder = "copy-" + tracks.video
 	}
 	log.Printf("[recorder] ffmpeg started stream_id=%q pid=%d encoder=%s", streamID, cmd.Process.Pid, encoder)
 	return r.watchRecordingManifest(ctx, cancel, cmd, streamID, manifest)
@@ -687,7 +706,7 @@ func (r *Recorder) h264EncodingArgs() []string {
 	return []string{"-c:v", "libx264", "-preset", "veryfast", "-crf", "23"}
 }
 
-func (r *Recorder) indexFFmpegSegment(ctx context.Context, streamID, streamDir string, startedAt time.Time, entry []string) error {
+func (r *Recorder) indexFFmpegSegment(ctx context.Context, streamID, streamDir string, startedAt time.Time, entry []string, codec string) error {
 	start, err := strconv.ParseFloat(entry[1], 64)
 	end, endErr := strconv.ParseFloat(entry[2], 64)
 	if err != nil || endErr != nil || math.IsNaN(start) || math.IsNaN(end) || start < 0 || end <= start ||
@@ -716,7 +735,7 @@ func (r *Recorder) indexFFmpegSegment(ctx context.Context, streamID, streamDir s
 	result, err := r.db.ExecContext(ctx, r.bind(`INSERT INTO segments
         (segment_id, stream_id, path, start_pts, end_pts, start_wall_ms, end_wall_ms, codec, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
-		streamID+"_"+filename, streamID, filepath.ToSlash(relPath), startMS, endMS, startMS, endMS, "h264", time.Now().UnixMilli())
+		streamID+"_"+filename, streamID, filepath.ToSlash(relPath), startMS, endMS, startMS, endMS, codec, time.Now().UnixMilli())
 	if err == nil {
 		if count, _ := result.RowsAffected(); count > 0 {
 			r.wakeRecordingArchiver()

@@ -35,7 +35,7 @@ func TestStartupLogShowsEffectiveDefaultsAndSources(t *testing.T) {
 		"[media] startup pid=", "runtime=", "cwd=",
 		`MEDIA_HTTP_ADDR="127.0.0.1:18091" source=environment`,
 		`MEDIA_GRPC_ADDR="127.0.0.1:9091" source=default`,
-		`MEDIA_RECORD_SEGMENT_SEC="5" source=default`,
+		`MEDIA_RECORD_SEGMENT_SEC="30" source=default`,
 		`MEDIA_SIGN_SECRET="<empty>" source=default`,
 		`MEDIA_MI_CREDS_KEY="<empty>" source=default`,
 	} {

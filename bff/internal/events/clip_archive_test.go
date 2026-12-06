@@ -12,13 +12,26 @@ import (
 
 	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
+	"github.com/ding-butler/mi-butler/bff/internal/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
+// Recreate the queue rows written by releases before timestamp playback.
+func seedLegacyClipJobs(t *testing.T, st *store.Store) {
+	t.Helper()
+	_, err := st.DB().Exec(`CREATE TRIGGER legacy_clip_queue AFTER INSERT ON business_events BEGIN
+ INSERT INTO event_clip_jobs(business_event_id,stream_id,occurred_at,next_attempt_at)
+ VALUES(NEW.id,NEW.stream_id,NEW.occurred_at,NEW.occurred_at+25000); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClipArchiveLogsFailureContextWithoutUpstreamSecrets(t *testing.T) {
 	c, st, _ := setupConsumer(t)
+	seedLegacyClipJobs(t, st)
 	c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
 		return nil, status.Error(codes.Unavailable, "https://test-private-user:test-private-password@example.test/clip?token=test-private-token")
 	}}
@@ -87,6 +100,9 @@ func TestQQBoxedSnapshotKeepsOriginalEventPicture(t *testing.T) {
 	if err != nil || len(events) != 1 || events[0].SnapshotURL != "/api/media/ref_snap_"+events[0].ID {
 		t.Fatalf("timeline did not keep the original snapshot: %+v %v", events, err)
 	}
+	if events[0].OccurredAt != now || events[0].ClipStatus != "" {
+		t.Fatalf("unexpected timestamp or clip job: %+v", events[0])
+	}
 	ref, err := st.GetMediaRef(ctx, "ref_snap_boxed_"+events[0].ID)
 	if err != nil || ref.Kind != "annotated_snapshot" || ref.Path != annotatedPath {
 		t.Fatalf("boxed snapshot was not persisted for delivery: %+v %v", ref, err)
@@ -95,6 +111,7 @@ func TestQQBoxedSnapshotKeepsOriginalEventPicture(t *testing.T) {
 
 func TestSlowSnapshotCannotRegressArchivedClipOrDuplicateNotifications(t *testing.T) {
 	c, st, _ := setupDurableConsumer(t)
+	seedLegacyClipJobs(t, st)
 	ctx := context.Background()
 	snapshotStarted := make(chan struct{})
 	finishSnapshot := make(chan struct{})
@@ -155,6 +172,7 @@ func TestSlowSnapshotCannotRegressArchivedClipOrDuplicateNotifications(t *testin
 
 func TestClipWorkerRecoversMissingSnapshotEvenWhenClipExportFails(t *testing.T) {
 	c, st, _ := setupDurableConsumer(t)
+	seedLegacyClipJobs(t, st)
 	ctx := context.Background()
 	eventTime := time.Now().Add(-time.Minute).UnixMilli()
 	const framePath = "images/events/cam1/recorded.jpg"
@@ -193,6 +211,7 @@ func TestClipWorkerRecoversMissingSnapshotEvenWhenClipExportFails(t *testing.T) 
 
 func TestClipArchiveIsDurableIndependentOfDetectionRequestAndUsesWallTime(t *testing.T) {
 	c, st, _ := setupDurableConsumer(t)
+	seedLegacyClipJobs(t, st)
 	occurredAt := time.Now().Add(-time.Minute).UnixMilli()
 	calls := 0
 	c.mediaClient = &archiveMediaClient{export: func(ctx context.Context, req *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
@@ -269,6 +288,7 @@ func TestClipArchiveIsDurableIndependentOfDetectionRequestAndUsesWallTime(t *tes
 
 func TestClipArchiveRetriesAreBoundedAndExposeFailure(t *testing.T) {
 	c, st, _ := setupConsumer(t)
+	seedLegacyClipJobs(t, st)
 	calls := 0
 	c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
 		calls++
@@ -298,6 +318,7 @@ func TestClipArchiveRetriesAreBoundedAndExposeFailure(t *testing.T) {
 
 func TestClipArchiveUnavailableRecordingFailsImmediatelyAndBroadcasts(t *testing.T) {
 	c, st, _ := setupConsumer(t)
+	seedLegacyClipJobs(t, st)
 	calls := 0
 	c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
 		calls++
@@ -345,6 +366,7 @@ func TestClipArchiveOtherRPCErrorsRemainRetryable(t *testing.T) {
 	for _, code := range []codes.Code{codes.Unknown, codes.Unavailable, codes.DeadlineExceeded, codes.NotFound} {
 		t.Run(code.String(), func(t *testing.T) {
 			c, st, _ := setupConsumer(t)
+			seedLegacyClipJobs(t, st)
 			c.mediaClient = &archiveMediaClient{export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
 				return nil, status.Error(code, "temporary export failure")
 			}}
@@ -371,6 +393,7 @@ func TestClipArchiveOtherRPCErrorsRemainRetryable(t *testing.T) {
 
 func TestClipArchiverCancelsInFlightExportAndRetainsDurableJob(t *testing.T) {
 	c, st, _ := setupDurableConsumer(t)
+	seedLegacyClipJobs(t, st)
 	started := make(chan struct{}, 2)
 	c.mediaClient = &archiveMediaClient{export: func(ctx context.Context, _ *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
 		started <- struct{}{}

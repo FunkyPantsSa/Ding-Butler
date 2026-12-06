@@ -574,3 +574,39 @@ func TestNewWindowCrossesOnceAndRearmsWithoutChangingLegacyRules(t *testing.T) {
 		t.Fatalf("live evaluator and simulation differ: %+v err=%v", matches, err)
 	}
 }
+
+func TestTargetWindowSharesCameraCooldownAfterReidentification(t *testing.T) {
+	st := ruleTestStore(t)
+	ctx := context.Background()
+	def := catRule("window.count_reached")
+	def.When.Confirmation = nil
+	def.When.Window = &RuleWindow{WindowMS: 20000, MinHits: 8, TriggerMode: "threshold_crossing", CountScope: "target"}
+	def.Then.Deduplication = "rule_camera"
+	def.Then.CooldownSeconds = 240
+	if _, err := CreateRule(ctx, st, def, "test"); err != nil {
+		t.Fatal(err)
+	}
+	// Each group reaches eight hits on a distinct track. Restart the evaluator
+	// to make the second and third groups read the durable cooldown.
+	for group, offset := range []int64{0, 10000, 240000} {
+		evaluator := NewCustomEvaluator(st)
+		for hit := 0; hit < 8; hit++ {
+			d := observation(group*8+hit, true)
+			d.WallTimeMS = 10000 + offset + int64(hit)*1000
+			d.TrackID = fmt.Sprint("track", group)
+			d.SessionID = fmt.Sprint("session", group)
+			if err := evaluator.Evaluate(ctx, d, "home", testCalibration()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	matches, err := st.ListPendingRuleMatches(ctx, 10)
+	if err != nil || len(matches) != 2 {
+		t.Fatalf("matches=%v err=%v", matches, err)
+	}
+	for _, m := range matches {
+		if m.OccurredAt != 17000 && m.OccurredAt != 257000 {
+			t.Fatalf("match inside cooldown at %d", m.OccurredAt)
+		}
+	}
+}

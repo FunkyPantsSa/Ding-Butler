@@ -1068,6 +1068,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  quiet_hours: { $ref: '#/components/schemas/QuietHours' }
                   analysis_fps: { type: integer, description: 分析帧率 1-15，默认 5 }
                   enabled_detectors: { type: array, items: { type: string } }
                   confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 全局最小置信度，0-1 之间，默认 0.5 }
@@ -1087,6 +1088,7 @@ paths:
             schema:
               type: object
               properties:
+                quiet_hours: { $ref: '#/components/schemas/QuietHours' }
                 confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 小于此置信度的检测不入库、不展示、不参与告警；仍须满足对应业务规则 }
                 channels: { type: array, items: { type: string }, example: [console, qq] }
                 webhook_url: { type: string, writeOnly: true, description: 通用 Webhook 地址，空字符串清除 }
@@ -1758,6 +1760,14 @@ components:
       in: cookie
       name: mb_session
   schemas:
+    QuietHours:
+      type: object
+      description: 每日北京时间区间，含开始、不含结束。结束早于开始表示跨午夜。
+      required: [mode]
+      properties:
+        mode: { type: string, enum: ['off', mute_alerts, pause_analysis] }
+        start: { type: string, example: '23:00' }
+        end: { type: string, example: '07:00' }
     QQBotSettings:
       type: object
       description: 启用 qq 渠道须填写 QQ 开放平台凭据、接收类型和对应的 OpenID。

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -15,6 +16,7 @@ from analyzer.analysis_resolution import RESOLUTION_LIMITS, resize_for_analysis
 from analyzer.confidence import DEFAULT_CONFIDENCE_THRESHOLD, meets_confidence
 from analyzer.confidence import confidence_threshold as normalize_threshold
 from analyzer.detectors.pipeline import DetectorPipeline
+from analyzer.intel_capture import IntelCapture
 from analyzer.models.audio import AudioListener
 from analyzer.publisher import EventPublisher
 from analyzer.runtime_log import FailureLog
@@ -130,6 +132,7 @@ class StreamSession:
         self._logged_first_frame = False
         self._awaiting_keyframe = False
         self._jpeg_lock = threading.Lock()
+        self._latest_frame: Optional[np.ndarray] = None
         self._latest_jpeg: Optional[bytes] = None
         self._latest_frame_is_synthetic = False
         self._last_frame_ts = time.time()
@@ -255,9 +258,20 @@ class StreamSession:
             except queue.Full:
                 pass
 
+    @property
+    def has_frame(self) -> bool:
+        return self._latest_frame is not None
+
+    def _encode_preview_locked(self) -> Optional[bytes]:
+        if self._latest_jpeg is None and self._latest_frame is not None:
+            ok, buf = cv2.imencode(".jpg", self._latest_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if ok:
+                self._latest_jpeg = buf.tobytes()
+        return self._latest_jpeg
+
     def get_latest_jpeg(self) -> Optional[bytes]:
         with self._jpeg_lock:
-            return self._latest_jpeg
+            return self._encode_preview_locked()
 
     def _clear_live_detections(self) -> None:
         with self._live_lock:
@@ -281,11 +295,11 @@ class StreamSession:
     def get_latest_camera_jpeg(self) -> Optional[bytes]:
         """Return a fresh camera frame, never a synthetic offline fallback."""
         with self._jpeg_lock:
-            if self._latest_jpeg is None or self._latest_frame_is_synthetic:
+            if self._latest_frame_is_synthetic:
                 return None
             if time.time() - self._last_frame_ts > 5.0:
                 return None
-            return self._latest_jpeg
+            return self._encode_preview_locked()
 
     def get_camera_snapshot_with_boxes(self) -> Optional[tuple[bytes, bytes, int]]:
         with self._live_lock:
@@ -334,11 +348,10 @@ class StreamSession:
         return raw.tobytes(), boxed.tobytes(), frame_ms
 
     def _update_latest_jpeg(self, frame: np.ndarray, is_synthetic: bool = False) -> None:
-        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-        if ok:
-            with self._jpeg_lock:
-                self._latest_jpeg = buf.tobytes()
-                self._latest_frame_is_synthetic = is_synthetic
+        with self._jpeg_lock:
+            self._latest_frame = frame
+            self._latest_jpeg = None
+            self._latest_frame_is_synthetic = is_synthetic
             self._last_frame_ts = time.time()
 
     def _release_cap(self) -> None:
@@ -357,7 +370,7 @@ class StreamSession:
         while not self._stop.wait(3.0):
             if self.source_url.startswith("mock://") or not self.source_url:
                 continue
-            if self._latest_jpeg is None:
+            if not self.has_frame:
                 continue  # 尚无首帧，cap 初始化中，跳过
             stale_for = time.time() - self._last_frame_ts
             if stale_for > 10.0:
@@ -369,7 +382,10 @@ class StreamSession:
     def _decode_loop(self) -> None:
         interval = 1.0 / self.target_fps
         is_mock = self.source_url.startswith("mock://") or not self.source_url
-        last_t = time.time()
+        next_sample = 0.0
+        live_source = self.source_url.startswith(("rtsp://", "rtsps://", "http://", "https://"))
+        use_intel = os.getenv("ANALYZER_VIDEO_DECODER") == "vaapi" and self.source_url.startswith(("rtsp://", "rtsps://"))
+        retry_intel_at = 0.0
         fps_count = 0
         fps_t0 = time.time()
 
@@ -385,16 +401,26 @@ class StreamSession:
                 if not is_mock:
                     cap = self._cap_ref.get("cap")
                     if cap is None:
-                        if self.source_url.startswith(("rtsp://", "rtsps://", "http://", "https://")):
+                        if use_intel and time.monotonic() >= retry_intel_at:
+                            try:
+                                cap = IntelCapture(self.source_url, self.target_fps, self._stop)
+                                self._cap_ref["cap"] = cap
+                                self.input_fps, self.input_codec = cap.input_fps, cap.codec
+                                self.decoder_backend = "FFmpeg/VAAPI"
+                                self._awaiting_keyframe = False
+                            except Exception as exc:
+                                retry_intel_at = time.monotonic() + 60
+                                self._failures.failed("hardware_decode", type(exc).__name__)
+                        if cap is None and live_source:
                             # Both timeout properties are open-only in FFmpeg.
                             cap = cv2.VideoCapture(self.source_url, cv2.CAP_FFMPEG, [
                                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000,
                                 cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000,
                             ])
-                        else:
+                        elif cap is None:
                             cap = cv2.VideoCapture(self.source_url)
                         self._cap_ref["cap"] = cap
-                        if cap is not None and cap.isOpened():
+                        if cap is not None and not isinstance(cap, IntelCapture) and cap.isOpened():
                             try:
                                 self.input_fps = round(float(cap.get(cv2.CAP_PROP_FPS)), 2)
                                 self.input_codec = self._fourcc_name(cap.get(cv2.CAP_PROP_FOURCC))
@@ -407,8 +433,26 @@ class StreamSession:
                             except cv2.error:
                                 # Some OpenCV backends do not expose stream metadata.
                                 self._awaiting_keyframe = False
-                    if cap is not None and cap.isOpened():
-                        ok, f = cap.read()
+                    hardware = isinstance(cap, IntelCapture)
+                    if hardware or (cap is not None and cap.isOpened()):
+                        if hardware:
+                            try:
+                                ok, f = cap.read()
+                                if ok:
+                                    self._failures.recovered("hardware_decode")
+                            except (OSError, EOFError, cv2.error) as exc:
+                                retry_intel_at = time.monotonic() + 60
+                                self._failures.failed("hardware_decode", type(exc).__name__)
+                                ok = False
+                        elif live_source:
+                            # Drain the live decoder, converting only sampled frames to BGR.
+                            ok = cap.grab()
+                            if ok and not self._awaiting_keyframe and time.monotonic() < next_sample:
+                                continue
+                            if ok:
+                                ok, f = cap.retrieve()
+                        else:
+                            ok, f = cap.read()
                         if ok:
                             if not _frame_ready_for_preview(cap, self._awaiting_keyframe):
                                 continue
@@ -452,8 +496,8 @@ class StreamSession:
                 self.frame_height, self.frame_width = frame.shape[:2]
 
                 now = time.time()
-                if now - last_t >= interval:
-                    last_t = now
+                if isinstance(self._cap_ref.get("cap"), IntelCapture) or time.monotonic() >= next_sample:
+                    next_sample = time.monotonic() + interval
                     pts_ms = int(now * 1000)
                     analysis_frame = resize_for_analysis(frame, self.analysis_resolution)
                     self.analysis_height, self.analysis_width = analysis_frame.shape[:2]
@@ -464,7 +508,7 @@ class StreamSession:
                         self.decode_fps = round(fps_count / (now - fps_t0), 2)
                         fps_count = 0
                         fps_t0 = now
-                else:
+                elif not live_source or frame_is_synthetic:
                     time.sleep(min(0.05, interval / 2))
             except Exception as exc:  # noqa: BLE001
                 self._failures.failed("decode", type(exc).__name__)

@@ -272,7 +272,9 @@ export interface QQNotificationSettings {
   wait_for_snapshot?: boolean
 }
 
+export interface QuietHours { mode: 'off' | 'pause_analysis' | 'mute_alerts'; start: string; end: string }
 export interface NotificationSettings {
+  quiet_hours?: QuietHours
   channels?: string[]
   webhook_url_configured?: boolean
   feishu_webhook_configured?: boolean
@@ -284,6 +286,7 @@ export interface NotificationSettings {
 }
 
 export interface NotificationSettingsUpdate {
+  quiet_hours?: QuietHours
   channels?: string[]
   webhook_url?: string
   feishu_webhook?: string

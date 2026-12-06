@@ -235,7 +235,7 @@ func (c *Consumer) HandleRawDetection(ctx context.Context, rawJSON string) error
 	// state or seed a spatial baseline. Ineligible observations are dropped like
 	// confidence-rejected ones; already confirmed durable matches still finish
 	// materialization independently in ProcessPendingRuleMatches.
-	eligible, err := c.detectionEligible(ctx, p, streamObj)
+	eligible, muted, err := c.detectionEligible(ctx, p, streamObj)
 	if err != nil {
 		return err
 	}
@@ -269,6 +269,10 @@ func (c *Consumer) HandleRawDetection(ctx context.Context, rawJSON string) error
 		CreatedAt:          time.Now().UnixMilli(),
 	}); err != nil {
 		return err
+	}
+
+	if muted {
+		return nil
 	}
 
 	detInput := rules.DetectionInput{
@@ -383,15 +387,13 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 		}
 		items = append(items, item)
 	}
-	inserted, err := c.st.InsertBusinessEventWithOutboxAndClip(ctx, be, items, c.mediaClient != nil)
+	inserted, err := c.st.InsertBusinessEventWithOutbox(ctx, be, items)
 	if err != nil || !inserted {
 		return err
 	}
 
-	// Capture the immediate snapshot. Once the recording window closes, the
-	// archive worker can recover a missing snapshot from the event's footage.
+	// Continuous playback uses the persisted stream ID and occurrence time.
 	if c.mediaClient != nil {
-		be.ClipStatus = "pending"
 		snapshotStarted := time.Now()
 		mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		snap, snapshotErr := c.mediaClient.GetSnapshot(mCtx, &mediav1.GetSnapshotRequest{
@@ -436,7 +438,7 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 	// Reload current state: archiving, acknowledgement, or clearing may have
 	// completed while the immediate snapshot request was in flight.
 	c.broadcastArchivedEvent(ctx, beID)
-	log.Printf("[events] business_event id=%q type=%q stream_id=%q rule_id=%q notifications=%d snapshot_ready=%t clip_pending=%t elapsed_ms=%d", be.ID, be.EventType, be.StreamID, be.RuleID, len(items), be.SnapshotURL != "", c.mediaClient != nil, time.Since(started).Milliseconds())
+	log.Printf("[events] business_event id=%q type=%q stream_id=%q rule_id=%q notifications=%d snapshot_ready=%t elapsed_ms=%d", be.ID, be.EventType, be.StreamID, be.RuleID, len(items), be.SnapshotURL != "", time.Since(started).Milliseconds())
 	return nil
 }
 

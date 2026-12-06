@@ -50,6 +50,13 @@ func (h *Handler) saveNotificationSettings(ctx context.Context, obj map[string]a
 			obj[key] = strings.TrimSpace(address)
 		}
 	}
+	if input, ok := obj["quiet_hours"]; ok {
+		var quiet store.QuietHours
+		data, err := json.Marshal(input)
+		if err != nil || json.Unmarshal(data, &quiet) != nil || !quiet.Valid() {
+			return http.StatusBadRequest, errors.New("请选择静默方式，并设置不同的开始与结束时间")
+		}
+	}
 	qqInput, updateQQ := obj["qq_bot"]
 	_, updateChannels := obj["channels"]
 	for key, value := range current {

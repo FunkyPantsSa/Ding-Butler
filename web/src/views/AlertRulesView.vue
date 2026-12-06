@@ -1,68 +1,84 @@
 <template>
   <div class="rules-view">
     <header class="page-heading">
-      <div><h2>自定义告警规则</h2><p class="muted">组合已有识别能力、区域和时间条件；每条告警保留触发规则与观测证据。</p></div>
+      <div><h2>告警规则</h2></div>
       <div class="actions"><button class="btn" :disabled="loading || busy" @click="load">刷新</button><button class="btn btn-primary" :disabled="loading || !!loadError || busy || saving" @click="openNew()">＋ 新建规则</button></div>
     </header>
     <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
     <p v-if="actionError" class="error" role="alert">{{ actionError }}</p>
     <p v-if="message" class="success" role="status">{{ message }}</p>
-    <div class="rule-overview">
-      <div class="card"><span class="muted">自定义规则</span><strong>{{ customRules.length }}</strong><small>{{ customRules.filter(rule => rule.definition.enabled).length }} 条已启用</small></div>
-      <div class="card"><span class="muted">当前可用能力</span><strong>{{ capabilities.filter(item => (item.status === 'available' || item.status === 'partial')).length }} / {{ capabilities.length }}</strong><small>以分析服务实际加载状态为准</small></div>
-      <div class="card"><span class="muted">规则暂停</span><strong>{{ records.filter(rule => rule.definition.enabled && rule.runtime_status !== 'available' && rule.runtime_status !== 'active' && rule.runtime_status !== 'partial').length }}</strong><small>查看每条规则的暂停原因</small></div>
-    </div>
-    <details class="card capability-panel"><summary>识别能力与运行状态</summary><p class="muted">可保存暂不可用的能力，恢复后参与新观测评估。音频没有画面坐标，不能绑定视觉区域。</p><div class="capabilities"><div v-for="item in capabilities" :key="item.id"><strong>{{ item.label }}</strong><span :class="['badge', item.status === 'available' ? 'badge-ok' : 'badge-neutral']">{{ statusLabel(item.status) }}</span><small v-if="item.reason" class="muted">{{ item.reason }}</small></div></div></details>
-    <section class="card templates"><div><h3>从常用场景开始</h3><p class="muted">选择模板后，绑定摄像头和已标定区域即可保存。</p></div><div class="actions"><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.entered')">猫进入区域</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.exited')">猫离开与计时</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.dwell_threshold')">区域连续驻留</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('window.count_reached')">火焰窗口确认</button></div></section>
+    <details class="card quiet-panel" @toggle="loadQuietWhenOpened">
+      <summary>每日静默时段 <small class="muted">{{ quietSummary }}</small></summary>
+      <form class="fields" @submit.prevent="saveQuiet">
+        <label>全部摄像头<select class="input" v-model="quiet.mode" :disabled="!quietLoaded || quietBusy"><option value="off">关闭静默</option><option value="pause_analysis">暂停分析，继续录像</option><option value="mute_alerts">保留分析，仅暂停告警</option></select></label>
+        <template v-if="quiet.mode !== 'off'"><label>开始（北京时间）<input class="input" :disabled="quietBusy" type="time" v-model="quiet.start" required /></label><label>结束（可跨午夜）<input class="input" :disabled="quietBusy" type="time" v-model="quiet.end" required /></label></template>
+        <button class="btn" :disabled="!quietLoaded || quietBusy">保存静默设置</button>
+      </form>
+      <p v-if="quietMessage" role="status">{{ quietMessage }}</p>
+    </details>
+    <details class="card templates"><summary>从常用场景新建</summary><div class="actions">
+      <button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openSofa">猫咪待在沙发</button>
+<button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.entered')">猫进入区域</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.exited')">猫离开与计时</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.dwell_threshold')">区域连续驻留</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('window.count_reached')">火焰窗口确认</button></div></details>
     <section>
       <div class="list-heading"><h3>我的规则</h3><label class="muted"><input v-model="enabledOnly" type="checkbox" /> 只显示已启用</label></div>
       <p v-if="loading" class="card muted" role="status">正在加载告警规则…</p>
-      <p v-else-if="!visibleRules.length" class="card empty">{{ enabledOnly ? '没有已启用的自定义规则。' : '还没有自定义规则，从上方模板创建第一条。' }}</p>
+      <p v-else-if="!visibleRules.length" class="card empty">{{ enabledOnly ? '没有已启用的自定义规则。' : '还没有自定义规则，点击「新建规则」或选择常用场景。' }}</p>
       <div class="rule-list"><article v-for="rule in visibleRules" :key="rule.id" class="card rule-card">
         <div class="list-heading"><div><h3>{{ rule.definition.name }}</h3><small class="muted">修订 {{ rule.revision }} · {{ streamNames(rule.definition.scope.stream_ids) }}</small></div><span :class="['badge', rule.definition.enabled ? (rule.runtime_status === 'available' || rule.runtime_status === 'active' ? 'badge-ok' : 'badge-medium') : 'badge-neutral']">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span></div>
         <p>{{ rule.summary }}</p><p v-if="rule.reason" class="warning">{{ rule.reason }}</p>
-        <div class="actions"><button class="btn" :disabled="busy || loading || saving" @click="openEdit(rule)">编辑</button><button class="btn" :disabled="busy || loading || saving" @click="copyRule(rule)">复制</button><button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button><button class="btn" :disabled="busy || loading || saving" @click="openSimulation(rule)">历史试运行</button><button class="btn" :disabled="busy || loading || saving" @click="archiveTarget = rule">归档</button></div>
+        <div class="actions">
+          <button class="btn" :disabled="busy || loading || saving" @click="openEdit(rule)">编辑</button>
+          <button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button>
+          <details><summary>更多操作</summary><div class="actions">
+            <button class="btn" :disabled="busy || loading || saving" @click="openSimulation(rule)">历史试运行</button>
+            <button class="btn" :disabled="busy || loading || saving" @click="copyRule(rule)">复制</button>
+            <button class="btn" :disabled="busy || loading || saving" @click="archiveTarget = rule">归档</button>
+          </div></details>
+        </div>
       </article></div>
     </section>
-    <details class="card builtin-list"><summary>内置规则与默认模板（{{ builtinRules.length }}）</summary><p class="muted">现有告警继续用于验证识别和通知链路，复杂的照护规则保留原有语义。</p><RouterLink class="btn" to="/alerts">管理内置告警参数</RouterLink><div v-for="rule in builtinRules" :key="rule.id" class="builtin-row"><div><strong>{{ rule.definition.name }}</strong><p class="muted">{{ rule.summary }}</p><small v-if="rule.reason" class="warning">{{ rule.reason }}</small></div><span class="badge badge-neutral">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span><button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button></div></details>
+    <details class="card capability-panel"><summary>识别能力状态</summary><div class="capabilities"><div v-for="item in capabilities" :key="item.id"><strong>{{ item.label }}</strong><span>{{ statusLabel(item.status) }}</span><small v-if="item.reason">{{ item.reason }}</small></div></div></details>
+    <details class="card builtin-list"><summary>内置规则与默认模板（{{ builtinRules.length }}）</summary><RouterLink class="btn" to="/alerts">管理内置告警参数</RouterLink><div v-for="rule in builtinRules" :key="rule.id" class="builtin-row"><div><strong>{{ rule.definition.name }}</strong><p class="muted">{{ rule.summary }}</p><small v-if="rule.reason" class="warning">{{ rule.reason }}</small></div><span class="badge badge-neutral">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span><button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button></div></details>
 
     <section v-if="editing" ref="editor" class="card rule-editor" tabindex="-1" aria-labelledby="rule-editor-title">
       <div class="list-heading"><h3 id="rule-editor-title" tabindex="-1">{{ editingId ? '编辑规则' : '新建规则' }}</h3><button class="btn" :disabled="saving" @click="closeEditor">关闭</button></div>
       <form @submit.prevent="saveRule">
-        <fieldset :disabled="saving"><legend>1 · 目标与触发条件</legend><div class="fields">
+        <fieldset :disabled="saving"><legend>观察什么</legend><div class="fields">
           <label for="rule-name">规则名称<input id="rule-name" v-model="draft.name" class="input" required maxlength="100" /></label>
-          <label for="rule-description">说明（可选）<input id="rule-description" v-model="draft.description" class="input" maxlength="1000" /></label>
           <label for="rule-stream">摄像头<select id="rule-stream" v-model="draft.streamId" class="input" required @change="changeStream"><option value="" disabled>请选择摄像头</option><option v-for="stream in streams" :key="stream.id" :value="stream.id">{{ stream.name || stream.id }}</option></select></label>
           <label for="rule-capability">识别能力<select id="rule-capability" v-model="draft.capability" class="input" @change="changeCapability"><option v-for="item in capabilities" :key="item.id" :value="item.id">{{ item.label }} · {{ statusLabel(item.status) }}</option></select></label>
           <label v-if="draft.capability === 'PET'" for="rule-species">宠物类别<select id="rule-species" v-model="draft.species" class="input"><option value="">猫与狗</option><option value="cat">仅猫</option><option value="dog">仅狗</option></select></label>
           <label for="rule-trigger">触发方式<select id="rule-trigger" v-model="draft.trigger" class="input"><option value="detection.match">检测匹配</option><option value="window.count_reached">窗口内累计命中</option><template v-if="selectedCapability?.supports.includes('zone_transition')"><option value="zone.entered">确认进入区域</option><option value="zone.exited">确认离开区域</option><option value="zone.dwell_threshold">区域连续驻留超时</option></template><option v-if="draft.capability === 'POSE'" value="attribute.threshold">姿态属性阈值</option></select></label>
+          <label v-if="isZone || selectedCapability?.spatial" for="rule-zone">已标定区域<select id="rule-zone" v-model="draft.zoneId" class="input" :required="isZone || sofaPreset"><option value="">{{ isZone || sofaPreset ? '请选择区域' : '全部画面（不限定区域）' }}</option><option v-for="zone in selectedZones" :key="zone.id" :value="zone.id">{{ zone.name }}</option></select><small><RouterLink to="/calibration">前往区域标定</RouterLink></small></label>
+          <template v-if="draft.trigger === 'attribute.threshold'"><label for="rule-attribute">属性<select id="rule-attribute" v-model="draft.attribute" class="input"><option value="lying_sec">躺卧时间（秒）</option><option value="still_sec">静止时间（秒）</option><option value="energy">动作能量（0–1）</option><option value="stgcn_prob">跌倒复核分数（0–1）</option></select></label><label for="rule-attribute-operator">比较方式<select id="rule-attribute-operator" v-model="draft.attributeOperator" class="input"><option value="gte">大于或等于</option><option value="gt">大于</option><option value="lte">小于或等于</option><option value="lt">小于</option><option value="eq">等于</option></select></label><label for="rule-attribute-value">属性阈值<input id="rule-attribute-value" v-model.number="draft.attributeValue" class="input" type="number" min="0" max="86400" step="any" /></label></template>
+          </div><p v-if="sourceDefinition && sourceDefinition.scope.stream_ids.length > 1" class="muted">完整摄像头范围：{{ streamNames(sourceDefinition.scope.stream_ids) }}。选择另一摄像头后，范围将改为仅该摄像头。</p><p v-if="sourceDefinition?.scope.modes && sourceDefinition.scope.modes.length > 1" class="muted">当前规则包含多种模式：{{ sourceDefinition.scope.modes.join('、') }}。选择另一模式将替换这一范围。</p><p v-if="selectedCapability?.reason" class="warning">{{ selectedCapability.reason }}</p></fieldset>
+        <fieldset v-if="draft.trigger==='window.count_reached' || draft.trigger==='zone.dwell_threshold'" :disabled="saving"><legend>何时提醒</legend><div class="fields">
+          <label v-if="draft.trigger==='window.count_reached'" for="window-duration">滚动窗口（秒）<input id="window-duration" v-model.number="draft.windowSeconds" class="input" type="number" min="0.1" max="3600" step="0.001" /></label><label v-if="draft.trigger==='window.count_reached'" for="window-hits">最少命中次数<input id="window-hits" v-model.number="draft.minHits" class="input" type="number" min="1" max="1000" /></label>
+          <label v-if="draft.trigger === 'zone.dwell_threshold'" for="dwell-duration">连续驻留阈值（秒）<input id="dwell-duration" v-model.number="draft.durationSeconds" class="input" type="number" min="0.1" max="86400" step="0.001" required /></label>
+        </div></fieldset>
+        <fieldset :disabled="saving"><legend>提醒方式</legend><div class="fields">
+          <label for="rule-severity">告警等级<select id="rule-severity" v-model="draft.severity" class="input"><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
+          <label for="rule-cooldown">冷却时间（秒）<input id="rule-cooldown" v-model.number="draft.cooldownSeconds" class="input" type="number" min="0" max="86400" /><small class="muted">{{ draft.cooldownScope === 'rule_entity_session' ? '仅限同一跟踪目标，重新识别后单独计时。' : (draft.cooldownScope === 'once_per_visit' || (!draft.cooldownScope && isZone)) ? '每次区域访问单独计时。' : draft.cooldownScope === 'rule_zone' ? '同一区域共享冷却。' : '同一摄像头共享冷却，重新识别后仍有效。' }}</small><small v-if="draft.trigger === 'zone.dwell_threshold'" class="muted">冷却后，仍在区内的目标会在下一次有效观测时重新判断。</small></label>
+          <label for="rule-enabled" class="checkbox-field"><input id="rule-enabled" v-model="draft.enabled" type="checkbox" /> 保存后启用</label>
+        </div></fieldset>
+        <details class="advanced"><summary>高级设置</summary><fieldset :disabled="saving"><legend>筛选、时段与重复提醒</legend><div class="fields">
+          <label for="rule-description">说明（可选）<input id="rule-description" v-model="draft.description" class="input" maxlength="1000" /></label>
           <label for="rule-confidence-inherit" class="checkbox-field"><input id="rule-confidence-inherit" v-model="draft.inheritConfidence" type="checkbox" /> 继承全局置信度门槛</label>
           <label for="rule-confidence">最低置信度<input id="rule-confidence" v-model.number="draft.confidence" :disabled="draft.inheritConfidence" class="input" type="number" :min="confidenceFloor" max="1" step="any" /><small class="muted">不能低于全局接收门槛 {{ confidenceFloor }}</small></label>
           <label v-if="draft.capability === 'POSE'" for="rule-posture">姿态筛选<select id="rule-posture" v-model="draft.posture" class="input"><option value="">任意姿态</option><option value="stand">站立</option><option value="sit">坐姿</option><option value="lie">躺卧</option></select></label>
           <template v-if="draft.capability === 'PERSON' || draft.capability === 'POSE'"><label for="rule-is-child">儿童属性筛选<select id="rule-is-child" v-model="draft.isChild" class="input"><option value="">不限定</option><option value="true">检测器标记为儿童</option><option value="false">检测器标记为非儿童</option></select></label><label v-if="draft.capability === 'PERSON'" for="rule-moved">移动状态<select id="rule-moved" v-model="draft.moved" class="input"><option value="">不限定</option><option value="true">已检测到移动</option><option value="false">未检测到移动</option></select></label><label v-if="draft.capability === 'POSE'" for="rule-fall-candidate">跌倒候选<select id="rule-fall-candidate" v-model="draft.fallCandidate" class="input"><option value="">不限定</option><option value="true">存在跌倒候选</option><option value="false">无跌倒候选</option></select></label></template>
-          <template v-if="draft.trigger === 'attribute.threshold'"><label for="rule-attribute">属性<select id="rule-attribute" v-model="draft.attribute" class="input"><option value="lying_sec">躺卧时间（秒）</option><option value="still_sec">静止时间（秒）</option><option value="energy">动作能量（0–1）</option><option value="stgcn_prob">跌倒复核分数（0–1）</option></select></label><label for="rule-attribute-operator">比较方式<select id="rule-attribute-operator" v-model="draft.attributeOperator" class="input"><option value="gte">大于或等于</option><option value="gt">大于</option><option value="lte">小于或等于</option><option value="lt">小于</option><option value="eq">等于</option></select></label><label for="rule-attribute-value">属性阈值<input id="rule-attribute-value" v-model.number="draft.attributeValue" class="input" type="number" min="0" max="86400" step="any" /></label></template>
-        </div><p v-if="sourceDefinition && sourceDefinition.scope.stream_ids.length > 1" class="muted">完整摄像头范围：{{ streamNames(sourceDefinition.scope.stream_ids) }}。选择另一摄像头后，范围将改为仅该摄像头。</p><p v-if="sourceDefinition?.scope.modes && sourceDefinition.scope.modes.length > 1" class="muted">当前规则包含多种模式：{{ sourceDefinition.scope.modes.join('、') }}。选择另一模式将替换这一范围。</p><p v-if="selectedCapability?.reason" class="warning">{{ selectedCapability.reason }}</p></fieldset>
-        <fieldset v-if="isZone || selectedCapability?.spatial" :disabled="saving"><legend>2 · {{ isZone ? '区域与连续确认' : '区域筛选（可选）' }}</legend><div class="fields">
-          <label for="rule-zone">已标定区域<select id="rule-zone" v-model="draft.zoneId" class="input" :required="isZone"><option value="">{{ isZone ? '请选择区域' : '全部画面（不限定区域）' }}</option><option v-for="zone in selectedZones" :key="zone.id" :value="zone.id">{{ zone.name }}</option></select><small><RouterLink to="/calibration">前往区域标定</RouterLink></small></label>
           <label v-if="isZone" for="inside-hits">进入连续确认次数<input id="inside-hits" v-model.number="draft.insideHits" class="input" type="number" min="1" max="20" /></label>
           <label v-if="isZone" for="outside-hits">离开连续确认次数<input id="outside-hits" v-model.number="draft.outsideHits" class="input" type="number" min="1" max="20" /></label>
           <label v-if="isZone" for="lost-grace">短遮挡宽限（秒）<input id="lost-grace" v-model.number="draft.graceSeconds" class="input" type="number" min="0.1" max="60" step="0.001" /></label>
           <label v-if="isZone" for="max-gap">连续观测最大间隔（秒）<input id="max-gap" v-model.number="draft.gapSeconds" class="input" type="number" min="0.1" max="60" step="0.001" /></label>
-          <label v-if="draft.trigger === 'zone.dwell_threshold'" for="dwell-duration">连续驻留阈值（秒）<input id="dwell-duration" v-model.number="draft.durationSeconds" class="input" type="number" min="0.1" max="86400" step="0.001" required /></label>
-        <label v-if="draft.trigger === 'zone.dwell_threshold'" for="dwell-repeat">重复提醒间隔（秒）<input id="dwell-repeat" v-model.number="draft.repeatSeconds" class="input" type="number" min="0" max="86400" /><small class="muted">0 表示每次访问仅提醒一次。</small></label></div><p v-if="isZone" class="muted">新分析会话中首次看到区内目标仅建立基线。宽限内恢复同一跟踪轨迹时，短遮挡计入估算停留。跟踪器可能提前结束轨迹；失联时不会产生离开告警。进入、离开每次访问各触发一次。</p><p v-if="selectedStreamStale" class="warning">当前标定已过期；请重新标定后启用区域规则。</p></fieldset>
-        <fieldset v-if="draft.trigger === 'window.count_reached'" :disabled="saving"><legend>2 · 检测窗口</legend><div class="fields"><label for="window-duration">滚动窗口（秒）<input id="window-duration" v-model.number="draft.windowSeconds" class="input" type="number" min="0.1" max="3600" step="0.001" /></label><label for="window-hits">最少命中次数<input id="window-hits" v-model.number="draft.minHits" class="input" type="number" min="1" max="1000" /></label>
-          <label for="window-trigger-mode">窗口触发方式<select id="window-trigger-mode" v-model="draft.windowTriggerMode" class="input"><option value="threshold_crossing">首次达标时触发</option><option value="every_hit">达标后每次命中均触发</option></select></label>
-          <label for="window-count-scope">窗口计数范围<select id="window-count-scope" v-model="draft.windowCountScope" class="input"><option value="">{{ draft.windowTriggerMode === 'every_hit' ? '沿用原计数范围' : (windowTracksTargets ? '默认按同一目标' : '默认按同一摄像头') }}</option><option value="camera">同一摄像头</option><option v-if="windowTracksTargets" value="target">同一分析会话内的目标</option></select></label>
-        </div><p class="muted">选择首次达标时触发后，窗口计数降到门槛以下才会再次触发。窗口计数范围可与通知冷却范围分别设置。</p></fieldset>
-        <fieldset :disabled="saving"><legend>3 · 生效范围与告警动作</legend><div class="fields">
+          <label v-if="draft.trigger === 'zone.dwell_threshold'" for="dwell-repeat">重复提醒间隔（秒）<input id="dwell-repeat" v-model.number="draft.repeatSeconds" class="input" type="number" min="0" max="86400" /><small class="muted">0 表示每次访问仅提醒一次。</small></label>
+          <label v-if="draft.trigger==='window.count_reached'" for="window-trigger-mode">窗口触发方式<select id="window-trigger-mode" v-model="draft.windowTriggerMode" class="input"><option value="threshold_crossing">首次达标时触发</option><option value="every_hit">达标后每次命中均触发</option></select></label>
+          <label v-if="draft.trigger==='window.count_reached'" for="window-count-scope">窗口计数范围<select id="window-count-scope" v-model="draft.windowCountScope" class="input"><option value="">{{ draft.windowTriggerMode === 'every_hit' ? '沿用原计数范围' : (windowTracksTargets ? '默认按同一目标' : '默认按同一摄像头') }}</option><option value="camera">同一摄像头</option><option v-if="windowTracksTargets" value="target">同一分析会话内的目标</option></select></label>
           <label for="rule-mode">摄像头模式<select id="rule-mode" v-model="draft.mode" class="input"><option value="">全部模式</option><option value="home">居家</option><option value="away">无人值守</option><option value="pet">宠物看护</option><option value="night">夜间</option></select></label>
           <label for="rule-schedule" class="checkbox-field"><input id="rule-schedule" v-model="draft.scheduleEnabled" type="checkbox" /> 限定每天生效时段</label><template v-if="draft.scheduleEnabled"><label for="schedule-timezone">时区<input id="schedule-timezone" v-model="draft.timezone" class="input" required maxlength="64" placeholder="Asia/Shanghai" /><small class="muted">默认 Asia/Shanghai 为北京时间。</small></label><label for="schedule-start">每天开始<input id="schedule-start" v-model="draft.scheduleStart" class="input" type="time" required /></label><label for="schedule-end">每天结束<input id="schedule-end" v-model="draft.scheduleEnd" class="input" type="time" required /><small class="muted">结束早于开始表示跨越午夜。</small></label></template>
           <label for="rule-event-type">事件类型（留空自动生成）<input id="rule-event-type" v-model="draft.eventType" class="input" maxlength="64" placeholder="例如 zone_enter" /></label>
-          <label for="rule-cooldown-scope">去重与冷却范围<select id="rule-cooldown-scope" v-model="draft.cooldownScope" class="input"><option value="">使用当前触发方式默认值</option><option v-if="isZone" value="once_per_visit">每次区域访问</option><option value="rule_entity_session">同一会话内目标</option><option value="rule_camera">同一摄像头</option><option v-if="isZone" value="rule_zone">同一区域</option></select></label>
-          <label for="rule-severity">告警等级<select id="rule-severity" v-model="draft.severity" class="input"><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
-          <label for="rule-cooldown">冷却时间（秒）<input id="rule-cooldown" v-model.number="draft.cooldownSeconds" class="input" type="number" min="0" max="86400" /><small class="muted">0 表示不额外冷却；区域默认每次访问触发一次。</small><small v-if="draft.trigger === 'zone.dwell_threshold'" class="muted">冷却后，仍在区内的目标会在下一次有效观测时重新判断。</small></label>
-          <label for="rule-enabled" class="checkbox-field"><input id="rule-enabled" v-model="draft.enabled" type="checkbox" /> 保存后启用</label>
-        </div><p class="muted">通知继承系统已配置渠道，快照与事件视频沿用现有告警链路。范围重叠的多条规则可能各自产生通知。</p></fieldset>
+          <label for="rule-cooldown-scope">冷却适用范围<select id="rule-cooldown-scope" v-model="draft.cooldownScope" class="input"><option value="">默认范围</option><option v-if="isZone" value="once_per_visit">每次区域访问</option><option value="rule_entity_session">同一会话内目标</option><option value="rule_camera">同一摄像头</option><option v-if="isZone" value="rule_zone">同一区域</option></select></label>
+        </div></fieldset></details>
         <div v-if="validation" class="validation-box" aria-live="polite"><strong>{{ validation.valid ? '规则摘要' : '请检查以下字段' }}</strong><p v-if="validation.valid">{{ validation.summary }}</p><ul v-else class="error"><li v-for="error in validation.errors" :key="error.field"><a href="#rule-editor-title" @click.prevent="focusError(error.field)">{{ fieldLabel(error.field) }}：{{ error.message }}</a></li></ul><p v-if="validation.reason" class="warning">{{ validation.reason }}</p><p v-for="warning in validation.warnings || []" :key="warning" class="warning">{{ warning }}</p></div>
         <p v-if="saveError" class="error" role="alert">{{ saveError }}</p><p v-if="conflicted" class="warning">服务器上的规则已被修改。当前草稿已保留，请复制内容或重新加载最新版本后再保存。<button type="button" class="btn" :disabled="saving" @click="reloadEditing">载入最新修订</button></p>
         <div class="actions editor-actions"><button type="button" class="btn" :disabled="saving" @click="openDraftSimulation">试运行当前草稿</button><button type="button" class="btn" :disabled="saving || validating" @click="validateRule">{{ validating ? '校验中…' : '预览规则摘要' }}</button><button type="submit" class="btn btn-primary" :disabled="saving || validating || conflicted">{{ saving ? '保存中…' : '保存规则' }}</button><span class="muted">{{ editingId ? `基于修订 ${editingRevision} 保存` : '新规则仅影响保存后的观测' }}</span></div>
@@ -79,6 +95,36 @@ import { RouterLink } from 'vue-router'
 import { api, type StreamItem, type AlertSeverity } from '../api/client'
 import { alertRulesAPI, type AlertCapability, type AlertRuleRecord, type RuleDefinition, type RuleTrigger, type RuleValidation, type RuleSimulation } from '../api/alertRules'
 
+const sofaPreset = ref(false)
+const quiet = reactive({ mode: 'off' as 'off' | 'mute_alerts' | 'pause_analysis', start: '23:00', end: '07:00' })
+const quietLoaded = ref(false), quietBusy = ref(false), quietMessage = ref(''), quietSummary = ref('')
+function describeQuiet() {
+  return quiet.mode === 'off' ? '关闭' : `${quiet.start}–${quiet.end} · ${quiet.mode === 'pause_analysis' ? '暂停分析' : '暂停告警'}`
+}
+async function loadQuietWhenOpened(event: Event) {
+  if (!(event.target as HTMLDetailsElement).open || quietBusy.value) return
+  quietBusy.value = true
+  quietLoaded.value = false
+  try {
+    const settings = await api.getSettings()
+    Object.assign(quiet, settings.quiet_hours || {mode: 'off'})
+    quietSummary.value = describeQuiet()
+    quietLoaded.value = true
+    quietMessage.value = ''
+  } catch { quietMessage.value = '读取失败，请收起后重新打开。' }
+  finally { quietBusy.value = false }
+}
+async function saveQuiet() {
+  if (quietBusy.value || !quietLoaded.value) return
+  if (quiet.mode !== 'off' && quiet.start === quiet.end) { quietMessage.value = '开始与结束时间必须不同。'; return }
+  quietBusy.value = true
+  try {
+    await api.updateNotificationSettings({quiet_hours: {...quiet}})
+    quietSummary.value = describeQuiet()
+    quietMessage.value = '已保存，每天按北京时间执行。'
+  } catch (error) { quietMessage.value = errorText(error, '保存失败') }
+  finally { quietBusy.value = false }
+}
 const records = ref<AlertRuleRecord[]>([]), capabilities = ref<AlertCapability[]>([]), streams = ref<StreamItem[]>([])
 const calibrations = ref<Record<string, any>>({}), confidenceFloor = ref(0.5)
 const loading = ref(false), busy = ref(false), loadError = ref(''), actionError = ref(''), message = ref(''), enabledOnly = ref(false)
@@ -106,7 +152,7 @@ function streamNames(ids: string[]) { return ids?.length ? ids.map(id => streams
 function formatTime(ms: number) { return new Date(ms).toLocaleString('zh-CN') }
 function errorText(error: any, fallback: string) { return error?.message || fallback }
 function fieldLabel(field: string) { return ({ name: '规则名称', 'scope.stream_ids': '摄像头', 'when.zone_id': '区域', 'when.confidence_threshold': '最低置信度', 'when.entity.capability': '识别能力', 'when.duration_ms': '连续驻留阈值', 'when.confirmation': '连续确认参数', 'then.cooldown_seconds': '冷却时间' } as Record<string, string>)[field] || field }
-function focusError(field: string) { const id = field.startsWith('scope') ? 'rule-stream' : field.includes('zone_id') ? 'rule-zone' : field.includes('confidence') ? 'rule-confidence' : field === 'name' ? 'rule-name' : 'rule-editor-title'; document.getElementById(id)?.focus() }
+function focusError(field: string) { const id = field.startsWith('scope') ? 'rule-stream' : field.includes('zone_id') ? 'rule-zone' : field.includes('confidence') ? 'rule-confidence' : field === 'name' ? 'rule-name' : 'rule-editor-title'; const el = document.getElementById(id); const details = el?.closest('details'); if (details) details.open = true; el?.focus() }
 async function load() {
   if (busy.value || saving.value) return
   const sequence = ++loadSequence; loading.value = true; loadError.value = ''
@@ -121,12 +167,19 @@ async function load() {
 async function showEditor() { if (simulatingDraft.value) closeSimulation(); const sequence = ++editorSequence; editing.value = true; validating.value = false; saveError.value = ''; validation.value = null; conflicted.value = false; await nextTick(); if (!active || !editing.value || sequence !== editorSequence) return; editor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }); editor.value?.focus() }
 function openNew(trigger: RuleTrigger = 'zone.entered') {
   if (saving.value || busy.value || loading.value) return
+  sofaPreset.value = false
   editingId.value = ''; editingRevision.value = 0; sourceDefinition.value = null
   Object.assign(draft, initialDraft(), { trigger, streamId: streams.value[0]?.id || '', capability: trigger === 'window.count_reached' ? 'FIRE' : 'PET', name: ({ 'zone.entered': '猫咪进入区域', 'zone.exited': '猫咪离开区域', 'zone.dwell_threshold': '猫咪区域驻留超时', 'window.count_reached': '明火窗口确认' } as Record<string, string>)[trigger] || '新告警规则', severity: trigger === 'window.count_reached' ? 'high' : 'medium' })
   void showEditor(); void refreshCapabilities()
 }
+function openSofa() {
+  openNew('window.count_reached')
+  sofaPreset.value = true
+  Object.assign(draft, { name: '猫咪待在沙发', capability: 'PET', severity: 'low', species: 'cat', windowSeconds: 20, minHits: 8, cooldownSeconds: 240, cooldownScope: 'rule_camera', windowCountScope: 'target', zoneId: selectedZones.value.find(zone => zone.name === '沙发')?.id || '' })
+}
 function openEdit(rule: AlertRuleRecord) {
   if (saving.value || busy.value || loading.value) return
+  sofaPreset.value = false
   const definition = rule.definition, when = definition.when
   sourceDefinition.value = JSON.parse(JSON.stringify(definition))
   editingId.value = rule.id; editingRevision.value = rule.revision
@@ -149,7 +202,7 @@ function buildDefinition(): RuleDefinition {
   if ((draft.capability === 'PERSON' || draft.capability === 'POSE') && draft.moved) attributes.moved = draft.moved
   if ((draft.capability === 'PERSON' || draft.capability === 'POSE') && draft.isChild) attributes.is_child = draft.isChild
   if (draft.capability === 'POSE' && draft.fallCandidate) attributes.fall_candidate = draft.fallCandidate
-  const definition: RuleDefinition = { schema_version: 1, name: draft.name.trim(), ...(draft.description.trim() ? { description: draft.description.trim() } : {}), enabled: draft.enabled, scope: { stream_ids: draft.streamId ? [draft.streamId] : [], ...(draft.mode ? { modes: [draft.mode] } : {}), ...(draft.scheduleEnabled ? { schedule: { start: draft.scheduleStart, end: draft.scheduleEnd, timezone: draft.timezone } } : {}) }, when: { event: draft.trigger, entity: { capability: draft.capability, ...(Object.keys(attributes).length ? { attributes } : {}) }, confidence_threshold: draft.inheritConfidence ? 0 : draft.confidence }, then: { event_type: draft.eventType.trim() || ({ 'zone.entered': 'zone_enter', 'zone.exited': 'zone_exit', 'zone.dwell_threshold': 'zone_dwell' } as Record<string, string>)[draft.trigger] || `custom_${draft.capability.toLowerCase()}`, severity: draft.severity, channels: 'inherit', deduplication: draft.cooldownScope || (isZone.value ? 'once_per_visit' : 'rule_entity_session'), cooldown_seconds: draft.cooldownSeconds } }
+  const definition: RuleDefinition = { schema_version: 1, name: draft.name.trim(), ...(draft.description.trim() ? { description: draft.description.trim() } : {}), enabled: draft.enabled, scope: { stream_ids: draft.streamId ? [draft.streamId] : [], ...(draft.mode ? { modes: [draft.mode] } : {}), ...(draft.scheduleEnabled ? { schedule: { start: draft.scheduleStart, end: draft.scheduleEnd, timezone: draft.timezone } } : {}) }, when: { event: draft.trigger, entity: { capability: draft.capability, ...(Object.keys(attributes).length ? { attributes } : {}) }, confidence_threshold: draft.inheritConfidence ? 0 : draft.confidence }, then: { event_type: draft.eventType.trim() || ({ 'zone.entered': 'zone_enter', 'zone.exited': 'zone_exit', 'zone.dwell_threshold': 'zone_dwell' } as Record<string, string>)[draft.trigger] || `custom_${draft.capability.toLowerCase()}`, severity: draft.severity, channels: 'inherit', deduplication: draft.cooldownScope || (isZone.value ? 'once_per_visit' : 'rule_camera'), cooldown_seconds: draft.cooldownSeconds } }
   if (draft.zoneId && selectedCapability.value?.spatial) definition.when.zone_id = draft.zoneId
   if (isZone.value) { definition.when.zone_id = draft.zoneId; definition.when.confirmation = { inside_hits: draft.insideHits, outside_hits: draft.outsideHits, lost_grace_ms: Math.round(draft.graceSeconds * 1000), max_observation_gap_ms: Math.round(draft.gapSeconds * 1000) } }
   if (draft.trigger === 'zone.dwell_threshold') { definition.when.duration_ms = Math.round(draft.durationSeconds * 1000); if (draft.repeatSeconds > 0) definition.then.repeat_every_seconds = draft.repeatSeconds }
@@ -261,10 +314,11 @@ onUnmounted(() => { active = false; loadSequence++; capabilitySequence++ })
 .rules-view { display: grid; gap: 20px; min-width: 0; }
 h2, h3, p { margin: 0; } h3 { font-size: 16px; } p { line-height: 1.7; } .muted { color: var(--muted); font-size: 13px; } small { font-size: 12px; }
 .page-heading, .list-heading, .actions, .templates { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; min-width: 0; }
+.quiet-panel form, .templates .actions {margin-top:16px} summary {cursor:pointer} .advanced {margin-top:20px} .quiet-panel small {margin-left:8px}
 .page-heading p { margin-top: 6px; } .actions { justify-content: flex-start; gap: 8px; } .actions > * { min-width: 0; max-width: 100%; }
 .rule-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; } .rule-overview .card { display: grid; gap: 6px; } .rule-overview strong { font-size: 28px; font-variant-numeric: tabular-nums; }
 .capability-panel summary, .builtin-list summary { cursor: pointer; font-weight: 600; } details > p { margin: 12px 0; } .capabilities { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; } .capabilities > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; } .capabilities small { flex-basis: 100%; }
-.templates { background: linear-gradient(120deg, rgba(59,130,246,.08), var(--panel)); } .templates p { margin-top: 6px; } .list-heading { margin-bottom: 12px; } .list-heading > div { min-width: 0; } .rule-list { display: grid; gap: 12px; } .rule-card { display: grid; gap: 12px; overflow-wrap: anywhere; } .rule-card .list-heading { margin: 0; } .rule-card .actions { padding-top: 4px; }
+.templates { display:block; background: linear-gradient(120deg, rgba(59,130,246,.08), var(--panel)); } .templates p { margin-top: 6px; } .list-heading { margin-bottom: 12px; } .list-heading > div { min-width: 0; } .rule-list { display: grid; gap: 12px; } .rule-card { display: grid; gap: 12px; overflow-wrap: anywhere; } .rule-card .list-heading { margin: 0; } .rule-card .actions { padding-top: 4px; }
 .badge-neutral { background: var(--panel-alt); color: var(--muted); } .error { color: #fca5a5; font-size: 13px; } .success { color: #86efac; font-size: 13px; } .warning { color: #fcd34d; font-size: 13px; } .empty { color: var(--muted); text-align: center; padding: 30px 16px; }
 .builtin-row { display: flex; align-items: center; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); } .builtin-row > div { flex: 1; min-width: 0; } .builtin-list > .btn { margin-top: 6px; }
 .rule-editor { scroll-margin-top: 20px; } fieldset { border: 0; border-top: 1px solid var(--border); min-width: 0; margin: 18px 0 0; padding: 16px 0 0; } legend { font-size: 14px; font-weight: 600; padding-right: 12px; } .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; } label { font-size: 13px; } .fields label, .simulation label { display: flex; flex-direction: column; gap: 7px; min-width: 0; } .input { width: 100%; min-width: 0; min-height: 40px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; } .fields .checkbox-field { flex-direction: row; align-items: center; padding-top: 24px; } fieldset > p { margin-top: 14px; } input[type='checkbox'] { accent-color: var(--accent); } .validation-box { margin-top: 20px; padding: 16px; background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; } .validation-box p { margin-top: 8px; } .editor-actions { margin-top: 20px; }

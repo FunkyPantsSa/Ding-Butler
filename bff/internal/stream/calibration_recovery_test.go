@@ -3,9 +3,11 @@ package stream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	analyzerv1 "github.com/ding-butler/mi-butler/api/gen/go/analyzer/v1"
 	commonv1 "github.com/ding-butler/mi-butler/api/gen/go/common/v1"
@@ -18,6 +20,7 @@ import (
 
 type calibrationRetryAnalyzer struct {
 	analyzerv1.AnalyzerServiceClient
+	closed     int
 	failResets int
 	resets     int
 	opened     int
@@ -37,6 +40,7 @@ func (a *calibrationRetryAnalyzer) OpenSession(_ context.Context, req *analyzerv
 }
 
 func (a *calibrationRetryAnalyzer) CloseSession(context.Context, *analyzerv1.CloseSessionRequest, ...grpc.CallOption) (*commonv1.Empty, error) {
+	a.closed++
 	return &commonv1.Empty{}, nil
 }
 
@@ -203,5 +207,39 @@ func TestStopAnalysisKeepsCalibrationPendingUntilExplicitStart(t *testing.T) {
 	}
 	if _, err := rdb.Get(ctx, "stream:calibration:pending:"+cam.ID).Result(); err != redis.Nil {
 		t.Fatalf("explicit StartAnalysis did not apply latest calibration: err=%v", err)
+	}
+}
+
+func TestScheduledPauseClosesAnalysisAndHonorsManualStopOnResume(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		a := &calibrationRetryAnalyzer{}
+		m, st, rdb := durableCalibrationManager(t, a)
+		ctx := context.Background()
+		cam, _ := st.GetStream(ctx, "cam1")
+		if err := m.StartStream(ctx, *cam); err != nil {
+			t.Fatal(err)
+		}
+		local := time.Now().In(time.FixedZone("UTC+8", 8*60*60))
+		window := fmt.Sprintf(`{"quiet_hours":{"mode":"pause_analysis","start":"%s","end":"%s"}}`, local.Add(-time.Hour).Format("15:04"), local.Add(time.Hour).Format("15:04"))
+		if err := st.PutSetting(ctx, "notifications", window); err != nil {
+			t.Fatal(err)
+		}
+		m.checkLeases(ctx)
+		if m.activeAnalyzerSessionID(ctx, cam.ID) != "" || !m.mediaReady[cam.ID] || a.closed != 1 {
+			t.Fatal("scheduled pause failed to release analysis and retain recorder")
+		}
+		if manual {
+			m.StopAnalysis(ctx, cam.ID)
+		}
+		if err := st.PutSetting(ctx, "notifications", `{}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := rdb.Del(ctx, "lock:lease_patrol").Err(); err != nil {
+			t.Fatal(err)
+		}
+		m.checkLeases(ctx)
+		if (m.activeAnalyzerSessionID(ctx, cam.ID) != "") == manual {
+			t.Fatalf("manual=%t session restore incorrect", manual)
+		}
 	}
 }

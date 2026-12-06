@@ -22,7 +22,7 @@ func TestRecordingManifestRecoversClosedFileAfterIndexFailure(t *testing.T) {
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest := newRecordingManifest(manifestDir, uuid.NewString(), time.Now())
+	manifest := newRecordingManifest(manifestDir, uuid.NewString(), time.Now(), "hevc")
 	closed := "seg_" + manifest.session + "_000000.mp4"
 	unfinished := "seg_" + manifest.session + "_000001.mp4"
 	for _, file := range []string{closed, unfinished} {
@@ -49,7 +49,7 @@ func TestRecordingManifestRecoversClosedFileAfterIndexFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	segments, err := r.QuerySegments("cam1", 0, 0)
-	if err != nil || len(segments) != 1 || filepath.Base(segments[0].Path) != closed || segments[0].EndWallMS-manifest.started.UnixMilli() != 5000 {
+	if err != nil || len(segments) != 1 || segments[0].Codec != "hevc" || filepath.Base(segments[0].Path) != closed || segments[0].EndWallMS-manifest.started.UnixMilli() != 5000 {
 		t.Fatalf("recovered segments = %+v, err = %v", segments, err)
 	}
 	if _, err := os.Stat(manifest.path); !os.IsNotExist(err) {

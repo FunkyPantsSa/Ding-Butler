@@ -29,6 +29,7 @@ type Manager struct {
 	sourceMu         sync.RWMutex
 	analyzerSources  map[string]string
 	analyzerSessions map[string]string
+	scheduledPauses  map[string]bool
 	mediaReady       map[string]bool
 	mediaLifecycleMu sync.Mutex
 	calibrationMu    sync.Mutex
@@ -45,6 +46,7 @@ func NewManager(st *store.Store, rdb *redis.Client, mediaClient mediav1.MediaSer
 		analyzerSources:  make(map[string]string),
 		analyzerSessions: make(map[string]string),
 		mediaReady:       make(map[string]bool),
+		scheduledPauses:  make(map[string]bool),
 		calibrationLocks: make(map[string]*sync.Mutex),
 		failures:         diagnostics.NewFailureLog(log.Default()),
 	}
@@ -83,6 +85,7 @@ func (m *Manager) StartStream(ctx context.Context, st store.Stream) (result erro
 		return err
 	}
 	m.sourceMu.Lock()
+	delete(m.scheduledPauses, st.ID)
 	m.analyzerSessions[st.ID] = sessID
 	m.sourceMu.Unlock()
 	if m.rdb != nil {
@@ -205,6 +208,7 @@ func (m *Manager) ReloadAnalysis(ctx context.Context, st store.Stream) (result e
 		return err
 	}
 	m.sourceMu.Lock()
+	delete(m.scheduledPauses, st.ID)
 	m.analyzerSessions[st.ID] = sessID
 	m.sourceMu.Unlock()
 	if m.rdb != nil {
@@ -285,11 +289,26 @@ func (m *Manager) StartAnalysis(ctx context.Context, st store.Stream) (result er
 	defer func() {
 		log.Printf("[stream] start analysis completed stream_id=%q code=%s elapsed_ms=%d", st.ID, status.Code(result), time.Since(started).Milliseconds())
 	}()
+	quiet, err := m.st.QuietHours(ctx)
+	if err != nil {
+		return err
+	}
+	if quiet.Mode == "pause_analysis" && quiet.Active(time.Now()) {
+		// Remember the manual enable for the end of the scheduled pause.
+		if _, err := m.st.DeleteSettingIfValue(ctx, "stream:analysis:off:"+st.ID, "1"); err != nil {
+			return err
+		}
+		if m.rdb != nil {
+			return m.rdb.Del(ctx, "stream:analysis:off:"+st.ID).Err()
+		}
+		return nil
+	}
 	sessID, calVer, err := m.openAnalyzerSession(ctx, st)
 	if err != nil {
 		return err
 	}
 	m.sourceMu.Lock()
+	delete(m.scheduledPauses, st.ID)
 	m.analyzerSessions[st.ID] = sessID
 	m.sourceMu.Unlock()
 	if _, err := m.st.DeleteSettingIfValue(ctx, "stream:analysis:off:"+st.ID, "1"); err != nil {
@@ -313,6 +332,13 @@ func (m *Manager) IsAnalysisOff(ctx context.Context, streamID string) bool {
 }
 
 func (m *Manager) analysisOff(ctx context.Context, streamID string) (bool, error) {
+	quiet, err := m.st.QuietHours(ctx)
+	if err != nil {
+		return false, err
+	}
+	if quiet.Mode == "pause_analysis" && quiet.Active(time.Now()) {
+		return true, nil
+	}
 	value, err := m.st.GetSetting(ctx, "stream:analysis:off:"+streamID)
 	if err == nil && value == "1" {
 		return true, nil
@@ -348,6 +374,7 @@ func (m *Manager) StopStream(ctx context.Context, streamID string) {
 	m.mediaLifecycleMu.Lock()
 	defer m.mediaLifecycleMu.Unlock()
 	m.sourceMu.Lock()
+	delete(m.scheduledPauses, streamID)
 	delete(m.analyzerSources, streamID)
 	delete(m.analyzerSessions, streamID)
 	delete(m.mediaReady, streamID)
@@ -435,6 +462,33 @@ func (m *Manager) RunLeasePatrol(ctx context.Context) {
 	}
 }
 
+func (m *Manager) pauseScheduledAnalysis(ctx context.Context, id string) {
+	if m.analyzerClient == nil {
+		return
+	}
+	// A previous BFF instance may have left an active session behind.
+	m.sourceMu.RLock()
+	alreadyPaused := m.scheduledPauses[id]
+	m.sourceMu.RUnlock()
+	if alreadyPaused {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_, err := m.analyzerClient.CloseSession(closeCtx, &analyzerv1.CloseSessionRequest{StreamId: id})
+	if err != nil {
+		m.logProbe("scheduled_pause", id, err)
+		return
+	}
+	m.sourceMu.Lock()
+	delete(m.analyzerSessions, id)
+	m.scheduledPauses[id] = true
+	m.sourceMu.Unlock()
+	if m.rdb != nil {
+		logStreamStateError("clear_paused_session", id, m.rdb.Del(ctx, "stream:session:"+id, "stream:lease:"+id).Err())
+	}
+}
+
 func (m *Manager) checkLeases(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -453,6 +507,8 @@ func (m *Manager) checkLeases(ctx context.Context) {
 		return
 	}
 	m.logProbe("lease_patrol_list_streams", "", nil)
+	quiet, quietErr := m.st.QuietHours(ctx)
+	paused := quietErr == nil && quiet.Mode == "pause_analysis" && quiet.Active(time.Now())
 	recorders := m.activeMediaRecorders(ctx)
 	for _, st := range streams {
 		if ctx.Err() != nil {
@@ -476,6 +532,10 @@ func (m *Manager) checkLeases(ctx context.Context) {
 		if recorders != nil && !recorders[st.ID] {
 			m.restoreMissingRecorder(ctx, st.ID)
 		}
+		if paused {
+			m.pauseScheduledAnalysis(ctx, st.ID)
+			continue
+		}
 		pending, pendingErr := m.pendingCalibration(ctx, st.ID)
 		if pendingErr != nil {
 			logStreamStateError("probe_calibration_pending", st.ID, pendingErr)
@@ -492,7 +552,19 @@ func (m *Manager) checkLeases(ctx context.Context) {
 				continue
 			}
 		}
-		if m.rdb == nil || analysisOff {
+		m.sourceMu.RLock()
+		resumeScheduled := m.scheduledPauses[st.ID]
+		m.sourceMu.RUnlock()
+		if analysisOff {
+			continue
+		}
+		if resumeScheduled {
+			if err := m.StartStream(ctx, st); err != nil {
+				m.logProbe("scheduled_resume", st.ID, err)
+			}
+			continue
+		}
+		if m.rdb == nil {
 			continue
 		}
 		n, err := m.rdb.Exists(ctx, "stream:lease:"+st.ID).Result()

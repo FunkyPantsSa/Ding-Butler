@@ -67,7 +67,7 @@ func seedCompactionSession(t *testing.T, r *Recorder, session string, start time
 			t.Fatal(err)
 		}
 		entry := []string{filename, fmt.Sprintf("%d.000000", i*5), fmt.Sprintf("%d.000000", (i+1)*5)}
-		if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry); err != nil {
+		if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry, "h264"); err != nil {
 			t.Fatal(err)
 		}
 		segments[i] = Segment{SegmentID: "cam1_" + filename, StreamID: "cam1", Path: "segments/cam1/" + filename, StartPTS: start.UnixMilli() + int64(i*5000), EndPTS: start.UnixMilli() + int64((i+1)*5000), StartWallMS: start.UnixMilli() + int64(i*5000), EndWallMS: start.UnixMilli() + int64((i+1)*5000), Codec: "h264"}
@@ -344,7 +344,7 @@ func TestFFmpegIntegrationCompactionPreservesPlayableAudioVideoTail(t *testing.T
 		t.Fatal(err)
 	}
 	r.ffmpegBin, r.hasFFmpeg = bin, true
-	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir, false); err != nil {
+	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir, recordingTracks{}); err != nil {
 		t.Fatal(err)
 	}
 	before, err := r.QuerySegments("cam1", 0, 0)
@@ -504,56 +504,18 @@ func TestRecordingCompactionRejectsTruncatedSuccessfulOutput(t *testing.T) {
 	}
 }
 
-func TestRecordingArchiveWaitingSourcesDoNotStarveCompletedRecording(t *testing.T) {
-	r, _ := compactionTestRecorder(t, false)
-	st := newArchiveMemoryStore()
-	r.SetStorage(st)
-	now := time.Now()
-	seedCompactionSession(t, r, compactionTestSession, now.Add(-10*time.Minute), 120)
-	r.mu.Lock()
-	r.streamState["cam1"] = streamRecording{ctx: context.Background(), cancel: func() {}}
-	r.mu.Unlock()
-	// It sorts behind every fresh short segment, but must still fit into a
-	// one-recording archive batch after deferred sources have been skipped.
-	completed := cleanupSegment(t, r, "ready", "cam2", now.Add(time.Second).UnixMilli())
-	result, err := r.ArchivePendingRecordings(context.Background(), 1)
-	if err != nil || result.UploadedCount != 1 || result.FailedCount != 0 || result.PendingCount != 120 {
-		t.Fatalf("waiting sources starved completed upload: %+v err=%v", result, err)
-	}
-	archive, err := r.recordingArchive(context.Background(), "ready")
-	if err != nil || archive == nil || archive.ObjectKey == completed {
-		t.Fatalf("completed recording did not receive its dated archive: %+v err=%v", archive, err)
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.puts != 1 {
-		t.Fatalf("waiting sources were unexpectedly uploaded: %d", st.puts)
-	}
-}
-
-func TestRecordingStoppedTailWaitsForConsolidationBeforeArchive(t *testing.T) {
+func TestFreshSegmentsArchiveWithoutConsolidating(t *testing.T) {
 	r, _ := compactionTestRecorder(t, false)
 	r.SetStorage(newArchiveMemoryStore())
-	now := time.Now()
-	sources := seedCompactionSession(t, r, compactionTestSession, now.Add(-15*time.Second), 3)
-	if count, err := r.compactRecordingBatch(context.Background(), now); count != 0 || err != nil {
-		t.Fatalf("tail should first wait for quiet window: count=%d err=%v", count, err)
+	sources := seedCompactionSession(t, r, compactionTestSession, time.Now().Add(-15*time.Second), 3)
+	result, err := r.ArchivePendingRecordings(context.Background(), 2)
+	if err != nil || result.UploadedCount != 2 || result.PendingCount != 1 {
+		t.Fatalf("archive: %+v, %v", result, err)
 	}
-	if result, err := r.ArchivePendingRecordings(context.Background(), 100); err != nil || result.UploadedCount != 0 {
-		t.Fatalf("stopped tail uploaded before consolidation: %+v err=%v", result, err)
-	}
-	for _, source := range sources {
-		if !r.deferShortRecordingArchive(source, now) {
-			t.Fatal("recent stopped-session source did not wait for consolidation")
+	for _, seg := range sources[:2] {
+		archive, err := r.recordingArchive(context.Background(), seg.SegmentID)
+		if err != nil || archive == nil {
+			t.Fatalf("missing original segment: %v", err)
 		}
-		if r.deferShortRecordingArchive(source, now.Add(31*time.Second)) {
-			t.Fatal("stopped-session source cannot fall back after the quiet window")
-		}
-	}
-	if count, err := r.compactRecordingBatch(context.Background(), now.Add(31*time.Second)); count != 1 || err != nil {
-		t.Fatalf("stopped tail did not consolidate: count=%d err=%v", count, err)
-	}
-	if result, err := r.ArchivePendingRecordings(context.Background(), 100); err != nil || result.UploadedCount != 1 || result.PendingCount != 0 {
-		t.Fatalf("stopped tail did not archive as one recording: %+v err=%v", result, err)
 	}
 }
