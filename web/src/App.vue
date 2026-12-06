@@ -6,7 +6,7 @@
       <div class="auth-brand">
         <img class="auth-logo" src="/logo.svg" alt="" />
         <div>
-          <div class="auth-title">登录 Ding-Butler</div>
+          <h1 class="auth-title">登录 Ding-Butler</h1>
           <div class="auth-subtitle">家庭看护管理控制台</div>
         </div>
       </div>
@@ -14,7 +14,6 @@
       <input id="login-user" v-model="loginUser" class="login-input" autocomplete="username" placeholder="admin" required />
       <label class="auth-label" for="login-password">密码</label>
       <input id="login-password" v-model="loginPass" class="login-input" type="password" autocomplete="current-password" placeholder="请输入密码" required />
-      <div class="auth-hint">首次登录：admin / 123456。登录后需要立即设置新密码。</div>
       <button class="btn btn-primary" type="submit" :disabled="authBusy">{{ authBusy ? '登录中…' : '登录' }}</button>
       <div v-if="loginErr" class="auth-error" role="alert">{{ loginErr }}</div>
     </form>
@@ -23,7 +22,7 @@
       <div class="auth-brand">
         <img class="auth-logo" src="/logo.svg" alt="" />
         <div>
-          <div class="auth-title">请先修改初始密码</div>
+          <h1 class="auth-title">请先修改初始密码</h1>
           <div class="auth-subtitle">为保障账户安全，设置新密码后才能进入控制台</div>
         </div>
       </div>
@@ -40,7 +39,8 @@
   </div>
 
   <div v-else class="layout">
-    <aside class="sidebar" @keydown.esc="navigationOpen = false">
+    <a class="skip-link" href="#workspace">跳到页面内容</a>
+    <aside class="sidebar" @keydown.esc="closeMenu">
       <div class="brand">
         <img class="logo" src="/logo.svg" alt="Ding-Butler logo" />
         <div>
@@ -50,28 +50,25 @@
       </div>
       <button
         type="button"
-        class="btn nav-toggle"
+        ref="menuToggle" class="btn nav-toggle"
         aria-controls="primary-navigation"
         :aria-expanded="navigationOpen"
         @click="navigationOpen = !navigationOpen"
       >{{ navigationOpen ? '收起菜单' : '☰ 菜单' }}</button>
       <nav id="primary-navigation" :class="['nav', { 'is-open': navigationOpen }]" aria-label="主导航" @click="navigationOpen = false">
-        <RouterLink to="/">📺 实时看护</RouterLink>
-        <RouterLink to="/cameras">📷 摄像头管理</RouterLink>
-        <RouterLink to="/events">🚨 事件时间线</RouterLink>
-        <RouterLink to="/playback">🎞️ 录像回放</RouterLink>
-        <RouterLink to="/report">📊 看护日报</RouterLink>
-        <RouterLink to="/intelligence">🧠 智能配置</RouterLink>
-        <RouterLink to="/data">🗄️ 数据与存储</RouterLink>
-        <RouterLink to="/settings">⚙️ 设置与状态</RouterLink>
+        <div v-for="group in navigation" :key="group.label" class="nav-group">
+          <span class="nav-group-label">{{ group.label }}</span>
+          <RouterLink v-for="item in group.links" :key="item.to" :to="item.to"
+            :class="{ 'section-active': route.matched.some(record => record.path === item.to) }">{{ item.label }}</RouterLink>
+        </div>
       </nav>
       <div class="sse-pill">
         <span :class="['dot', store.sseConnected ? 'dot-on' : '']"></span>
-        SSE {{ store.sseConnected ? '实时在线' : '重连中' }}
+        <span class="connection-status"><span class="status-prefix">实时连接</span>{{ store.sseConnected ? '在线' : '重连中' }}</span>
         <button v-if="needAuth && authedUser" class="logout-btn" :disabled="authBusy" @click="doLogout">退出</button>
       </div>
     </aside>
-    <main class="content">
+    <main id="workspace" class="content" tabindex="-1">
       <RouterView />
     </main>
     <div class="toast-stack">
@@ -92,7 +89,23 @@ import { useButlerStore } from './stores/butler'
 
 const store = useButlerStore()
 const route = useRoute()
+const navigation = [
+  { label: '日常看护', links: [
+    { to: '/', label: '实时看护' }, { to: '/events', label: '事件时间线' },
+    { to: '/playback', label: '录像回放' }, { to: '/report', label: '看护日报' },
+  ] },
+  { label: '设备与配置', links: [
+    { to: '/cameras', label: '摄像头管理' }, { to: '/intelligence', label: '智能配置' },
+    { to: '/data', label: '数据与存储' }, { to: '/settings', label: '设置与状态' },
+  ] },
+]
 const navigationOpen = ref(false)
+const menuToggle = ref<HTMLButtonElement | null>(null)
+function closeMenu() {
+  if (!navigationOpen.value) return
+  navigationOpen.value = false
+  menuToggle.value?.focus()
+}
 watch(() => route.fullPath, () => { navigationOpen.value = false })
 const needAuth = ref(false)
 const authReady = ref(false)
@@ -232,33 +245,29 @@ onUnmounted(() => {
 
 <style scoped>
 .layout { display: flex; min-height: 100vh; min-height: 100dvh; }
+.skip-link { position: fixed; top: 8px; left: 8px; transform: translateY(-160%); z-index: 110; padding: 8px 14px; border-radius: 6px; background: var(--text); color: var(--bg); }
+.skip-link:focus { transform: none; }
 .sidebar {
-  position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto;
-  width: 248px; flex-shrink: 0; background: linear-gradient(180deg, #111c31 0%, #0f172a 60%); border-right: 1px solid var(--border);
-  padding: 24px 16px; display: flex; flex-direction: column; gap: 24px;
+  position: sticky; top: 0; height: 100dvh; overflow-y: auto; width: 204px; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: 28px; padding: 24px 14px 16px;
+  background: #101927; border-right: 1px solid var(--border);
 }
-.brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; }
 .nav-toggle { display: none; }
-.logo { width: 36px; height: 36px; flex: 0 0 36px; object-fit: contain; border-radius: 8px; }
-.title { font-weight: 700; font-size: 17px; }
-.sub { font-size: 11px; color: var(--muted); }
-.nav { display: flex; flex-direction: column; gap: 5px; flex: 1; }
-.nav a {
-  display: flex; align-items: center; min-height: 46px;
-  padding: 10px 13px; border: 1px solid transparent; border-radius: 10px; color: var(--muted); font-size: 14px;
-  transition: background .16s ease, color .16s ease, border-color .16s ease;
-}
-.nav a.router-link-active, .nav a:hover {
-  background: linear-gradient(100deg, rgba(56, 189, 248, .13), rgba(56, 189, 248, .04));
-  border-color: rgba(56, 189, 248, .16); color: var(--text);
-}
-.sse-pill {
-  font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; padding: 9px 12px;
-  border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,.025);
-}
-.dot { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: #64748b; }
-.dot-on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-.content { flex: 1; width: 100%; max-width: calc(var(--management-width) + 64px); min-width: 0; margin-inline: auto; padding: clamp(20px, 2.4vw, 40px); }
+.logo { width: 36px; height: 36px; object-fit: contain; }
+.title { font-weight: 700; font-size: 17px; letter-spacing: -.025em; }
+.sub, .nav-group-label { font-size: 12px; color: var(--muted); }
+.nav { display: grid; gap: 22px; align-content: start; }
+.nav-group { display: grid; gap: 3px; }
+.nav-group-label { padding: 0 12px 6px; }
+.nav a { display: flex; align-items: center; padding: 9px 12px; min-height: 40px; border-radius: 6px; color: #bdcadd; font-size: 14px; }
+.nav a:hover { background: var(--panel-alt); }
+.nav a.router-link-exact-active, .nav a.section-active { background: #1c3349; color: #bceaff; box-shadow: inset 3px 0 #61c7ee; font-weight: 600; }
+.sse-pill { margin-top: auto; padding: 12px 8px 0; border-top: 1px solid var(--border); color: var(--muted); display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: #8997aa; }
+.dot-on { background: var(--ok); }
+.content { flex: 1; width: 100%; max-width: calc(var(--management-width) + 64px); min-width: 0; margin-inline: auto; padding: clamp(18px, 2.1vw, 36px); }
+.content:focus { outline: none; }
 .toast-stack {
   position: fixed; right: max(20px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 10px; z-index: 99;
   width: min(360px, calc(100% - 40px)); max-height: 50dvh; overflow-y: auto;
@@ -278,7 +287,7 @@ onUnmounted(() => {
 .auth-loading { text-align: center; }
 .auth-brand { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
 .auth-logo { width: 48px; height: 48px; flex: 0 0 48px; object-fit: contain; border-radius: 12px; }
-.auth-title { font-size: 22px; font-weight: 700; line-height: 1.35; }
+.auth-title { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.35; }
 .auth-subtitle, .auth-hint { color: var(--muted); font-size: 13px; }
 .auth-label { font-size: 13px; font-weight: 600; }
 .login-input { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
@@ -286,50 +295,31 @@ onUnmounted(() => {
 .auth-error { color: #fca5a5; font-size: 13px; }
 .logout-btn { margin-left: auto; background: none; border: none; color: var(--accent); cursor: pointer; font-size: 12px; }
 
-@media (max-width: 1100px) {
+@media (max-width: 1000px) {
   .layout { flex-direction: column; }
-  .sidebar {
-    position: static; width: 100%; height: auto; overflow: visible;
-    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px;
-    padding: 14px 20px; border-right: 0; border-bottom: 1px solid var(--border);
-    padding-top: max(14px, env(safe-area-inset-top));
-    padding-left: max(20px, env(safe-area-inset-left));
-    padding-right: max(20px, env(safe-area-inset-right));
-  }
-  .brand { padding: 0; min-width: 0; }
-  .sse-pill { grid-column: 2; grid-row: 1; align-self: center; }
-  .nav { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-  .nav a { justify-content: center; padding: 10px 6px; }
-  .content {
-    padding: 20px;
-    padding-left: max(20px, env(safe-area-inset-left));
-    padding-right: max(20px, env(safe-area-inset-right));
-    padding-bottom: max(20px, env(safe-area-inset-bottom));
-  }
-}
-
-@media (max-width: 640px) {
-  .sidebar {
-    gap: 8px; padding: 12px 16px;
-    padding-top: max(12px, env(safe-area-inset-top));
-    padding-left: max(16px, env(safe-area-inset-left));
-    padding-right: max(16px, env(safe-area-inset-right));
-  }
-  .nav-toggle { display: inline-flex; align-items: center; justify-content: center; }
-  .sse-pill { grid-column: 1 / -1; grid-row: 2; border: 0; padding: 0; min-height: 24px; }
-  .logout-btn { min-height: 32px; padding: 0 8px; }
-  .nav { display: none; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sidebar { position: static; width: 100%; height: auto; overflow: visible; display: grid;
+    grid-template-columns: minmax(0,1fr) auto auto; gap: 8px 14px; align-items: center;
+    padding: max(8px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) 8px max(14px,env(safe-area-inset-left));
+    border-right: 0; border-bottom: 1px solid var(--border); }
+  .brand { padding: 0; }
+  .sub { display: none; }
+  .nav-toggle { display: inline-flex; grid-column: 3; grid-row: 1; align-items: center; }
+  .nav { grid-column: 1/-1; grid-row: 2; display: none; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
   .nav.is-open { display: grid; }
-  .nav a { justify-content: flex-start; font-size: 13px; padding: 10px 8px; }
-  .content {
-    padding: 16px 12px;
-    padding-left: max(12px, env(safe-area-inset-left));
-    padding-right: max(12px, env(safe-area-inset-right));
-    padding-bottom: max(20px, env(safe-area-inset-bottom));
-  }
-  .toast-stack {
-    right: max(12px, env(safe-area-inset-right)); left: max(12px, env(safe-area-inset-left));
-    bottom: max(12px, env(safe-area-inset-bottom)); width: auto;
-  }
+  .sse-pill { grid-column: 2; grid-row: 1; padding: 0; margin: 0; border: 0; }
+  .content { padding: 18px max(14px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)); }
+}
+@media (max-width: 640px) {
+  .sidebar { column-gap: 8px; }
+  .logo { width: 29px; height: 29px; }
+  .brand { gap: 5px; }
+  .title { font-size: 15px; }
+  .nav-toggle, .logout-btn { min-height: 44px; }
+  .nav a { min-height: 44px; }
+  .sse-pill { gap: 4px; }
+  .status-prefix { display: none; }
+  .dot { width: 8px; height: 8px; }
+  .content { padding-top: 14px; }
+  .toast-stack { right: 12px; left: 12px; width: auto; }
 }
 </style>

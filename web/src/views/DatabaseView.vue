@@ -18,24 +18,6 @@
         <div><dt>原始检测保留期</dt><dd>{{ formatCount(overview.retain_days) }} 天</dd><small>数据库自动清理</small></div>
       </dl>
 
-      <section v-if="isPostgres || overview.sqlite" class="card" aria-labelledby="database-runtime">
-        <div class="top-bar"><div><h3 id="database-runtime">{{ isPostgres ? 'PostgreSQL 运行指标' : 'SQLite 页统计' }}</h3><p v-if="overview.postgres" class="muted">累计指标以 PostgreSQL 统计为准<span v-if="overview.postgres.stats_reset_at"> · 重置于 {{ formatTime(overview.postgres.stats_reset_at) }}</span></p></div></div>
-        <dl v-if="overview.postgres" class="admin-facts">
-          <div><dt>服务版本</dt><dd>{{ overview.postgres.version }}</dd></div>
-          <div><dt>缓冲命中率</dt><dd>{{ blockHitRate }}</dd></div>
-          <div><dt>缓冲命中 / 读取块</dt><dd>{{ formatCount(overview.postgres.blocks_hit) }} / {{ formatCount(overview.postgres.blocks_read) }}</dd></div>
-          <div><dt>提交 / 回滚</dt><dd>{{ formatCount(overview.postgres.committed) }} / {{ formatCount(overview.postgres.rolled_back) }}</dd></div>
-          <div><dt>临时文件累计写入</dt><dd>{{ formatBytes(overview.postgres.temp_bytes) }}</dd></div>
-          <div><dt>死锁次数</dt><dd>{{ formatCount(overview.postgres.deadlocks) }}</dd></div>
-        </dl>
-        <dl v-else-if="overview.sqlite" class="admin-facts">
-          <div><dt>页面大小</dt><dd>{{ formatBytes(overview.sqlite.page_size) }}</dd></div>
-          <div><dt>已分配页面</dt><dd>{{ formatCount(overview.sqlite.page_count) }}</dd></div>
-          <div><dt>可复用页空间</dt><dd>{{ formatBytes(overview.sqlite.free_bytes) }}</dd></div>
-        </dl>
-        <p v-else class="muted">当前连接未返回运行指标。</p>
-      </section>
-
       <section class="card">
         <div class="top-bar">
           <div><h3>业务表分布</h3><p class="muted">{{ isPostgres ? '占用包含表数据与索引，死元组为 PostgreSQL 估计值。' : '按业务表查看记录数量与时间范围。' }}</p></div>
@@ -60,6 +42,24 @@
         </div>
         <p v-if="!visibleTables.length" class="empty">没有匹配的数据表。</p>
       </section>
+      <section v-if="isPostgres || overview.sqlite" class="card" aria-labelledby="database-runtime">
+        <div class="top-bar"><div><h3 id="database-runtime">{{ isPostgres ? 'PostgreSQL 运行指标' : 'SQLite 页统计' }}</h3><p v-if="overview.postgres" class="muted">累计指标以 PostgreSQL 统计为准<span v-if="overview.postgres.stats_reset_at"> · 重置于 {{ formatTime(overview.postgres.stats_reset_at) }}</span></p></div></div>
+        <dl v-if="overview.postgres" class="admin-facts">
+          <div><dt>服务版本</dt><dd>{{ overview.postgres.version }}</dd></div>
+          <div><dt>缓冲命中率</dt><dd>{{ blockHitRate }}</dd></div>
+          <div><dt>缓冲命中 / 读取块</dt><dd>{{ formatCount(overview.postgres.blocks_hit) }} / {{ formatCount(overview.postgres.blocks_read) }}</dd></div>
+          <div><dt>提交 / 回滚</dt><dd>{{ formatCount(overview.postgres.committed) }} / {{ formatCount(overview.postgres.rolled_back) }}</dd></div>
+          <div><dt>临时文件累计写入</dt><dd>{{ formatBytes(overview.postgres.temp_bytes) }}</dd></div>
+          <div><dt>死锁次数</dt><dd>{{ formatCount(overview.postgres.deadlocks) }}</dd></div>
+        </dl>
+        <dl v-else-if="overview.sqlite" class="admin-facts">
+          <div><dt>页面大小</dt><dd>{{ formatBytes(overview.sqlite.page_size) }}</dd></div>
+          <div><dt>已分配页面</dt><dd>{{ formatCount(overview.sqlite.page_count) }}</dd></div>
+          <div><dt>可复用页空间</dt><dd>{{ formatBytes(overview.sqlite.free_bytes) }}</dd></div>
+        </dl>
+        <p v-else class="muted">当前连接未返回运行指标。</p>
+      </section>
+
     </template>
     <div v-else-if="overviewLoading" class="card muted">正在读取数据库统计…</div>
 

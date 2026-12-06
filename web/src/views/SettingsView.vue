@@ -3,7 +3,7 @@
     <nav class="card settings-menu" aria-label="系统设置分类">
       <button v-for="section in sections" :key="section.id" type="button"
         :aria-current="activeSection === section.id ? 'true' : undefined"
-        :aria-controls="'settings-' + section.id" @click="openSection(section.id)">
+        :aria-controls="'settings-' + section.id" @click="router.replace({ name: 'settings', query: section.id === 'notifications' ? {} : { section: section.id } })">
         <span>{{ section.label }}<small>{{ section.description }}</small></span>
         <span class="chevron" aria-hidden="true">›</span>
       </button>
@@ -288,11 +288,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, type MiLoginResp, type NotificationOutboxItem, type NotificationSettings, type NotificationSettingsUpdate, type QQNotificationSettings } from '../api/client'
 import { useButlerStore } from '../stores/butler'
 
+const props = defineProps<{ section?: string }>()
 const router = useRouter()
 const store = useButlerStore()
 const sections = [
@@ -806,6 +807,9 @@ async function onboardMiDevice(device: MiDevice) {
 }
 
 onMounted(load)
+watch(() => props.section, value => {
+  openSection(sections.find(section => section.id === value)?.id || 'notifications')
+}, { immediate: true })
 onUnmounted(() => {
   qqBindingRequest?.abort()
   securityDisposed = true
@@ -816,11 +820,11 @@ onUnmounted(() => {
 .settings-page {
   display: grid;
   grid-template-areas: "menu panel" "related panel";
-  grid-template-columns: minmax(208px, 248px) minmax(0, 1fr);
+  grid-template-columns: minmax(175px, 210px) minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   align-items: start;
   gap: clamp(16px, 2.2vw, 28px);
-  max-width: 1120px;
+  width: 100%;
 }
 .settings-menu { display: grid; grid-area: menu; gap: 4px; padding: 6px; }
 .settings-menu button {

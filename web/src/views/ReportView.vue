@@ -21,10 +21,6 @@
           <div class="muted">事件类型数</div>
           <div class="stat-num">{{ Object.keys(report.by_type || {}).length }}</div>
         </div>
-        <div class="stat-box">
-          <div class="muted">报告日期</div>
-          <div class="stat-num" style="font-size:20px">{{ report.date }}</div>
-        </div>
       </div>
 
       <div v-if="report?.routine_insights?.length" class="insights-box">
@@ -204,7 +200,7 @@ onUnmounted(() => {
 .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 12px; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; }
 .input { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; min-width: 0; max-width: 100%; }
-.stats-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stats-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
 .stat-box { background: var(--panel-alt); padding: 14px; border-radius: 10px; border: 1px solid var(--border); min-width: 0; }
 .stat-num { font-size: 26px; font-weight: 700; margin-top: 4px; color: var(--accent); overflow-wrap: anywhere; }
 .insights-box { background: rgba(56,189,248,.08); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
@@ -220,7 +216,7 @@ onUnmounted(() => {
 .snapshot-empty { display: grid; place-items: center; padding: 12px; text-align: center; }
 .md-box {
   background: #020617; border: 1px solid var(--border); border-radius: 10px;
-  padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 13px;
+  padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.75;
 }
 .recent-events { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-alt); }
 .recent-events h4 { margin: 0 0 10px; font-size: 15px; }
@@ -241,7 +237,7 @@ onUnmounted(() => {
   .top-bar .input { flex: 1 1 140px; }
   .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .stat-box { padding: 12px; }
-  .stat-box:last-child { grid-column: 1 / -1; }
+
   .insights-box, .md-box { padding: 12px; }
   .chart-card { padding: 10px 8px; }
   .recent-events { padding: 12px; }

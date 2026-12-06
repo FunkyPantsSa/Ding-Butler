@@ -2,7 +2,6 @@
   <div class="analysis-page">
     <header class="page-heading">
       <div>
-        <p class="eyebrow">智能分析 · 运行监控</p>
         <h2>分析服务</h2>
         <p class="muted">查看 Analyzer 服务、逐路解码与推理状态、模型加载情况和实时处理性能。</p>
       </div>
@@ -100,6 +99,8 @@
                 </div>
               </div>
 
+              <details class="session-diagnostics">
+                <summary>输入参数与累计统计</summary>
               <dl class="detail-grid">
                 <div><dt>输入分辨率</dt><dd>{{ resolution(session(stream.id)!) }}</dd></div>
                 <div><dt>源标称帧率</dt><dd>{{ session(stream.id)!.input_fps > 0 ? `${formatRate(session(stream.id)!.input_fps)} fps` : '未提供' }}</dd></div>
@@ -114,6 +115,7 @@
                 <div><dt>最近检测</dt><dd>{{ session(stream.id)!.last_detection_at ? formatTime(session(stream.id)!.last_detection_at! * 1000) : '暂无事件' }}</dd></div>
                 <div><dt>音频分析</dt><dd>{{ session(stream.id)!.audio_listener_active ? '监听中' : '未启动 / 不可用' }}</dd></div>
               </dl>
+              </details>
 
               <div class="model-block">
                 <div class="model-heading"><span>模型版本</span><code>{{ session(stream.id)!.model_version || '未知' }}</code></div>
@@ -489,4 +491,5 @@ onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort(
   .section-heading { align-items: flex-start; }
 }
 @media (max-width: 420px) { .session-header { align-items: flex-start; flex-wrap: wrap; gap: 8px; } .performance-card { padding: 10px; } }
+.session-diagnostics { padding-block: 8px; } .session-diagnostics summary { cursor: pointer; color: var(--muted); }
 </style>

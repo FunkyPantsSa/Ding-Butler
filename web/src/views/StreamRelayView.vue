@@ -13,7 +13,7 @@
     <div v-else-if="!xiaomiStreams.length && !error" class="card empty-state">
       <h3>暂无已接入的小米摄像头</h3>
       <p class="muted">先在系统设置中登录小米账号并接入摄像头，接入后即可在这里查看中转详情。</p>
-      <RouterLink to="/settings" class="btn btn-primary">前往小米设备接入</RouterLink>
+      <RouterLink :to="{ name: 'settings', query: { section: 'mijia' } }" class="btn btn-primary">前往小米设备接入</RouterLink>
     </div>
 
     <template v-if="selectedStream">
@@ -28,8 +28,6 @@
       </section>
 
       <XiaomiStreamDiagnostics :stream="selectedStream" @changed="onSourceChanged" />
-
-      <PresetCapabilityProbe :stream="selectedStream" />
 
       <section class="card consumer-card">
         <div class="relay-heading">
@@ -50,6 +48,7 @@
         <p v-if="analyzerSession?.synthetic_fallback" class="relay-message warning">当前分析使用合成测试画面，请检查源连接。这里的分析尺寸不代表摄像头实际输出尺寸。</p>
         <p class="muted consumer-note">小米源流由 go2rtc 转为内部 RTSP，播放器对原始视频转封装，分析服务可按摄像头配置缩放。以上各环节的分辨率可能不同。</p>
       </section>
+      <PresetCapabilityProbe :stream="selectedStream" />
     </template>
   </div>
 </template>

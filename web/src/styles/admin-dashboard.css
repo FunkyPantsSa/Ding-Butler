@@ -1,5 +1,6 @@
 .admin-dashboard { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
-.admin-hero { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px 24px; border-top: 2px solid var(--admin-accent, var(--accent)); }
+.admin-hero { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px 24px; }
+.card.admin-hero { padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .admin-hero h2 { margin: 0; }
 .admin-hero p { margin: 4px 0 0; }
 .admin-refresh { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }

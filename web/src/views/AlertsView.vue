@@ -439,4 +439,9 @@ onMounted(load)
   .overview-hint { font-size: 10px; }.category-tabs { gap: 0 14px; }.rule-row { column-gap: 8px; }.mobile-label { margin-right: 5px; }.cooldown-cell { font-size: 11px; }.rule-fields { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { .toggle-track > span { transition: none; } }
+@media (max-width: 640px) {
+  .category-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .category-tabs button { flex: 1 1 auto; min-height: 44px; }
+  .overview .overview-hint { display: none; }
+}
 </style>

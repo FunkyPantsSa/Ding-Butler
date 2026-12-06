@@ -1,15 +1,15 @@
 :root {
   color-scheme: dark;
-  --bg: #0b1120;
-  --panel: #111b2e;
-  --panel-alt: #192742;
-  --border: #293a58;
+  --bg: #0c1420;
+  --panel: #141f2e;
+  --panel-alt: #1b2a3c;
+  --border: #304054;
   --border-strong: #3a5073;
   --text: #e2e8f0;
-  --muted: #9aaac0;
-  --accent: #38bdf8;
+  --muted: #a9b9ca;
+  --accent: #69d2ff;
   --focus-ring: rgba(56, 189, 248, .22);
-  --shadow-panel: 0 14px 32px rgba(0, 0, 0, .16);
+  --shadow-panel: 0 2px 6px rgb(0 0 0 / 10%);
   --ok: #22c55e;
   --warn: #f59e0b;
   --danger: #ef4444;
@@ -60,8 +60,8 @@ button, input, select, textarea {
 .btn:hover:not(:disabled) { border-color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn-primary {
-  background: #0284c7;
-  border-color: #0ea5e9;
+  background: #056a98;
+  border-color: #2c90b7;
   color: #fff;
 }
 .btn-danger {
@@ -71,7 +71,7 @@ button, input, select, textarea {
 .card {
   background: linear-gradient(145deg, rgba(255, 255, 255, .018), transparent 45%), var(--panel);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 12px;
   padding: 16px;
   box-shadow: var(--shadow-panel);
   min-width: 0;

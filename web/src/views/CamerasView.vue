@@ -4,13 +4,11 @@
       <div class="top-bar">
         <div>
           <h2 style="margin:0">摄像头管理</h2>
-          <span class="muted">统一管理摄像头接入、导入导出、重命名、协议配置、云台预置位与标定状态</span>
+          <span class="muted">已接入 {{ store.streams.length }} 台摄像头</span>
         </div>
         <div class="row page-actions">
           <button class="btn btn-primary" @click="openAdd">+ 手动添加</button>
-          <button class="btn" @click="openImport('xiaomi')">米家账号导入</button>
-          <button class="btn" @click="openImport('lan')">局域网扫描</button>
-          <button class="btn" @click="openImport('batch')">批量导入 / 导出</button>
+          <button class="btn" @click="openImport('xiaomi')">导入 / 导出</button>
           <button class="btn" @click="refreshAll">刷新</button>
         </div>
       </div>
@@ -137,9 +135,9 @@
           <button class="btn" @click="importModal = false">关闭</button>
         </div>
         <div class="row import-tabs" style="margin-bottom:14px">
-          <button :class="['btn', importTab === 'xiaomi' ? 'btn-primary' : '']" @click="importTab = 'xiaomi'; loadMiDevices()">米家账号导入</button>
-          <button :class="['btn', importTab === 'lan' ? 'btn-primary' : '']" @click="importTab = 'lan'; scanLAN()">局域网扫描</button>
-          <button :class="['btn', importTab === 'batch' ? 'btn-primary' : '']" @click="importTab = 'batch'">批量 JSON 导入/导出</button>
+          <button :class="['btn', importTab === 'xiaomi' ? 'btn-primary' : '']" @click="openImport('xiaomi')">米家账号导入</button>
+          <button :class="['btn', importTab === 'lan' ? 'btn-primary' : '']" @click="openImport('lan')">局域网扫描</button>
+          <button :class="['btn', importTab === 'batch' ? 'btn-primary' : '']" @click="openImport('batch')">批量 JSON 导入/导出</button>
         </div>
 
         <div v-if="importTab === 'xiaomi'">
@@ -193,9 +191,10 @@
             <span class="muted" style="font-size:13px">导出或粘贴摄像头配置 JSON（含预置位）</span>
             <button class="btn mini-btn" @click="exportBackup">导出当前配置 JSON</button>
           </div>
-          <textarea v-model="batchJson" rows="9" class="textarea" placeholder='{"streams":[{"id":"cam2","name":"玄关","internal_rtsp_url":"mock://cam2","mode":"away"}]}'></textarea>
+          <p v-if="batchError" role="alert" class="batch-error">{{ batchError }}</p>
+          <textarea aria-label="摄像头配置 JSON" v-model="batchJson" @input="batchError = ''" rows="9" class="textarea" placeholder='{"streams":[{"id":"cam2","name":"玄关","internal_rtsp_url":"mock://cam2","mode":"away"}]}'></textarea>
           <div class="row" style="justify-content:flex-end">
-            <button class="btn btn-primary" @click="runBatchImport">执行批量导入</button>
+            <button class="btn btn-primary" :disabled="importingBatch || !batchJson.trim()" @click="runBatchImport">执行批量导入</button>
           </div>
         </div>
       </div>
@@ -290,6 +289,9 @@ const miErr = ref('')
 const lanDevices = ref<any[]>([])
 const lanLoading = ref(false)
 const batchJson = ref('')
+const batchError = ref('')
+const importingBatch = ref(false)
+let exportRevision = 0
 
 // Preset modal
 const presetCam = ref<StreamItem | null>(null)
@@ -426,11 +428,13 @@ function goCalibrate(id: string) {
 }
 
 async function openImport(tab: 'xiaomi' | 'lan' | 'batch') {
+  exportRevision++
+  batchError.value = ''
   importTab.value = tab
   importModal.value = true
   if (tab === 'xiaomi') await loadMiDevices()
   if (tab === 'lan') await scanLAN()
-  if (tab === 'batch') await exportBackup()
+  if (tab === 'batch' && !batchJson.value) await exportBackup()
 }
 
 async function loadMiDevices() {
@@ -492,17 +496,45 @@ function importLanOne(c: any) {
 }
 
 async function exportBackup() {
-  const data = await api.exportStreams()
-  batchJson.value = JSON.stringify(data, null, 2)
+  const draft = batchJson.value
+  const revision = ++exportRevision
+  batchError.value = ''
+  try {
+    const data = await api.exportStreams()
+    if (revision === exportRevision && batchJson.value === draft && importModal.value) {
+      batchJson.value = JSON.stringify(data, null, 2)
+    }
+  } catch {
+    if (revision === exportRevision) batchError.value = '读取配置失败，请重试。'
+  }
 }
 
 async function runBatchImport() {
-  const parsed = JSON.parse(batchJson.value)
-  const list = Array.isArray(parsed) ? parsed : parsed.streams || []
-  const res = await api.importStreams(list)
-  importModal.value = false
-  banner.value = `批量导入成功：共处理 ${res.imported} 路摄像头`
-  await refreshAll()
+  if (importingBatch.value) return
+  batchError.value = ''
+  let streams
+  try {
+    const parsed = JSON.parse(batchJson.value)
+    streams = Array.isArray(parsed) ? parsed : parsed?.streams
+  } catch {
+    batchError.value = 'JSON 格式有误，请检查括号、引号和逗号。'
+    return
+  }
+  if (!Array.isArray(streams) || !streams.length) {
+    batchError.value = '请提供至少一台摄像头的配置。'
+    return
+  }
+  importingBatch.value = true
+  try {
+    const res = await api.importStreams(streams)
+    importModal.value = false
+    banner.value = `批量导入成功：共处理 ${res.imported} 路摄像头`
+    await refreshAll()
+  } catch {
+    batchError.value = '导入失败，请检查配置和服务连接后重试。'
+  } finally {
+    importingBatch.value = false
+  }
 }
 
 // Presets
@@ -662,7 +694,7 @@ onMounted(refreshAll)
   .device-actions .btn { min-width: 0; }
   .delete-camera { margin-left: 0; }
   .relay-settings-link > .btn { width: 100%; }
-  .page-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .page-actions { display: flex; flex-wrap: wrap; width: 100%; }
   .page-actions .btn { min-width: 0; white-space: normal; }
 }
 @media (max-width: 760px) {
@@ -684,4 +716,5 @@ onMounted(refreshAll)
   .sub-item > .row { width: 100%; }
   .sub-item > .row .btn { flex: 1; }
 }
+.batch-error { color: #fca5a5; margin: 0; font-size: 13px; }
 </style>

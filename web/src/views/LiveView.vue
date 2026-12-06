@@ -10,10 +10,16 @@
           </span>
         </div>
         <div class="row-gap">
-          <button class="btn" :disabled="snapshotBusy" @click="takeSnapshot">{{ snapshotBusy ? '抓拍中…' : '抓拍' }}</button>
-          <button class="btn" @click="openEdit" v-if="active">编辑</button>
-          <button class="btn btn-primary" @click="openAdd">+ 添加摄像头</button>
-          <button class="btn" v-if="store.streams.length > 1" @click="removeStream">删除</button>
+          <button class="btn" :disabled="snapshotBusy || !active" @click="takeSnapshot">{{ snapshotBusy ? '抓拍中…' : '抓拍' }}</button>
+          <details v-if="active" class="camera-tools">
+            <summary>设备操作</summary>
+            <div class="row-gap">
+              <button class="btn" @click="openEdit">编辑摄像头</button>
+              <button class="btn" @click="openAdd">添加摄像头</button>
+              <button v-if="store.streams.length > 1" class="btn" @click="removeStream">删除摄像头</button>
+            </div>
+          </details>
+          <button v-else class="btn btn-primary" @click="openAdd">添加摄像头</button>
         </div>
       </div>
 
@@ -111,10 +117,10 @@
         <span>媒体模式: <strong>{{ telemetry.media?.details?.mode || '未知' }}</strong></span>
       </div>
 
-      <div class="card stream-info-card">
+      <details class="card stream-info-card">
+        <summary>视频流详细信息</summary>
         <div class="top-bar">
           <div>
-            <h3 style="margin:0">视频流详细信息</h3>
             <div class="muted info-caption">播放器与媒体链路实时采样，切换摄像头后自动刷新</div>
           </div>
           <RouterLink to="/settings/analysis-service" class="muted info-link">分析服务详情 →</RouterLink>
@@ -158,7 +164,7 @@
             <div><span class="muted">分析模型版本</span><code>{{ analyzerSession?.model_version || '未知' }}</code></div>
           </div>
         </details>
-      </div>
+      </details>
 
       <div v-if="snapPreview" class="modal-mask" v-escape-dismiss="() => { snapPreview = '' }" @click.self="snapPreview = ''">
         <div class="modal-card" role="dialog" aria-modal="true" aria-label="实时抓拍快照">
@@ -1331,4 +1337,12 @@ h3 { margin: 0 0 12px 0; font-size: 15px; }
 @media (max-width: 380px) {
   .stream-info-grid, .advanced-grid { grid-template-columns: minmax(0, 1fr); }
 }
+summary { cursor: pointer; }
+.stream-info-card > summary { font-weight: 600; }
+.stream-info-card[open] > summary { margin-bottom: 12px; }
+.camera-tools { position: relative; }
+.camera-tools summary { padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; }
+.camera-tools[open] > div { position: absolute; top: calc(100% + 4px); right: 0; min-width: 140px; z-index: 5; padding: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; display: grid; }
+.camera-tools .btn { text-align: left; }
+@media (max-width: 640px) { .camera-tools summary { min-height: 44px; } }
 </style>

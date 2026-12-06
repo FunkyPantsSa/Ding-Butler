@@ -15,6 +15,30 @@
       <div><dt>识别到的项目键</dt><dd>{{ formatCount(projectKeys) }}</dd><small>{{ overview.scan_complete ? '完整扫描' : '有界扫描 · 数量为下限' }}</small></div>
     </dl>
     <div v-else-if="loading" class="card muted">正在检查 Redis 状态…</div>
+    <section class="card">
+      <h3>浏览项目键</h3>
+      <form class="admin-table-tools redis-filters" @submit.prevent="applyFilter"><label for="redis-prefix">键名前缀<input id="redis-prefix" v-model="prefix" class="input" maxlength="256" placeholder="例如 rules:cooldown:" :disabled="cleaning" /></label><button class="btn" :disabled="keysLoading || cleaning">应用筛选</button></form>
+      <p class="muted">当前筛选：{{ appliedPrefix || '全部项目键' }} · 每页最多 50 项；游标扫描可能出现空页，可继续下一页。</p>
+      <p v-if="keysError" class="error" role="alert">{{ keysError }} <button class="btn" :disabled="cleaning" @click="loadKeys(cursor, cursorHistory)">重试</button></p>
+      <p v-if="keysLoading" class="muted" role="status">正在扫描项目键…</p>
+      <template v-else-if="keyPage">
+        <p v-if="!keyPage.items.length" class="empty">本页没有符合条件的项目键。</p>
+        <div v-else class="table-scroll" tabindex="0" aria-label="Redis 项目键"><table><thead><tr><th>键名</th><th>类型 / 分类</th><th>剩余有效期</th><th>长度</th><th>清理保护</th><th>详情</th></tr></thead><tbody><tr v-for="item in keyPage.items" :key="item.key"><td class="key-cell"><code>{{ item.key }}</code></td><td>{{ item.type }}<br /><small class="muted">{{ categoryLabel(item.category) }}</small></td><td class="nowrap">{{ formatTTL(item.ttl_ms) }}</td><td>{{ formatCount(item.length) }}</td><td><span :class="['badge', item.protected ? 'badge-neutral' : 'badge-low']">{{ item.protected ? '保留' : '缓存可清理' }}</span></td><td><button class="btn" :disabled="detailLoading || cleaning" @click="showDetail(item.key)">查看</button></td></tr></tbody></table></div>
+        <div class="pagination"><span class="muted">第 {{ cursorHistory.length + 1 }} 页 · {{ keyPage.items.length }} 项</span><div class="button-row"><button class="btn" :disabled="!cursorHistory.length || keysLoading || cleaning" @click="previousPage">上一页</button><button class="btn" :disabled="keyPage.next_cursor === '0' || keysLoading || cleaning" @click="nextPage">下一页</button></div></div>
+      </template>
+      <p v-if="detailError" class="error" role="alert">{{ detailError }}</p>
+      <p v-if="detailLoading" class="muted" role="status">正在读取脱敏详情…</p>
+      <div v-if="detail" class="admin-detail">
+        <div class="top-bar"><div><h3>键详情</h3><code>{{ detail.key }}</code></div><button class="btn" @click="closeDetail">关闭</button></div>
+        <dl class="admin-facts">
+          <div><dt>数据类型</dt><dd>{{ detail.type }}</dd></div><div><dt>项目分类</dt><dd>{{ categoryLabel(detail.category) }}</dd></div>
+          <div><dt>剩余有效期</dt><dd>{{ detail.ttl_ms >= 0 ? `${formatCount(detail.ttl_ms)} ms` : formatTTL(detail.ttl_ms) }}</dd></div>
+          <div><dt>{{ detail.type === 'string' ? '数据长度（字节）' : '元素数量' }}</dt><dd>{{ formatCount(detail.length) }}</dd></div>
+          <div><dt>清理状态</dt><dd>{{ detail.protected ? '受保护' : '缓存可清理' }}</dd></div>
+        </dl>
+        <details v-if="detail.value_preview"><summary>{{ detail.redacted ? '查看脱敏值预览' : '查看值预览' }}</summary><pre class="redis-value">{{ detail.value_preview }}</pre></details>
+      </div>
+    </section>
     <div v-if="overview" class="admin-summary">
       <section class="card" aria-labelledby="redis-runtime">
         <h3 id="redis-runtime">实例运行指标</h3>
@@ -43,30 +67,6 @@
         <p v-else class="empty">本轮未发现项目键。</p>
       </section>
     </div>
-    <section class="card">
-      <h3>浏览项目键</h3>
-      <form class="admin-table-tools redis-filters" @submit.prevent="applyFilter"><label for="redis-prefix">键名前缀<input id="redis-prefix" v-model="prefix" class="input" maxlength="256" placeholder="例如 rules:cooldown:" :disabled="cleaning" /></label><button class="btn" :disabled="keysLoading || cleaning">应用筛选</button></form>
-      <p class="muted">当前筛选：{{ appliedPrefix || '全部项目键' }} · 每页最多 50 项；游标扫描可能出现空页，可继续下一页。</p>
-      <p v-if="keysError" class="error" role="alert">{{ keysError }} <button class="btn" :disabled="cleaning" @click="loadKeys(cursor, cursorHistory)">重试</button></p>
-      <p v-if="keysLoading" class="muted" role="status">正在扫描项目键…</p>
-      <template v-else-if="keyPage">
-        <p v-if="!keyPage.items.length" class="empty">本页没有符合条件的项目键。</p>
-        <div v-else class="table-scroll" tabindex="0" aria-label="Redis 项目键"><table><thead><tr><th>键名</th><th>类型 / 分类</th><th>剩余有效期</th><th>长度</th><th>清理保护</th><th>详情</th></tr></thead><tbody><tr v-for="item in keyPage.items" :key="item.key"><td class="key-cell"><code>{{ item.key }}</code></td><td>{{ item.type }}<br /><small class="muted">{{ categoryLabel(item.category) }}</small></td><td class="nowrap">{{ formatTTL(item.ttl_ms) }}</td><td>{{ formatCount(item.length) }}</td><td><span :class="['badge', item.protected ? 'badge-neutral' : 'badge-low']">{{ item.protected ? '保留' : '缓存可清理' }}</span></td><td><button class="btn" :disabled="detailLoading || cleaning" @click="showDetail(item.key)">查看</button></td></tr></tbody></table></div>
-        <div class="pagination"><span class="muted">第 {{ cursorHistory.length + 1 }} 页 · {{ keyPage.items.length }} 项</span><div class="button-row"><button class="btn" :disabled="!cursorHistory.length || keysLoading || cleaning" @click="previousPage">上一页</button><button class="btn" :disabled="keyPage.next_cursor === '0' || keysLoading || cleaning" @click="nextPage">下一页</button></div></div>
-      </template>
-      <p v-if="detailError" class="error" role="alert">{{ detailError }}</p>
-      <p v-if="detailLoading" class="muted" role="status">正在读取脱敏详情…</p>
-      <div v-if="detail" class="admin-detail">
-        <div class="top-bar"><div><h3>键详情</h3><code>{{ detail.key }}</code></div><button class="btn" @click="closeDetail">关闭</button></div>
-        <dl class="admin-facts">
-          <div><dt>数据类型</dt><dd>{{ detail.type }}</dd></div><div><dt>项目分类</dt><dd>{{ categoryLabel(detail.category) }}</dd></div>
-          <div><dt>剩余有效期</dt><dd>{{ detail.ttl_ms >= 0 ? `${formatCount(detail.ttl_ms)} ms` : formatTTL(detail.ttl_ms) }}</dd></div>
-          <div><dt>{{ detail.type === 'string' ? '数据长度（字节）' : '元素数量' }}</dt><dd>{{ formatCount(detail.length) }}</dd></div>
-          <div><dt>清理状态</dt><dd>{{ detail.protected ? '受保护' : '缓存可清理' }}</dd></div>
-        </dl>
-        <details v-if="detail.value_preview"><summary>{{ detail.redacted ? '查看脱敏值预览' : '查看值预览' }}</summary><pre class="redis-value">{{ detail.value_preview }}</pre></details>
-      </div>
-    </section>
     <details class="card">
       <summary class="admin-summary-trigger">清理应用缓存</summary><p class="muted">使用键名前缀限定范围。单次最多处理 200 个预览候选。</p>
       <ul v-if="overview?.warnings?.length" class="notes warning"><li v-for="warning in overview.warnings" :key="warning">{{ warning }}</li></ul>

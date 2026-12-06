@@ -22,11 +22,6 @@
           <h3 id="environment-title">运行环境</h3>
           <span class="badge badge-low">Analyzer 服务器</span>
         </div>
-        <dl class="environment-grid">
-          <div><dt>操作系统 / 架构</dt><dd>{{ catalog.environment.system }} / {{ catalog.environment.architecture }}</dd></div>
-          <div><dt>可用推理后端</dt><dd>{{ catalog.environment.providers.join(' · ') || '尚未检测到' }}</dd></div>
-          <div class="directory"><dt>权重保存目录</dt><dd><code>{{ catalog.environment.model_dir }}</code></dd></div>
-        </dl>
         <div class="profile-row">
           <label for="model-profile">下载预设</label>
           <select id="model-profile" v-model="profile" class="input" :disabled="submitting" @change="load()">
@@ -34,7 +29,15 @@
             <option v-for="preset in catalog.profiles" :key="preset.id" :value="preset.id">{{ preset.label }}</option>
           </select>
         </div>
+        <details class="profile-details">
+          <summary>推理后端与预设说明</summary>
+        <dl class="environment-grid">
+          <div><dt>操作系统 / 架构</dt><dd>{{ catalog.environment.system }} / {{ catalog.environment.architecture }}</dd></div>
+          <div><dt>可用推理后端</dt><dd>{{ catalog.environment.providers.join(' · ') || '尚未检测到' }}</dd></div>
+          <div class="directory"><dt>权重保存目录</dt><dd><code>{{ catalog.environment.model_dir }}</code></dd></div>
+        </dl>
         <p class="muted hint">{{ selectedDescription }} 预设选择基于服务器，和浏览器所在电脑无关；切换预设不会改变服务器系统或推理后端。macOS 预设使用 FP32 权重；Linux / Windows 预设使用较小的 UINT8 量化姿态权重，量化可能影响识别精度，切换后请验证实际效果。需要全精度权重时，可选择「通用 · FP32」预设。</p>
+        </details>
       </section>
 
       <div class="section-heading download-toolbar">
@@ -321,4 +324,5 @@ progress { width: 100%; height: 9px; accent-color: var(--accent); }
   .download-toolbar { align-items: flex-start; }
   .download-toolbar .btn, .reload-panel .btn { width: 100%; }
 }
+.profile-details { margin-top: 12px; } .profile-details summary { cursor: pointer; color: var(--muted); }
 </style>

@@ -2,7 +2,7 @@
   <div class="card events-view">
     <header class="page-header">
       <h2>事件时间线</h2>
-      <RouterLink class="btn" to="/cleanup">历史数据清理</RouterLink>
+
     </header>
 
     <section class="event-filters" aria-label="事件筛选">
@@ -127,6 +127,7 @@
           <button type="button" class="btn" :disabled="loading || !hasMore" @click="changePage(page + 1)">下一页</button>
         </div>
       </nav>
+      <div class="maintenance-link"><RouterLink class="btn" to="/cleanup">历史数据清理</RouterLink></div>
     </section>
 
     <Teleport to="body">
@@ -663,4 +664,5 @@ function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
   .ev-action-group .btn { min-width: 44px; }
   .text-button { min-height: 34px; }
 }
+.maintenance-link { display: flex; justify-content: flex-end; margin-top: 12px; font-size: 13px; }
 </style>

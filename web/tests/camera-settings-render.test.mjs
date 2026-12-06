@@ -157,3 +157,29 @@ test('collapsing a camera cancels runtime reads and late results cannot repopula
   assert.doesNotMatch(textOf(page.tree), /1920 × 1080/)
   page.dispose()
 })
+
+test('late configuration export preserves an edited camera import draft', async () => {
+  const pending = deferred()
+  const page = mount({
+    getMiCreds: async () => ({ configured: false }),
+    exportStreams: () => pending.promise,
+  })
+  try {
+    await button(page.tree, '导入 / 导出').props.onClick()
+    button(page.tree, '批量 JSON 导入/导出').props.onClick()
+    await flush()
+    const field = ofType(page.tree, 'textarea')[0]
+    const draft = '{"streams":[{"id":"entry"}]}'
+    field.value = draft
+    field.listeners.input({ target: field })
+    pending.resolve({ streams: [{ id: 'living' }] })
+    await flush()
+    assert.equal(field.value, draft)
+    await button(page.tree, '米家账号导入').props.onClick()
+    await button(page.tree, '批量 JSON 导入/导出').props.onClick()
+    await flush()
+    assert.equal(ofType(page.tree, 'textarea')[0].value, draft)
+  } finally {
+    page.dispose()
+  }
+})

@@ -20,9 +20,13 @@ const StreamRelayView = () => import('../views/StreamRelayView.vue')
 
 export default createRouter({
   history: createWebHistory(),
-  scrollBehavior(to, _from, savedPosition) {
+  scrollBehavior(to, from, savedPosition) {
     if (savedPosition) return savedPosition
-    if (to.hash === '#analysis-runtime') return { el: to.hash, top: 18 }
+    if (to.hash) {
+      const target = document.getElementById(to.hash.slice(1))
+      if (target) return { el: target, top: 18 }
+    }
+    if (to.path !== from.path) return { top: 0 }
   },
   routes: [
     { path: '/', name: 'live', component: LiveView },
@@ -35,15 +39,14 @@ export default createRouter({
       component: ManagementLayout,
       props: {
         title: '设置与状态',
-        description: '管理告警通知、登录安全和设备接入。',
         tabs: [
-          { routeName: 'settings', label: '系统设置', icon: '⚙️' },
-          { routeName: 'analysis-service', label: '分析服务', icon: '📈' },
-          { routeName: 'stream-relay', label: '摄像头中转', icon: '🔄' },
+          { routeName: 'settings', label: '系统设置' },
+          { routeName: 'analysis-service', label: '分析服务' },
+          { routeName: 'stream-relay', label: '摄像头中转' },
         ],
       },
       children: [
-        { path: '', name: 'settings', component: SettingsView },
+        { path: '', name: 'settings', component: SettingsView, props: route => ({ section: typeof route.query.section === 'string' ? route.query.section : undefined }) },
         { path: 'analysis-service', name: 'analysis-service', component: AnalysisStatusView },
         { path: 'stream-relay', name: 'stream-relay', component: StreamRelayView },
       ],
@@ -54,12 +57,11 @@ export default createRouter({
       redirect: { name: 'alert-rules' },
       props: {
         title: '智能配置',
-        description: '配置告警规则、标定看护区域，管理分析模型。',
         tabs: [
-          { routeName: 'alert-rules', label: '自定义规则', icon: '🔔' },
-          { routeName: 'alerts', label: '内置告警', icon: '📋' },
-          { routeName: 'calibration', label: '区域标定', icon: '📐' },
-          { routeName: 'models', label: '模型管理', icon: '🧠' },
+          { routeName: 'alert-rules', label: '自定义规则' },
+          { routeName: 'alerts', label: '内置告警' },
+          { routeName: 'calibration', label: '区域标定' },
+          { routeName: 'models', label: '模型管理' },
         ],
       },
       children: [
@@ -75,12 +77,11 @@ export default createRouter({
       redirect: { name: 'cleanup' },
       props: {
         title: '数据与存储',
-        description: '查看后台清理进度，管理历史数据、媒体对象与 Redis 缓存。',
         tabs: [
-          { routeName: 'cleanup', label: '清理中心', icon: '🧹' },
-          { routeName: 'database', label: '数据库', icon: '🗄️' },
-          { routeName: 'storage', label: '对象存储', icon: '🪣' },
-          { routeName: 'redis', label: 'Redis', icon: '⚡' },
+          { routeName: 'cleanup', label: '清理中心' },
+          { routeName: 'database', label: '数据库' },
+          { routeName: 'storage', label: '对象存储' },
+          { routeName: 'redis', label: 'Redis' },
         ],
       },
       children: [

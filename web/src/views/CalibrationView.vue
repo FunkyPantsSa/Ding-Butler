@@ -72,8 +72,8 @@
             </select>
             <button class="btn" @click="openZoneTypeSettings">管理类型</button>
           </div>
-          <input v-model="zoneName" placeholder="给这个区域命名，例如：客厅沙发" class="input" aria-label="区域名称" />
-          <p class="muted zone-help">区域类型用于分类；名称用于区分同类区域。每个区域有稳定 ID；可在「自定义规则」中选择区域设置进入、离开与驻留告警。</p>
+          <label class="muted" for="calibration-zone-name">区域名称</label>
+          <input id="calibration-zone-name" v-model="zoneName" placeholder="给这个区域命名，例如：客厅沙发" class="input" aria-label="区域名称" />
           <div v-if="showZoneTypeSettings" class="type-settings">
             <div class="type-settings-head">
               <div><strong>区域类型设置</strong><div class="muted">预设类型保留告警用途；自定义类型可用于自己的区域分类。</div></div>

@@ -15,20 +15,6 @@
       <div><dt>受保护对象</dt><dd>{{ formatCount(overview.protected_count) }}</dd><small>已确认引用 {{ formatCount(overview.referenced_count) }} 个</small></div>
     </dl>
     <div v-else-if="loading" class="card muted">正在读取媒体存储状态…</div>
-    <section v-if="overview" class="card" aria-labelledby="storage-usage">
-      <div class="top-bar"><div><h3 id="storage-usage">按用途查看用量</h3><p class="muted">统计口径为项目范围内的当前对象。{{ overview.driver === 's3' ? '桶的历史版本和集群容量由存储服务统计。' : '' }}</p></div><span v-if="scanLimited" class="badge badge-medium">部分扫描</span></div>
-      <p v-if="overview.unverified_count" class="warning">{{ formatCount(overview.unverified_count) }} 个对象的引用暂未核验，已计入受保护。</p>
-      <div v-if="overview.kinds?.length" class="table-scroll" tabindex="0" aria-label="对象用途与占用">
-        <table><thead><tr><th>用途</th><th>对象数</th><th>占用</th><th>占本次统计</th><th>受保护 / 已引用</th><th>最近修改</th></tr></thead>
-          <tbody><tr v-for="item in overview.kinds" :key="item.kind">
-            <th scope="row">{{ kindLabel(item.kind) }}</th><td>{{ formatCount(item.objects_count) }}</td><td class="nowrap">{{ formatBytes(item.size_bytes) }}</td>
-            <td class="usage-cell">{{ usageShare(item.size_bytes).toFixed(1) }}%<div class="admin-data-bar" aria-hidden="true"><span :style="{ width: `${usageShare(item.size_bytes)}%` }"></span></div></td>
-            <td>{{ formatCount(item.protected_count) }} / {{ formatCount(item.referenced_count) }}</td><td>{{ formatTime(item.newest_at) }}</td>
-          </tr></tbody>
-        </table>
-      </div>
-      <p v-else class="empty">{{ overview.objects_count ? '媒体服务尚未返回用途明细。' : '本次扫描未发现项目媒体。' }}</p>
-    </section>
     <section class="card" aria-labelledby="storage-browser">
       <div class="top-bar"><div><h3 id="storage-browser">媒体目录</h3><p class="muted">文件夹占用包含下级文件。选择文件可查看完整对象键与保护原因。</p></div><button class="btn" :disabled="objectsLoading || cleaning" @click="loadObjects(cursor, cursorHistory)">刷新当前目录</button></div>
       <nav class="breadcrumbs" aria-label="媒体目录"><button class="path-button" :disabled="!directory || objectsLoading || cleaning" @click="openDirectory('')">媒体根目录</button><template v-for="crumb in breadcrumbs" :key="crumb.key"><span aria-hidden="true">/</span><button class="path-button" :disabled="crumb.key === directory || objectsLoading || cleaning" @click="openDirectory(crumb.key)">{{ crumb.name }}</button></template></nav>
@@ -49,6 +35,20 @@
         <p v-if="objectPage.partial" class="warning">{{ objectPageWarning }}</p>
         <div class="pagination"><span class="muted">第 {{ cursorHistory.length + 1 }} 页 · {{ objectPage.directories.length }} 个文件夹 · {{ visibleObjects.length }}<template v-if="kindFilter"> / {{ objectPage.objects.length }}</template> 个文件</span><div class="button-row"><button class="btn" :disabled="!cursorHistory.length || objectsLoading || cleaning" @click="previousPage">上一页</button><button class="btn" :disabled="!objectPage.next_cursor || objectsLoading || cleaning" @click="nextPage">下一页</button></div></div>
       </template>
+    </section>
+    <section v-if="overview" class="card" aria-labelledby="storage-usage">
+      <div class="top-bar"><div><h3 id="storage-usage">按用途查看用量</h3><p class="muted">统计口径为项目范围内的当前对象。{{ overview.driver === 's3' ? '桶的历史版本和集群容量由存储服务统计。' : '' }}</p></div><span v-if="scanLimited" class="badge badge-medium">部分扫描</span></div>
+      <p v-if="overview.unverified_count" class="warning">{{ formatCount(overview.unverified_count) }} 个对象的引用暂未核验，已计入受保护。</p>
+      <div v-if="overview.kinds?.length" class="table-scroll" tabindex="0" aria-label="对象用途与占用">
+        <table><thead><tr><th>用途</th><th>对象数</th><th>占用</th><th>占本次统计</th><th>受保护 / 已引用</th><th>最近修改</th></tr></thead>
+          <tbody><tr v-for="item in overview.kinds" :key="item.kind">
+            <th scope="row">{{ kindLabel(item.kind) }}</th><td>{{ formatCount(item.objects_count) }}</td><td class="nowrap">{{ formatBytes(item.size_bytes) }}</td>
+            <td class="usage-cell">{{ usageShare(item.size_bytes).toFixed(1) }}%<div class="admin-data-bar" aria-hidden="true"><span :style="{ width: `${usageShare(item.size_bytes)}%` }"></span></div></td>
+            <td>{{ formatCount(item.protected_count) }} / {{ formatCount(item.referenced_count) }}</td><td>{{ formatTime(item.newest_at) }}</td>
+          </tr></tbody>
+        </table>
+      </div>
+      <p v-else class="empty">{{ overview.objects_count ? '媒体服务尚未返回用途明细。' : '本次扫描未发现项目媒体。' }}</p>
     </section>
     <details class="card admin-drawer" @toggle="recordingsOpen = ($event.currentTarget as HTMLDetailsElement).open">
       <summary class="admin-summary-trigger">录像归档与清理任务</summary>

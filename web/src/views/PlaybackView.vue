@@ -63,6 +63,22 @@
             <button v-if="hasMjpeg && activeSeg && isImage(activeSeg) && !selectedEvent" type="button" class="btn compact-btn" @click="toggleSlideshow">{{ slideshow ? '暂停查看' : '顺序查看' }}</button>
           </div>
         </div>
+        <PlaybackTimeline
+          :key="streamId"
+          :events="chronologicalEvents"
+          :segments="timelineSegments"
+          :playhead-ms="playheadMS"
+          :selected-event-id="selectedEvent?.id"
+          :loading="loading"
+          :range-start="timelineDisplayRange.start"
+          :range-end="timelineDisplayRange.end"
+          :selecting-range="pickingExportRange"
+          :export-start="exportMarkerStart"
+          :export-end="exportMarkerEnd"
+          @select-event="playAlert"
+          @seek="onTimelineSeek"
+        />
+
         <aside class="alert-panel" aria-labelledby="playback-alert-title">
           <header class="alert-header"><h3 id="playback-alert-title">关联告警</h3><span class="alert-count">{{ streamEvents.length }}{{ alertsHasMore ? '+' : '' }}</span></header>
           <div ref="alertList" class="alert-list">
@@ -92,22 +108,6 @@
           </div>
         </aside>
       </div>
-
-      <PlaybackTimeline
-        :key="streamId"
-        :events="chronologicalEvents"
-        :segments="timelineSegments"
-        :playhead-ms="playheadMS"
-        :selected-event-id="selectedEvent?.id"
-        :loading="loading"
-        :range-start="timelineDisplayRange.start"
-        :range-end="timelineDisplayRange.end"
-        :selecting-range="pickingExportRange"
-        :export-start="exportMarkerStart"
-        :export-end="exportMarkerEnd"
-        @select-event="playAlert"
-        @seek="onTimelineSeek"
-      />
 
       <section class="export-panel" aria-label="拼接录像并下载">
         <div class="export-bar">
@@ -784,8 +784,14 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .snapshot-pet { border-color: #4ade80; }
 .snapshot-box span { position: absolute; left: -2px; top: 0; background: #0284c7; color: white; padding: 1px 5px; font-size: 12px; }
 .snapshot-pet span { background: #15803d; }
-@container playback (max-width: 595px) {
-  .playback-main { grid-template-columns: minmax(0, 1fr); }
+/* Keep seeking next to the picture even when the alert list grows. */
+.playback-main { grid-template-areas: "player alerts" "timeline alerts"; }
+.playback-main > .player { grid-area: player; }
+.playback-main > .alert-panel { grid-area: alerts; }
+.playback-main > :deep(.playback-timeline) { grid-area: timeline; }
+
+@container playback (max-width: 760px) {
+  .playback-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "player" "timeline" "alerts"; }
   .alert-panel { border-left: 0; border-top: 1px solid var(--border); }
   .alert-list { flex-basis: auto; min-height: 0; max-height: 154px; }
   .alert-header, .alert-actions { padding-block: 8px; }

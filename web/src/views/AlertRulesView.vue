@@ -7,15 +7,6 @@
     <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
     <p v-if="actionError" class="error" role="alert">{{ actionError }}</p>
     <p v-if="message" class="success" role="status">{{ message }}</p>
-    <details class="card quiet-panel" @toggle="loadQuietWhenOpened">
-      <summary>每日静默时段 <small class="muted">{{ quietSummary }}</small></summary>
-      <form class="fields" @submit.prevent="saveQuiet">
-        <label>全部摄像头<select class="input" v-model="quiet.mode" :disabled="!quietLoaded || quietBusy"><option value="off">关闭静默</option><option value="pause_analysis">暂停分析，继续录像</option><option value="mute_alerts">保留分析，仅暂停告警</option></select></label>
-        <template v-if="quiet.mode !== 'off'"><label>开始（北京时间）<input class="input" :disabled="quietBusy" type="time" v-model="quiet.start" required /></label><label>结束（可跨午夜）<input class="input" :disabled="quietBusy" type="time" v-model="quiet.end" required /></label></template>
-        <button class="btn" :disabled="!quietLoaded || quietBusy">保存静默设置</button>
-      </form>
-      <p v-if="quietMessage" role="status">{{ quietMessage }}</p>
-    </details>
     <details class="card templates"><summary>从常用场景新建</summary><div class="actions">
       <button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openSofa">猫咪待在沙发</button>
 <button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.entered')">猫进入区域</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.exited')">猫离开与计时</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('zone.dwell_threshold')">区域连续驻留</button><button class="btn" :disabled="loading || !!loadError || busy || saving" @click="openNew('window.count_reached')">火焰窗口确认</button></div></details>
@@ -37,6 +28,15 @@
         </div>
       </article></div>
     </section>
+    <details class="card quiet-panel" @toggle="loadQuietWhenOpened">
+      <summary>每日静默时段 <small class="muted">{{ quietSummary }}</small></summary>
+      <form class="fields" @submit.prevent="saveQuiet">
+        <label>全部摄像头<select class="input" v-model="quiet.mode" :disabled="!quietLoaded || quietBusy"><option value="off">关闭静默</option><option value="pause_analysis">暂停分析，继续录像</option><option value="mute_alerts">保留分析，仅暂停告警</option></select></label>
+        <template v-if="quiet.mode !== 'off'"><label>开始（北京时间）<input class="input" :disabled="quietBusy" type="time" v-model="quiet.start" required /></label><label>结束（可跨午夜）<input class="input" :disabled="quietBusy" type="time" v-model="quiet.end" required /></label></template>
+        <button class="btn" :disabled="!quietLoaded || quietBusy">保存静默设置</button>
+      </form>
+      <p v-if="quietMessage" role="status">{{ quietMessage }}</p>
+    </details>
     <details class="card capability-panel"><summary>识别能力状态</summary><div class="capabilities"><div v-for="item in capabilities" :key="item.id"><strong>{{ item.label }}</strong><span>{{ statusLabel(item.status) }}</span><small v-if="item.reason">{{ item.reason }}</small></div></div></details>
     <details class="card builtin-list"><summary>内置规则与默认模板（{{ builtinRules.length }}）</summary><RouterLink class="btn" to="/alerts">管理内置告警参数</RouterLink><div v-for="rule in builtinRules" :key="rule.id" class="builtin-row"><div><strong>{{ rule.definition.name }}</strong><p class="muted">{{ rule.summary }}</p><small v-if="rule.reason" class="warning">{{ rule.reason }}</small></div><span class="badge badge-neutral">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span><button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button></div></details>
 
@@ -325,4 +325,5 @@ h2, h3, p { margin: 0; } h3 { font-size: 16px; } p { line-height: 1.7; } .muted 
 .dialog-mask { position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; padding: 20px; background: rgba(0,0,0,.7); } .dialog { width: min(100%, 500px); display: grid; gap: 16px; } .simulation { display: grid; gap: 14px; } .simulation-steps { max-height: 400px; overflow-y: auto; } .simulation-steps > div { padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 13px; } .btn:disabled { opacity: .5; cursor: default; }
 @media (max-width: 950px) { .fields, .capabilities { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 640px) { .rules-view { gap: 14px; } .rule-overview { gap: 8px; } .rule-overview .card { padding: 12px; } .rule-overview strong { font-size: 22px; } .rule-overview small { line-height: 1.5; } .fields, .capabilities { grid-template-columns: minmax(0, 1fr); } .page-heading > .actions, .templates > .actions { width: 100%; } .rule-card .actions .btn { flex: 1 1 80px; } .builtin-row { flex-wrap: wrap; } .builtin-row > div { flex-basis: 100%; } .fields .checkbox-field { padding-top: 0; } .simulation form label { width: 100%; } }
+.rule-list { grid-template-columns: repeat(auto-fit,minmax(min(100%,340px),1fr)); align-items: start; }
 </style>
