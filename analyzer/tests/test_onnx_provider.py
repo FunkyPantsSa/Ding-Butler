@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 ANALYZER_PKG_PARENT = str(Path(__file__).resolve().parent.parent)
 if ANALYZER_PKG_PARENT not in sys.path:
     sys.path.insert(0, ANALYZER_PKG_PARENT)
@@ -71,3 +73,17 @@ def test_coreml_session_initialization_retries_with_cpu(monkeypatch):
         [("CoreMLExecutionProvider", {"MLComputeUnits": "CPUAndGPU"}), "CPUExecutionProvider"],
         ["CPUExecutionProvider"],
     ]
+
+
+def test_openvino_gpu_session_does_not_fall_back_to_onnx_runtime(monkeypatch):
+    from analyzer.models import openvino_gpu
+
+    def fail_gpu(path, input_shape):
+        assert path == "yamnet.onnx"
+        assert input_shape == (16000,)
+        raise RuntimeError("GPU unavailable")
+
+    monkeypatch.setenv("ANALYZER_BACKEND", "openvino-gpu")
+    monkeypatch.setattr(openvino_gpu, "OpenVINOSession", fail_gpu)
+    with pytest.raises(RuntimeError, match="GPU unavailable"):
+        onnx_provider.create_inference_session("yamnet.onnx", input_shape=(16000,))

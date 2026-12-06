@@ -39,7 +39,7 @@ func (g *simulationGate) release() { g.Lock(); g.active = false; g.Unlock() }
 var ruleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
 func validRuleID(id string) bool { return ruleIDPattern.MatchString(id) }
-func decodeRuleRequest(w http.ResponseWriter, r *http.Request, target any) error {
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
@@ -132,7 +132,7 @@ func writeRuleError(w http.ResponseWriter, err error) {
 }
 func (h *Handler) decodeRule(w http.ResponseWriter, r *http.Request) (rules.Definition, int, error) {
 	var body ruleRequest
-	if err := decodeRuleRequest(w, r, &body); err != nil {
+	if err := decodeStrictJSON(w, r, &body); err != nil {
 		return rules.Definition{}, 0, err
 	}
 	def, err := rules.DecodeDefinition(body.Definition)
@@ -264,11 +264,12 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 	}
 	defer h.ruleSimulation.release()
 	var body struct {
-		From  int64 `json:"from"`
-		To    int64 `json:"to"`
-		Limit int   `json:"limit,omitempty"`
+		From       int64           `json:"from"`
+		To         int64           `json:"to"`
+		Limit      int             `json:"limit,omitempty"`
+		Definition json.RawMessage `json:"definition,omitempty"`
 	}
-	if err := decodeRuleRequest(w, r, &body); err != nil {
+	if err := decodeStrictJSON(w, r, &body); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
@@ -283,16 +284,41 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 400, map[string]string{"error": "limit must be 1–5000"})
 		return
 	}
-	item, err := rules.GetRule(r.Context(), h.st, chi.URLParam(r, "id"))
-	if err != nil {
-		writeRuleError(w, err)
+	var def rules.Definition
+	if id := chi.URLParam(r, "id"); id != "" {
+		if len(body.Definition) != 0 {
+			writeJSON(w, 400, map[string]string{"error": "请使用草稿试运行接口提交定义"})
+			return
+		}
+		item, err := rules.GetRule(r.Context(), h.st, id)
+		if err != nil {
+			writeRuleError(w, err)
+			return
+		}
+		def = item.Definition
+	} else {
+		decoded, err := rules.DecodeDefinition(body.Definition)
+		if err != nil {
+			var invalid *rules.DefinitionError
+			if errors.As(err, &invalid) {
+				writeRuleError(w, err)
+			} else {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+			}
+			return
+		}
+		def = rules.NewWindowDefaults(decoded)
+		if errs := h.ruleReferences(r, def); len(errs) > 0 {
+			writeRuleError(w, &rules.DefinitionError{Errors: errs})
+			return
+		}
+	}
+	if def.Legacy != nil || def.When.Event == "legacy.builtin" {
+		writeJSON(w, 400, map[string]string{"error": "历史试运行仅支持自定义规则"})
 		return
 	}
-	if item.BuiltinKey != "" {
-		writeJSON(w, 400, map[string]string{"error": "历史试运行仅支持自定义声明式规则；内置规则请用现有告警模拟验证"})
-		return
-	}
-	rows, err := h.st.ListRuleSimulationDetections(r.Context(), item.Definition.Scope.StreamIDs, body.From, body.To, body.Limit+1)
+	def.Enabled = true // Evaluate the draft as if enabled, without changing the saved rule.
+	rows, err := h.st.ListRuleSimulationDetections(r.Context(), def.Scope.StreamIDs, body.From, body.To, body.Limit+1)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "could not read historical observations"})
 		return
@@ -300,12 +326,16 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 	allSteps := []rules.SimulationStep{}
 	matches := []rules.SimulationStep{}
 	count := 0
-	confidenceThreshold := h.st.ConfidenceThreshold(r.Context())
+	confidenceThreshold, err := h.st.ConfidenceThresholdWithError(r.Context())
+	if err != nil {
+		writeRuleError(w, err)
+		return
+	}
 	truncated := len(rows) > body.Limit
 	if truncated {
 		rows = rows[:body.Limit]
 	}
-	for _, streamID := range item.Definition.Scope.StreamIDs {
+	for _, streamID := range def.Scope.StreamIDs {
 		stream, streamErr := h.st.GetStream(r.Context(), streamID)
 		if streamErr != nil {
 			continue
@@ -325,7 +355,7 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 				allSteps = append(allSteps, rules.SimulationStep{EventID: row.EventID, WallTimeMS: row.WallTimeMS, Reason: "confidence_below_threshold"})
 				continue
 			}
-			if item.Definition.When.ZoneID != "" && (cal == nil || row.CalibrationVersion != cal.Version || (h.streamMgr != nil && h.streamMgr.IsCalibrationStale(r.Context(), streamID))) {
+			if def.When.ZoneID != "" && (cal == nil || row.CalibrationVersion != cal.Version || (h.streamMgr != nil && h.streamMgr.IsCalibrationStale(r.Context(), streamID))) {
 				allSteps = append(allSteps, rules.SimulationStep{EventID: row.EventID, WallTimeMS: row.WallTimeMS, Reason: "calibration_stale"})
 				continue
 			}
@@ -335,7 +365,7 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 			_ = json.Unmarshal([]byte(row.PayloadJSON), &payload)
 			observations = append(observations, rules.DetectionInput{EventID: row.EventID, SessionID: row.SessionID, StreamID: row.StreamID, Type: row.Type, Confidence: row.Confidence, BBox: box, TrackID: row.TrackID, PTS: row.PTS, WallTimeMS: row.WallTimeMS, CalibrationVersion: row.CalibrationVersion, ModelVersion: row.ModelVersion, Payload: payload})
 		}
-		steps := rules.Simulate(item.Definition, observations, stream.Mode, cal)
+		steps := rules.Simulate(def, observations, stream.Mode, cal)
 		allSteps = append(allSteps, steps...)
 		for _, step := range steps {
 			if step.Matched {
@@ -356,4 +386,21 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 		return matches[i].EventID < matches[j].EventID
 	})
 	writeJSON(w, 200, map[string]any{"matches": matches, "steps": allSteps, "history_incomplete": true, "limitations": []string{"仅基于现存的正向检测记录预估，缺少未检测帧与低置信度候选", "采用当前摄像头模式与标定，不能重建历史视角和模式", "首次观测仅建立基线，丢失期间不推断离开"}, "from": body.From, "to": body.To, "observation_count": count, "truncated": truncated})
+}
+
+func (h *Handler) handleRetryRuleMatch(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !validRuleID(id) {
+		writeJSON(w, 400, map[string]string{"error": "告警交付编号无效"})
+		return
+	}
+	if err := h.st.RetryRuleMatch(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, 404, map[string]string{"error": "没有需要重试的告警交付记录"})
+		} else {
+			writeJSON(w, 500, map[string]string{"error": "无法安排告警交付重试"})
+		}
+		return
+	}
+	writeJSON(w, 202, map[string]bool{"queued": true})
 }

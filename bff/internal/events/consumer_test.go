@@ -293,3 +293,62 @@ func TestSettingsReadFailureDoesNotDropDetectionUsingLowerThreshold(t *testing.T
 	}
 	assertAlertCount(t, st, 1)
 }
+
+func TestDetectionRetryPreservesCameraOrderAcrossPendingPages(t *testing.T) {
+	c, st, rdb := setupConsumer(t)
+	ctx := context.Background()
+	if err := st.UpsertStream(ctx, store.Stream{ID: "cam2", Name: "Other camera", InternalRTSPURL: "rtsp://example.invalid/live", Mode: "home", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	cal, err := st.SaveCalibration(ctx, "cam1", 0, 640, 480, map[string]any{"custom": []any{map[string]any{
+		"id": "balcony", "name": "阳台", "points": []any{[]float64{.3, .3}, []float64{.8, .3}, []float64{.8, .8}, []float64{.3, .8}},
+	}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := rules.Definition{SchemaVersion: 1, Name: "entry", Enabled: true,
+		Scope: rules.RuleScope{StreamIDs: []string{"cam1"}},
+		When:  rules.RuleTrigger{Event: "zone.entered", Entity: rules.RuleEntity{Capability: "PET"}, ZoneID: "balcony"},
+		Then:  rules.RuleAction{EventType: "zone_enter", Severity: "medium", Channels: "inherit", Deduplication: "once_per_visit"},
+	}
+	if _, err := rules.CreateRule(ctx, st, def, "test"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	raw := func(stream string, frame int, x float64) string {
+		payload, _ := json.Marshal(map[string]any{"event_id": fmt.Sprintf("%s_%d", stream, frame), "stream_id": stream,
+			"session_id": "s1", "track_id": "t1", "type": "PET", "confidence": .95, "wall_time_ms": now + int64(frame*10),
+			"calibration_version": cal.Version, "bbox": rules.BBox{X: x, Y: .4, W: .1, H: .1}})
+		return string(payload)
+	}
+	c.handleMessage(ctx, enqueuePending(t, rdb, raw("cam1", 0, .05)))
+	for frame := 1; frame <= 35; frame++ {
+		enqueuePending(t, rdb, raw("cam1", frame, .4))
+	}
+	if _, err := st.DB().Exec(`CREATE TRIGGER fail_ordered_detection BEFORE INSERT ON detection_events WHEN NEW.event_id='cam1_1' BEGIN SELECT RAISE(ABORT,'temporary write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []string{"cam1", "cam2"} {
+		if err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: "detection.events", Values: map[string]any{"data": raw(stream, 36, .4)}}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.processDetectionCycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var firstCamera, secondCamera int
+	if err := st.DB().QueryRow(`SELECT (SELECT COUNT(*) FROM detection_events WHERE stream_id='cam1'),(SELECT COUNT(*) FROM detection_events WHERE stream_id='cam2')`).Scan(&firstCamera, &secondCamera); err != nil || firstCamera != 1 || secondCamera != 1 {
+		t.Fatalf("first camera must wait and second must progress: %d %d %v", firstCamera, secondCamera, err)
+	}
+	if _, err := st.DB().Exec(`DROP TRIGGER fail_ordered_detection`); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewConsumer(st, rdb, c.engine, nil, c.sse)
+	if err := restarted.processDetectionCycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := st.ListPendingRuleMatches(ctx, 10)
+	if err != nil || len(matches) != 1 || matches[0].DetectionEventID != "cam1_2" || pending(t, rdb) != 0 {
+		t.Fatalf("ordered replay did not confirm the original edge: %+v err=%v", matches, err)
+	}
+}

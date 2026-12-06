@@ -418,6 +418,35 @@ paths:
         '401': { description: Unauthorized }
         '502': { description: Media unavailable or invalid upstream reply }
         '503': { description: Recorder or shared reference database unavailable }
+  /recordings/storage/cache:
+    post:
+      summary: 设置本地连续录像保留时长（需登录）
+      description: 持久化覆盖 MEDIA_RECORD_RETAIN_MIN，保存后下一轮自动清理采用新时长。统一自动清理开启时优先使用统一策略。S3 模式只回收已确认归档的本地副本。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [local_cache_minutes]
+              additionalProperties: false
+              properties:
+                local_cache_minutes: { type: integer, minimum: 10, maximum: 525600 }
+      responses:
+        '200':
+          description: Saved local recording retention
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [local_cache_minutes, local_cache_managed_by_unified]
+                properties:
+                  local_cache_minutes: { type: integer, minimum: 10, maximum: 525600 }
+                  local_cache_managed_by_unified: { type: boolean }
+        '400': { description: Invalid local recording retention }
+        '401': { description: Unauthorized }
+        '502': { description: Media unavailable or invalid upstream reply }
+        '503': { description: Recorder or shared database unavailable }
   /recordings/archive:
     post:
       summary: 批量补传现有连续录像到RustFS或S3（需登录）
@@ -747,6 +776,7 @@ paths:
                     items:
                       type: object
                       properties:
+                        stream_id: { type: string }
                         version: { type: integer }
                         preset_id: { type: integer }
                         resolution_w: { type: integer }
@@ -754,6 +784,63 @@ paths:
                         polygons: { $ref: '#/components/schemas/ZonePolygons' }
                         created_at: { type: integer }
                         snapshot_url: { type: string, nullable: true, description: 该版本保存时的底图快照 }
+  /streams/{id}/calibrations/{version}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    delete:
+      summary: 删除指定历史标定记录，保留底图文件
+      responses:
+        '200': { description: 已删除，返回 deleted 为 true }
+        '400': { description: 版本号无效 }
+        '404': { description: 摄像头或版本不存在 }
+        '409': { description: 当前版本受保护 }
+  /streams/{id}/calibrations/{version}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    post:
+      summary: 将历史标定及其底图复制为新版本并下发
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_version]
+              properties:
+                current_version: { type: integer, minimum: 1, description: 用户确认操作时看到的当前版本 }
+      responses:
+        '200': { description: 已保存新版本，响应包含 version、configuration_saved、retry_pending 和 stale }
+        '400': { description: 版本号或请求体无效 }
+        '404': { description: 摄像头或版本不存在 }
+        '409': { description: 当前版本受保护或已变化，或恢复会移除启用规则引用的区域 }
+        '502': { description: 已保存新版本，configuration_saved 和 retry_pending 为 true，等待分析端自动重试 }
+  /streams/{id}/calibrations/cleanup:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: 清理指定版本之前的历史记录，保留当前配置及底图文件
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [before_version]
+              properties:
+                before_version: { type: integer, minimum: 1, description: 清理范围的上界，不含此版本 }
+      responses:
+        '200':
+          description: 本次删除的历史记录数
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted_count: { type: integer, minimum: 0 }
+        '400': { description: 版本号或请求体无效 }
+        '404': { description: 摄像头不存在 }
   /streams/{id}/calibration:
     get:
       summary: 获取流当前标定配置（含保存的底图快照地址）
@@ -939,10 +1026,40 @@ paths:
           in: query
           schema: { type: string, example: "2026-12-04" }
       responses:
-        '200': { description: Daily report }
+        '200':
+          description: Daily report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  date: { type: string, format: date }
+                  total_events: { type: integer }
+                  by_type: { type: object, additionalProperties: { type: integer } }
+                  hourly_active: { type: array, items: { type: integer } }
+                  heatmap: { type: array, items: { type: array, items: { type: integer } } }
+                  routine_insights: { type: array, items: { type: string } }
+                  recent_events:
+                    type: array
+                    description: 当日最近的告警事件，按发生时间倒序
+                    maxItems: 10
+                    items:
+                      type: object
+                      required: [id, stream_id, occurred_at, event_type, severity, summary]
+                      properties:
+                        id: { type: string }
+                        stream_id: { type: string }
+                        occurred_at: { type: integer, format: int64, description: Unix 时间戳（毫秒） }
+                        event_type: { type: string }
+                        rule_name: { type: string }
+                        severity: { type: string, enum: [low, medium, high] }
+                        summary: { type: string }
+                        snapshot_url: { type: string }
+                  markdown: { type: string }
+                  generated_at_ms: { type: integer, format: int64 }
   /settings/notifications:
     get:
-      summary: 获取通知与系统配置（含可选 analysis_fps 分析帧率及全局置信度阈值）
+      summary: 获取通知与分析设置及凭据配置状态
       responses:
         '200':
           description: Notification settings
@@ -954,9 +1071,16 @@ paths:
                   analysis_fps: { type: integer, description: 分析帧率 1-15，默认 5 }
                   enabled_detectors: { type: array, items: { type: string } }
                   confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 全局最小置信度，0-1 之间，默认 0.5 }
-    put:
-      summary: 更新通知、检测模型与全局置信度配置
-      requestBody:
+                  channels: { type: array, items: { type: string }, example: [console, qq] }
+                  webhook_url_configured: { type: boolean, description: 已保存通用 Webhook 地址 }
+                  feishu_webhook_configured: { type: boolean, description: 已保存飞书机器人 Webhook 地址 }
+                  qq_bot:
+                    $ref: '#/components/schemas/QQBotSettings'
+        '503': { description: 设置暂不可用 }
+    patch:
+      summary: 更新提交的通知与分析设置字段
+      description: 省略的字段沿用当前值。已保存的 Webhook 地址与 QQ AppSecret 只在写入时接收。
+      requestBody: &notificationSettingsUpdate
         required: true
         content:
           application/json:
@@ -964,9 +1088,57 @@ paths:
               type: object
               properties:
                 confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 小于此置信度的检测不入库、不展示、不参与告警；仍须满足对应业务规则 }
-      responses:
+                channels: { type: array, items: { type: string }, example: [console, qq] }
+                webhook_url: { type: string, writeOnly: true, description: 通用 Webhook 地址，空字符串清除 }
+                feishu_webhook: { type: string, writeOnly: true, description: 飞书机器人 Webhook 地址，空字符串清除 }
+                analysis_fps: { type: integer, minimum: 1, maximum: 15 }
+                enabled_detectors: { type: array, items: { type: string } }
+                qq_bot:
+                  $ref: '#/components/schemas/QQBotSettings'
+      responses: &notificationSettingsResponses
         '200': { description: Updated }
-        '400': { description: confidence_threshold must be a number between 0 and 1 }
+        '400': { description: 通知或检测设置无效 }
+    put:
+      summary: 兼容旧客户端的设置更新
+      requestBody: *notificationSettingsUpdate
+      responses: *notificationSettingsResponses
+  /settings/notifications/qq/test-image:
+    post:
+      summary: 将合成测试图片加入已保存的 QQ 接收目标的通知队列
+      responses:
+        '200': { description: 已加入队列 }
+        '400': { description: QQ 通知渠道未启用或接收目标未保存 }
+        '503': { description: 通知设置暂不可用 }
+  /settings/notifications/qq/bind:
+    post:
+      summary: 连接 QQ 官方 WebSocket 网关获取接收目标 OpenID
+      description: 等待最多 45 秒，匹配发送给机器人的「绑定告警 CODE」消息。群聊中需要先 @机器人。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app_id, target_type, code]
+              properties:
+                app_id: { type: string }
+                app_secret: { type: string, writeOnly: true, description: 省略时使用同一 AppID 已保存的密钥 }
+                target_type: { type: string, enum: [group, private] }
+                code: { type: string, pattern: '^[A-F0-9]{12}$' }
+      responses:
+        '200':
+          description: 已获取接收目标
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [target_openid]
+                properties:
+                  target_openid: { type: string }
+        '400': { description: 请求格式无效或缺少配置 }
+        '409': { description: 已有正在等待的绑定请求 }
+        '502': { description: QQ 网关连接或鉴权失败 }
+        '504': { description: 等待绑定消息超时 }
   /settings/alerts:
     get:
       summary: 获取告警规则、严重级别、冷却时间及规则参数
@@ -1013,7 +1185,7 @@ paths:
         '400': { description: Unknown rule or a value outside its supported range }
   /database:
     get:
-      summary: 数据库类型、占用大小、应用表用途及条数（需登录）
+      summary: 数据库运行指标、业务表条数与占用（需登录）
       description: SQLite 和 PostgreSQL 通用；不返回数据库连接串。时间均为 Unix 毫秒。
       responses:
         '200':
@@ -1028,6 +1200,25 @@ paths:
                   size_kind: { type: string }
                   retain_days: { type: integer }
                   notes: { type: array, items: { type: string } }
+                  postgres:
+                    type: object
+                    description: PostgreSQL 可用时返回当前库运行统计。事务、缓冲、临时文件和死锁指标为累计值。
+                    properties:
+                      version: { type: string }
+                      connections: { type: integer, format: int64 }
+                      committed: { type: integer, format: int64 }
+                      rolled_back: { type: integer, format: int64 }
+                      blocks_read: { type: integer, format: int64 }
+                      blocks_hit: { type: integer, format: int64 }
+                      deadlocks: { type: integer, format: int64 }
+                      temp_bytes: { type: integer, format: int64 }
+                      stats_reset_at: { type: integer, format: int64 }
+                  sqlite:
+                    type: object
+                    properties:
+                      page_size: { type: integer, format: int64 }
+                      page_count: { type: integer, format: int64 }
+                      free_bytes: { type: integer, format: int64 }
                   tables:
                     type: array
                     items:
@@ -1039,6 +1230,15 @@ paths:
                         row_count: { type: integer, format: int64 }
                         oldest_at: { type: integer, format: int64, nullable: true }
                         newest_at: { type: integer, format: int64, nullable: true }
+                        storage:
+                          type: object
+                          description: PostgreSQL 表及索引占用、待回收行估计值和最近自动 VACUUM 时间。
+                          properties:
+                            table_bytes: { type: integer, format: int64 }
+                            index_bytes: { type: integer, format: int64 }
+                            total_bytes: { type: integer, format: int64 }
+                            dead_rows_estimate: { type: integer, format: int64 }
+                            last_autovacuum_at: { type: integer, format: int64 }
         '401': { description: Unauthorized }
   /database/tables/{table}:
     get:
@@ -1136,9 +1336,39 @@ paths:
   /storage:
     get:
       summary: 查看当前本地或 S3 对象存储范围的统计（需登录）
-      description: 只查看配置的媒体存储，partial 为 true 时统计不代表全部对象。凭据不返回浏览器。
+      description: 只查看配置内的当前媒体对象。scan_limited 表示对象扫描范围受限，unverified_count 是引用未核验且按受保护处理的对象数，partial 表示至少存在一种限制。
       responses:
-        '200': { description: Storage driver, bucket, prefix, object counts, bytes and protection counts }
+        '200':
+          description: 存储驱动、桶、前缀、对象及保护统计。kinds 按对象用途给出数量、总字节数、保护数、引用数与最近修改时间。
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  driver: { type: string, enum: [local, s3] }
+                  bucket: { type: string }
+                  prefix: { type: string }
+                  objects_count: { type: integer }
+                  size_bytes: { type: integer, format: int64 }
+                  protected_count: { type: integer }
+                  referenced_count: { type: integer }
+                  scanned_count: { type: integer }
+                  partial: { type: boolean }
+                  scan_limited: { type: boolean }
+                  unverified_count: { type: integer }
+                  scope: { type: string }
+                  cleanup_supported: { type: boolean }
+                  kinds:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind: { type: string }
+                        objects_count: { type: integer }
+                        size_bytes: { type: integer, format: int64 }
+                        protected_count: { type: integer }
+                        referenced_count: { type: integer }
+                        newest_at: { type: integer, format: int64, description: Unix 毫秒 }
         '401': { description: Unauthorized }
         '502': { description: Media unavailable or invalid upstream reply }
         '503': { description: Storage administration or service credentials unavailable }
@@ -1199,8 +1429,9 @@ paths:
   /redis:
     get:
       summary: 查看 Redis 当前 DB 及项目键分布（需登录）
+      description: runtime 包含连接探测耗时 ping_ms，以及从 INFO 提取的可用实例级运行指标。内嵌服务或权限受限时会省略不可用字段。
       responses:
-        '200': { description: Availability, embedded or external mode, DB, total_keys, categories, scan_complete and warnings }
+        '200': { description: Availability, embedded or external mode, DB, total_keys, categories, scan_complete, runtime and warnings }
         '401': { description: Unauthorized }
         '503': { description: Redis unavailable }
   /redis/keys:
@@ -1445,7 +1676,7 @@ paths:
         '409': { description: revision_conflict }
   /alert-rules/{id}/simulate:
     post:
-      summary: 基于现存历史检测只读试运行自定义规则，不发送通知
+      summary: 基于现存历史检测只读试运行已保存的自定义规则，包括已停用规则
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
@@ -1465,19 +1696,41 @@ paths:
           description: 使用当前标定和模式的观测预估；history_incomplete恒为true，不代表完整录像回放
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  from: { type: integer, format: int64 }
-                  to: { type: integer, format: int64 }
-                  observation_count: { type: integer }
-                  truncated: { type: boolean }
-                  history_incomplete: { type: boolean, enum: [true] }
-                  limitations: { type: array, items: { type: string } }
-                  matches: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
-                  steps: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
+              schema: { $ref: '#/components/schemas/RuleSimulationResult' }
         '400': { description: 无效范围、超过5000观测或内置规则不支持历史试运行 }
         '429': { description: 同实例仅运行一项历史模拟；每秒最多启动一次 }
+  /alert-rules/simulate:
+    post:
+      summary: 使用未保存的规则定义试运行，按启用时的条件只读评估
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [definition, from, to]
+              properties:
+                definition: { $ref: '#/components/schemas/RuleDefinition' }
+                from: { type: integer, format: int64, description: 起始 Unix 毫秒，范围最多 24 小时 }
+                to: { type: integer, format: int64 }
+                limit: { type: integer, minimum: 1, maximum: 5000, default: 1000 }
+      responses:
+        '200':
+          description: 使用当前标定和模式的观测预估
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RuleSimulationResult' }
+        '400': { description: 无效定义或时间范围 }
+        '429': { description: 同实例仅运行一项历史模拟；每秒最多启动一次 }
+  /alert-rule-matches/{id}/retry:
+    post:
+      summary: 将失败或正在退避的告警交付重新排队
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '202': { description: '{queued:true}' }
+        '404': { description: 没有需要重试的告警交付记录 }
   /settings/zone-types:
     get:
       summary: 获取服务端区域类型目录
@@ -1505,6 +1758,18 @@ components:
       in: cookie
       name: mb_session
   schemas:
+    QQBotSettings:
+      type: object
+      description: 启用 qq 渠道须填写 QQ 开放平台凭据、接收类型和对应的 OpenID。
+      properties:
+        app_id: { type: string, description: QQ 开放平台机器人 AppID }
+        target_type: { type: string, enum: [group, private] }
+        target_openid: { type: string, description: 与该机器人对应的用户或群聊 OpenID }
+        app_secret: { type: string, writeOnly: true, description: AppID 相同时省略表示保留，传空字符串表示清除 }
+        app_secret_configured: { type: boolean, readOnly: true }
+        include_snapshot: { type: boolean, default: false, description: 随 QQ 告警投递可用的摄像头抓拍 }
+        include_detection_boxes: { type: boolean, default: false, description: 启用抓拍投递时优先发同一帧带检测框的图片，没有可用检测框时发原图 }
+        wait_for_snapshot: { type: boolean, default: false, description: 启用抓拍投递时仅发送带图片的 QQ 告警，最多等待抓拍 15 分钟，超时标记投递失败 }
     PresetProbeResult:
       type: object
       additionalProperties: false
@@ -1621,11 +1886,12 @@ components:
 
     RecordingStorageStatus:
       type: object
-      required: [storage_mode, archive_retention_days, local_cache_minutes, archived_count, pending_count, unavailable_count, archived_bytes]
+      required: [storage_mode, archive_retention_days, local_cache_minutes, local_cache_managed_by_unified, archived_count, pending_count, unavailable_count, archived_bytes]
       properties:
         storage_mode: { type: string, enum: [local, s3] }
         archive_retention_days: { type: integer, minimum: 0, description: S3连续录像云端保留天数，MEDIA_RECORD_ARCHIVE_RETAIN_DAYS默认7；本地模式不使用 }
-        local_cache_minutes: { type: integer, minimum: 0, description: MEDIA_RECORD_RETAIN_MIN默认120；S3模式仅回收成功上传的本地缓存，上传失败仍保留 }
+        local_cache_minutes: { type: integer, minimum: 10, description: 页面保存值优先，未保存时使用 MEDIA_RECORD_RETAIN_MIN，默认120 }
+        local_cache_managed_by_unified: { type: boolean, description: 统一自动清理是否接管录像保留 }
         archived_count: { type: integer, minimum: 0 }
         pending_count: { type: integer, minimum: 0 }
         unavailable_count: { type: integer, minimum: 0 }
@@ -1769,6 +2035,8 @@ components:
               properties:
                 window_ms: { type: integer, minimum: 100, maximum: 3600000 }
                 min_hits: { type: integer, minimum: 1, maximum: 1000 }
+                trigger_mode: { type: string, enum: [threshold_crossing, every_hit], description: 新规则默认首次达标；既有规则缺省时维持达标后每次命中 }
+                count_scope: { type: string, enum: [camera, target], description: 独立于冷却范围；target 仅适用于带跟踪的能力 }
             attribute:
               type: object
               additionalProperties: false
@@ -1789,6 +2057,17 @@ components:
             cooldown_seconds: { type: integer, minimum: 0, maximum: 86400 }
             repeat_every_seconds: { type: integer, minimum: 0, maximum: 86400, description: 仅用于区域驻留，0为每次访问仅触发一次 }
         legacy: { type: object, description: 仅内置模板使用原告警参数，不能通过自定义创建 }
+    RuleSimulationResult:
+      type: object
+      properties:
+        from: { type: integer, format: int64 }
+        to: { type: integer, format: int64 }
+        observation_count: { type: integer }
+        truncated: { type: boolean }
+        history_incomplete: { type: boolean, enum: [true] }
+        limitations: { type: array, items: { type: string } }
+        matches: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
+        steps: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
     RuleSimulationStep:
       type: object
       properties:

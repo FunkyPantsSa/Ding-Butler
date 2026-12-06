@@ -95,12 +95,7 @@ async function saveThreshold() {
   const request = ++sequence
   saving.value = true
   try {
-    // This endpoint replaces the complete settings object; fetch current values
-    // so changing confidence keeps notification channels and detector settings.
-    const current = await api.getSettings()
-    if (!alive || request !== sequence) return
-    if (!current || typeof current !== 'object' || Array.isArray(current)) throw new Error('无法读取当前配置，尚未保存置信度。')
-    const response = await api.putSettings({ ...current, confidence_threshold: threshold })
+    const response = await api.updateNotificationSettings({ confidence_threshold: threshold })
     if (!alive || request !== sequence) return
     if (response?.ok !== true) throw new Error('服务未确认保存成功，请重新加载配置核对。')
     const confirmed = thresholdOf(response.settings)

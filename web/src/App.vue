@@ -40,7 +40,7 @@
   </div>
 
   <div v-else class="layout">
-    <aside class="sidebar">
+    <aside class="sidebar" @keydown.esc="navigationOpen = false">
       <div class="brand">
         <img class="logo" src="/logo.svg" alt="Ding-Butler logo" />
         <div>
@@ -55,7 +55,7 @@
         :aria-expanded="navigationOpen"
         @click="navigationOpen = !navigationOpen"
       >{{ navigationOpen ? '收起菜单' : '☰ 菜单' }}</button>
-      <nav id="primary-navigation" :class="['nav', { 'is-open': navigationOpen }]" aria-label="主导航" @click="navigationOpen = false" @keydown.esc="navigationOpen = false">
+      <nav id="primary-navigation" :class="['nav', { 'is-open': navigationOpen }]" aria-label="主导航" @click="navigationOpen = false">
         <RouterLink to="/">📺 实时看护</RouterLink>
         <RouterLink to="/cameras">📷 摄像头管理</RouterLink>
         <RouterLink to="/events">🚨 事件时间线</RouterLink>

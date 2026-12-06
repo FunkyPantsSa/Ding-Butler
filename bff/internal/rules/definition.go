@@ -53,9 +53,36 @@ type Confirmation struct {
 	MaxObservationGapMS int64 `json:"max_observation_gap_ms"`
 }
 type RuleWindow struct {
-	WindowMS int64 `json:"window_ms"`
-	MinHits  int   `json:"min_hits"`
+	WindowMS    int64  `json:"window_ms"`
+	MinHits     int    `json:"min_hits"`
+	TriggerMode string `json:"trigger_mode,omitempty"`
+	CountScope  string `json:"count_scope,omitempty"`
 }
+
+func windowTracksTargets(capability string) bool {
+	return capability == "PERSON" || capability == "PET" || capability == "POSE"
+}
+
+// NewWindowDefaults is used for new definitions only. Stored windows without
+// these fields retain the original per-hit and cooldown-based grouping rules.
+func NewWindowDefaults(d Definition) Definition {
+	if d.When.Event != "window.count_reached" || d.When.Window == nil {
+		return d
+	}
+	w := *d.When.Window
+	if w.TriggerMode == "" {
+		w.TriggerMode = "threshold_crossing"
+	}
+	if w.TriggerMode == "threshold_crossing" && w.CountScope == "" {
+		w.CountScope = "camera"
+		if windowTracksTargets(d.When.Entity.Capability) {
+			w.CountScope = "target"
+		}
+	}
+	d.When.Window = &w
+	return d
+}
+
 type AttributeThreshold struct {
 	Name     string  `json:"name"`
 	Operator string  `json:"operator"`
@@ -264,6 +291,12 @@ func ValidateDefinition(d Definition) []FieldError {
 		if w.WindowMS < 100 || w.WindowMS > 3600000 || w.MinHits < 1 || w.MinHits > 1000 {
 			add("when.window", "窗口应为 100–3600000 毫秒，命中次数应为 1–1000")
 		}
+		if w.TriggerMode != "" && w.TriggerMode != "threshold_crossing" && w.TriggerMode != "every_hit" {
+			add("when.window.trigger_mode", "请选择首次达标或达标后每次命中")
+		}
+		if w.CountScope != "" && w.CountScope != "camera" && (w.CountScope != "target" || !windowTracksTargets(cap)) {
+			add("when.window.count_scope", "请选择支持的窗口计数范围")
+		}
 	} else if d.When.Event == "window.count_reached" {
 		add("when.window", "请设置窗口与最少命中次数")
 	}
@@ -331,6 +364,9 @@ func SummaryForZone(d Definition, zoneName string) string {
 	case "window.count_reached":
 		if w := d.When.Window; w != nil {
 			event = fmt.Sprintf("在 %.1f 秒内命中至少 %d 次", float64(w.WindowMS)/1000, w.MinHits)
+			if w.TriggerMode == "threshold_crossing" {
+				event += "，首次达标时触发"
+			}
 		}
 	case "attribute.threshold":
 		if a := d.When.Attribute; a != nil {
@@ -353,5 +389,5 @@ func SummaryForZone(d Definition, zoneName string) string {
 	return result
 }
 func DefaultConfirmation() *Confirmation {
-	return &Confirmation{InsideHits: 2, OutsideHits: 2, LostGraceMS: 2000, MaxObservationGapMS: 2000}
+	return &Confirmation{InsideHits: 2, OutsideHits: 2, LostGraceMS: 1500, MaxObservationGapMS: 1500}
 }

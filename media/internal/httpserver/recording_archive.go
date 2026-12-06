@@ -25,6 +25,32 @@ func (s *Server) handleRecordingStorage(w http.ResponseWriter, r *http.Request) 
 	storageJSON(w, http.StatusOK, result)
 }
 
+func (s *Server) handleRecordingCachePolicy(w http.ResponseWriter, r *http.Request) {
+	if !storageMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.rec == nil {
+		storageJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "录像服务暂不可用"})
+		return
+	}
+	var input struct {
+		LocalCacheMinutes int `json:"local_cache_minutes"`
+	}
+	if !storageBody(w, r, &input) {
+		return
+	}
+	policy, err := s.rec.SetRecordingCacheMinutes(r.Context(), input.LocalCacheMinutes)
+	if errors.Is(err, recorder.ErrRecordingCacheMinutes) {
+		storageJSON(w, http.StatusBadRequest, map[string]string{"error": "本地录像保留时长须为 10–525600 分钟的整数"})
+		return
+	}
+	if err != nil {
+		storageJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "无法保存本地录像保留时长"})
+		return
+	}
+	storageJSON(w, http.StatusOK, policy)
+}
+
 func (s *Server) handleRecordingArchive(w http.ResponseWriter, r *http.Request) {
 	if !storageMethod(w, r, http.MethodPost) {
 		return

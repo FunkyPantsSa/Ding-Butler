@@ -16,10 +16,20 @@ func TestDailyReportCountsBeyondAPIPageLimits(t *testing.T) {
 	}
 	defer s.Close()
 	day := time.Date(2026, 12, 4, 0, 0, 0, 0, time.Local)
+	ctx := context.Background()
 	_, err = s.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<205)
 		INSERT INTO business_events (id,stream_id,event_type,severity,dedup_key,detection_event_ids_json,status,occurred_at,created_at)
 		SELECT 'be_'||i,'cam1','fire','high','key_'||i,'[]','open',?,? FROM n`, day.UnixMilli(), day.UnixMilli())
 	if err != nil {
+		t.Fatal(err)
+	}
+	latest := day.Add(2 * time.Hour).UnixMilli()
+	if _, err := s.DB().Exec(`UPDATE business_events SET occurred_at = ? WHERE id = 'be_205'`, latest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertMediaRef(ctx, store.MediaRef{
+		RefID: "snapshot", BusinessEventID: "be_205", StreamID: "cam1", Kind: "snapshot", Path: "snapshot.jpg", CreatedAt: latest,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = s.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10005)
@@ -28,7 +38,7 @@ func TestDailyReportCountsBeyondAPIPageLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := NewGenerator(s, nil).Generate(context.Background(), "2026-12-04")
+	rep, err := NewGenerator(s, nil).Generate(ctx, "2026-12-04")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,5 +47,11 @@ func TestDailyReportCountsBeyondAPIPageLimits(t *testing.T) {
 	}
 	if rep.HourlyActive[1] != 10005 || rep.Heatmap[0][0] != 10005 {
 		t.Fatalf("detection totals were truncated: hourly=%d heatmap=%d", rep.HourlyActive[1], rep.Heatmap[0][0])
+	}
+	if len(rep.RecentEvents) != 10 {
+		t.Fatalf("recent events length = %d, want 10", len(rep.RecentEvents))
+	}
+	if event := rep.RecentEvents[0]; event.ID != "be_205" || event.StreamID != "cam1" || event.OccurredAt != latest || event.SnapshotURL != "/api/media/snapshot" {
+		t.Fatalf("latest event is missing playback or snapshot information: %+v", event)
 	}
 }

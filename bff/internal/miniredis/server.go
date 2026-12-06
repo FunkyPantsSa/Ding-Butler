@@ -515,11 +515,30 @@ func (s *Server) cmdAdmin(cmd string, args []string) string {
 		}
 		return response
 	case "EVAL":
-		if len(args) < 3 || args[1] != "1" {
-			return errResp("embedded scripts require exactly one key")
+		if len(args) < 3 {
+			return errResp("invalid script arguments")
+		}
+		numKeys, err := strconv.Atoi(args[1])
+		if err != nil || numKeys < 1 || numKeys > 2 || len(args) < 2+numKeys {
+			return errResp("unsupported script key count")
 		}
 		key := args[2]
 		kind := s.adminKeyTypeLocked(key)
+		if strings.HasPrefix(args[0], "-- ding-butler:calibration-pending-clear:v1\n") && numKeys == 2 && len(args) == 5 {
+			if s.adminKeyTypeLocked(key) == "string" && s.kv[key].val != args[4] {
+				return intResp(0)
+			}
+			for _, target := range args[2:4] {
+				delete(s.kv, target)
+				delete(s.zsets, target)
+				delete(s.streams, target)
+				delete(s.scanIDs, target)
+			}
+			return intResp(1)
+		}
+		if numKeys != 1 {
+			return errResp("unsupported embedded script")
+		}
 		if strings.HasPrefix(args[0], "-- ding-butler:redis-cache-snapshot:v1\n") && len(args) == 3 {
 			length := len(s.kv[key].val)
 			if kind == "zset" {

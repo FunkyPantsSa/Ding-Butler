@@ -87,8 +87,8 @@
     </div>
 
     <!-- 添加 / 重命名 / 配置弹窗 -->
-    <div v-if="editModal" class="modal-mask" @click.self="editModal = false">
-      <div class="modal-card">
+    <div v-if="editModal" class="modal-mask" v-escape-dismiss="() => { editModal = false }" @click.self="editModal = false">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="摄像头配置">
         <div class="top-bar">
           <strong>{{ isEditing ? '重命名与配置摄像头' : '手动添加摄像头' }}</strong>
           <button class="btn" @click="editModal = false">关闭</button>
@@ -130,8 +130,8 @@
     </div>
 
     <!-- 导入中心弹窗（米家 / 局域网 / 批量 JSON） -->
-    <div v-if="importModal" class="modal-mask" @click.self="importModal = false">
-      <div class="modal-card modal-wide">
+    <div v-if="importModal" class="modal-mask" v-escape-dismiss="() => { importModal = false }" @click.self="importModal = false">
+      <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-label="摄像头导入与配置备份">
         <div class="top-bar">
           <strong>摄像头导入与配置备份</strong>
           <button class="btn" @click="importModal = false">关闭</button>
@@ -202,8 +202,8 @@
     </div>
 
     <!-- 预置位管理弹窗 -->
-    <div v-if="presetCam" class="modal-mask" @click.self="presetCam = null">
-      <div class="modal-card modal-wide">
+    <div v-if="presetCam" class="modal-mask" v-escape-dismiss="() => { presetCam = null }" @click.self="presetCam = null">
+      <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-label="预置位管理">
         <div class="top-bar">
           <strong>预置位管理 · {{ presetCam.name }} ({{ presetCam.id }})</strong>
           <button class="btn" @click="presetCam = null">关闭</button>

@@ -71,6 +71,57 @@ test('stale validation cannot submit an edited rule', async () => {
   resolve({ valid: true, errors: [], summary: '旧草稿摘要' }); await pending
   assert.equal(page.calls.some(call => call[0] === 'create'), false); assert.equal(page.state.validation.value, null); assert.equal(page.state.editing.value, true); page.dispose()
 })
+test('closing an editor during validation cancels the pending save before any mutation', async () => {
+  for (const existing of [false, true]) {
+    let resolve
+    const page = mount({ validate: () => new Promise(done => { resolve = done }) }); await page.load()
+    if (existing) page.state.openEdit(page.state.records.value[0]); else page.state.openNew()
+    await flush()
+    const pending = page.state.saveRule()
+    page.state.closeEditor()
+    assert.equal(page.state.editing.value, false)
+    resolve({ valid: true, errors: [], summary: '已关闭的草稿' }); await pending
+    assert.equal(page.calls.some(call => ['create', 'update'].includes(call[0])), false)
+    assert.equal(page.state.records.value[0].revision, 3)
+    assert.equal(page.state.validation.value, null)
+    assert.equal(page.state.validating.value, false)
+    page.dispose()
+  }
+})
+
+test('reopening the same rule invalidates prior validation even when no draft fields changed', async () => {
+  const replies = []
+  const page = mount({ validate: () => new Promise((resolve, reject) => replies.push({ resolve, reject })) }); await page.load()
+  page.state.openEdit(page.state.records.value[0]); await flush()
+  const old = page.state.saveRule()
+  page.state.closeEditor()
+  page.state.openEdit(page.state.records.value[0]); await flush()
+  assert.equal(page.state.validating.value, false)
+  const fresh = page.state.saveRule()
+  assert.equal(replies.length, 2)
+  replies[0].resolve({ valid: true, errors: [], summary: '旧编辑器' }); await old
+  assert.equal(page.calls.some(call => call[0] === 'update'), false)
+  assert.equal(page.state.validating.value, true, 'an old completion cannot unlock the active validation')
+  replies[1].resolve({ valid: true, errors: [], summary: '当前编辑器' }); await fresh
+  assert.equal(page.calls.filter(call => call[0] === 'update').length, 1)
+  assert.equal(page.state.records.value[0].revision, 4)
+  page.dispose()
+})
+
+test('late validation errors from a dismissed editor cannot appear in a new draft', async () => {
+  let reject
+  const page = mount({ validate: () => new Promise((_, no) => { reject = no }) }); await page.load()
+  page.state.openNew(); await flush()
+  const pending = page.state.saveRule()
+  page.state.closeEditor(); page.state.openNew(); await flush()
+  reject(new Error('旧草稿校验失败')); await pending
+  assert.equal(page.state.saveError.value, '')
+  assert.equal(page.state.validation.value, null)
+  assert.equal(page.state.editing.value, true)
+  assert.equal(page.state.validating.value, false)
+  page.dispose()
+})
+
 test('copy creates a separate rule and archival retains the source rule', async () => {
   const page = mount(); await page.load(); page.state.copyRule(page.state.records.value[0]); await flush()
   assert.equal(page.state.editingId.value, ''); assert.match(page.state.draft.name, /副本/); await page.state.saveRule()
@@ -181,5 +232,26 @@ test('editing a rule that inherits confidence preserves inheritance instead of s
   page.state.draft.name = '修改继承门槛规则名称'
   await page.state.saveRule()
   assert.equal(page.calls.find(call => call[0] === 'update')[3].when.confidence_threshold, 0)
+  page.dispose()
+})
+
+test('draft preview uses unsaved edits and discards results after the draft changes', async () => {
+  let finish
+  let sent
+  const page = mount({ simulateDraft: (definition, from, to) => { sent = { definition: plain(definition), from, to }; return new Promise(resolve => { finish = resolve }) } })
+  await page.load()
+  page.state.openNew('window.count_reached')
+  await flush()
+  page.state.draft.enabled = false
+  page.state.draft.minHits = 3
+  await page.state.openDraftSimulation()
+  const running = page.state.runSimulation()
+  assert.equal(sent.definition.enabled, false)
+  assert.deepEqual(sent.definition.when.window, { window_ms: 6000, min_hits: 3, trigger_mode: 'threshold_crossing', count_scope: 'camera' })
+  page.state.draft.minHits = 4
+  finish({ matches: [{}] })
+  await running
+  assert.equal(page.state.simulation.value, null)
+  assert.equal(page.calls.some(call => call[0] === 'create' || call[0] === 'update'), false)
   page.dispose()
 })

@@ -21,6 +21,7 @@ type Config struct {
 	InternalRTSPAddr     string
 	AdvertisedRTSPBase   string
 	WebRTCAddr           string
+	WebRTCCandidate      string
 	RecordDir            string
 	SnapshotDir          string
 	ClipDir              string
@@ -60,6 +61,7 @@ func Load() Config {
 		InternalRTSPAddr:     envOr("MEDIA_INTERNAL_RTSP", "127.0.0.1:8554"),
 		AdvertisedRTSPBase:   envOr("MEDIA_ADVERTISED_RTSP_BASE", ""),
 		WebRTCAddr:           envOr("MEDIA_WEBRTC_ADDR", "127.0.0.1:8555"),
+		WebRTCCandidate:      envOr("MEDIA_WEBRTC_CANDIDATE", ""),
 		RecordDir:            envOr("MEDIA_RECORD_DIR", "./data/segments"),
 		SnapshotDir:          envOr("MEDIA_SNAPSHOT_DIR", "./data/snapshots"),
 		ClipDir:              envOr("MEDIA_CLIP_DIR", "./data/clips"),

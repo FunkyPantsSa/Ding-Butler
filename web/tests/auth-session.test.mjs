@@ -284,29 +284,45 @@ test('security settings validate integer limits, separate loading errors and pre
   page.dispose()
 })
 
-test('saving system settings preserves a confidence threshold changed on the analysis page', async () => {
-  let stored = { channels: ['console'], retain_days: 7, confidence_threshold: 0.5, analysis_fps: 5 }
+test('saving boxed QQ snapshots and waiting for images preserves separate analysis and retention settings', async () => {
+  let stored = {
+    channels: ['console', 'qq'], retain_days: 7, confidence_threshold: 0.5, analysis_fps: 5, webhook_url_configured: true,
+    qq_bot: { app_id: '12345', target_type: 'group', target_openid: 'GROUP_OPENID', include_snapshot: true, app_secret_configured: true },
+  }
   const requests = []
   const page = mountVue('views/SettingsView.vue', {
     '../api/client': { api: {
       getSettings: async () => ({ ...stored }),
-      getMiCreds: async () => ({ configured: false }),
-      getOutbox: async () => ({ items: [] }),
-      putSettings: async body => {
+      updateNotificationSettings: async body => {
         requests.push(body)
-        stored = { ...body, confidence_threshold: body.confidence_threshold ?? stored.confidence_threshold }
+        stored = { ...stored, ...body, qq_bot: { ...stored.qq_bot, ...body.qq_bot } }
+        return { ok: true, settings: stored }
       },
     } },
     '../stores/butler': { useButlerStore: () => ({ loadStatus: async () => {} }) },
     'vue-router': { useRouter: () => ({}) },
   })
   await page.state.load()
+  assert.equal(page.state.webhookDrafts.value.webhook, '')
   stored.confidence_threshold = 0.8
-  page.state.form.value.retain_days = 14
+  assert.equal(page.state.form.value.qq_bot.include_detection_boxes, false)
+  assert.equal(page.state.form.value.qq_bot.wait_for_snapshot, false)
+  page.state.form.value.qq_bot.include_detection_boxes = true
+  page.state.form.value.qq_bot.wait_for_snapshot = true
   await page.state.save()
   assert.equal(Object.hasOwn(requests[0], 'confidence_threshold'), false)
+  assert.equal(Object.hasOwn(requests[0], 'webhook_url'), false)
+  assert.equal(Object.hasOwn(requests[0], 'channels'), false)
   assert.equal(stored.confidence_threshold, 0.8)
-  assert.equal(stored.retain_days, 14)
+  assert.equal(stored.retain_days, 7)
+  assert.equal(requests[0].qq_bot.include_detection_boxes, true)
+  assert.equal(Object.hasOwn(requests[0].qq_bot, 'app_secret'), false)
+  assert.equal(page.state.form.value.qq_bot.include_detection_boxes, true)
+  assert.equal(requests[0].qq_bot.wait_for_snapshot, true)
+  assert.equal(page.state.form.value.qq_bot.wait_for_snapshot, true)
   assert.equal(page.state.saved.value, true)
+  page.state.form.value.qq_bot.include_snapshot = false
+  page.state.clearQQSnapshotWait()
+  assert.equal(page.state.form.value.qq_bot.wait_for_snapshot, false)
   page.dispose()
 })

@@ -26,7 +26,7 @@ function mount(name, api) {
       if (id === 'vue') return { ...vue, onMounted(fn) { hooks.mounted.push(fn) }, onUnmounted(fn) { hooks.unmounted.push(fn) } }
       return require(id)
     },
-    console, Date, Error,
+    console, Date, Error, AbortController,
   })
   return { state: module.exports.default.setup({}, { expose() {} }), unmount: () => hooks.unmounted.forEach(fn => fn()) }
 }
@@ -48,9 +48,12 @@ test('Redis pagination keeps cursor history and changing filters resets the page
   assert.equal(page.state.cursor.value, '0')
   page.state.prefix.value = 'rules:cooldown:'
   await page.state.applyFilter()
-  assert.deepEqual(calls.at(-1), ['0', 'rules:cooldown:', 50])
+  assert.deepEqual(calls.at(-1).slice(0, 3), ['0', 'rules:cooldown:', 50])
+  const signal = calls.at(-1)[3]
+  assert.equal(signal.aborted, false)
   assert.equal(page.state.cursorHistory.value.length, 0)
   page.unmount()
+  assert.equal(signal.aborted, true)
 })
 
 test('late Redis key and detail replies cannot overwrite a newer filter or unmounted page', async () => {
@@ -160,7 +163,11 @@ test('Redis cleanup advances empty bounded scans, preserves opaque offsets, and 
 
 test('Storage browsing rejects stale pages and follows opaque cursors', async () => {
   const old = deferred(), fresh = deferred(), late = deferred()
-  const page = mount('Storage', { getStorageObjects: (cursor) => cursor === 'old' ? old.promise : cursor === 'new' ? fresh.promise : late.promise })
+  let lastSignal
+  const page = mount('Storage', { getStorageObjects: (cursor, _limit, _directory, signal) => {
+    lastSignal = signal
+    return cursor === 'old' ? old.promise : cursor === 'new' ? fresh.promise : late.promise
+  } })
   const first = page.state.loadObjects('old', [])
   const second = page.state.loadObjects('new', [''])
   fresh.resolve(storagePage({ objects: [{ key: 'snapshots/current.jpg' }], next_cursor: 'next' })); await second
@@ -169,6 +176,7 @@ test('Storage browsing rejects stale pages and follows opaque cursors', async ()
   assert.equal(page.state.cursor.value, 'new')
   const request = page.state.loadObjects('late', ['', 'new'])
   page.unmount()
+  assert.equal(lastSignal.aborted, true)
   late.resolve(storagePage({ objects: [{ key: 'late' }] })); await request
   assert.equal(page.state.objectPage.value, null)
 })

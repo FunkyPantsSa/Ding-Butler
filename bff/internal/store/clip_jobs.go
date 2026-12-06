@@ -17,12 +17,16 @@ type ClipJob struct {
 // InsertEventSnapshotRef guards the in-flight snapshot against an event clear
 // or camera deletion while the media service was capturing the frame.
 func (s *Store) InsertEventSnapshotRef(ctx context.Context, ref MediaRef) (bool, error) {
+	kind := "snapshot"
+	if ref.Kind == "annotated_snapshot" {
+		kind = ref.Kind
+	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO media_refs (ref_id, business_event_id, stream_id, kind, path, start_pts, end_pts, created_at)
-		SELECT ?, ?, ?, 'snapshot', ?, ?, ?, ?
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE EXISTS (SELECT 1 FROM business_events WHERE id = ?)
 		AND EXISTS (SELECT 1 FROM streams WHERE id = ?)
 		ON CONFLICT(ref_id) DO NOTHING`,
-		ref.RefID, ref.BusinessEventID, ref.StreamID, ref.Path, ref.StartPTS, ref.EndPTS, ref.CreatedAt,
+		ref.RefID, ref.BusinessEventID, ref.StreamID, kind, ref.Path, ref.StartPTS, ref.EndPTS, ref.CreatedAt,
 		ref.BusinessEventID, ref.StreamID)
 	if err != nil {
 		return false, err

@@ -50,7 +50,7 @@ func (h *Handler) handlePutZoneTypes(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Types []zoneType `json:"types"`
 	}
-	if err := decodeRuleRequest(w, r, &body); err != nil {
+	if err := decodeStrictJSON(w, r, &body); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}

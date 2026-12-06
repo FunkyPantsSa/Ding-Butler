@@ -38,10 +38,16 @@ func TestPostgresDatabaseManagement(t *testing.T) {
 		}
 	}
 	overview, err := s.DatabaseOverview(ctx)
-	if err != nil || overview.Driver != "postgres" || overview.SizeBytes == 0 || len(overview.Tables) != 16 {
+	if err != nil || overview.Driver != "postgres" || overview.SizeBytes == 0 || len(overview.Tables) != 17 {
 		t.Fatalf("overview: %+v %v", overview, err)
 	}
+	if overview.Postgres == nil || overview.Postgres.Version == "" || overview.Postgres.Connections < 1 || overview.SQLite != nil {
+		t.Fatalf("unexpected PostgreSQL runtime: %+v", overview.Postgres)
+	}
 	for _, table := range overview.Tables {
+		if table.Storage == nil || table.Storage.TotalBytes <= 0 || table.Storage.TotalBytes != table.Storage.TableBytes+table.Storage.IndexBytes {
+			t.Fatalf("invalid PostgreSQL table storage: %s %+v", table.Name, table.Storage)
+		}
 		page, err := s.BrowseDatabase(ctx, table.Name, 1, 25)
 		if err != nil {
 			t.Fatalf("browse %s: %v", table.Name, err)
@@ -69,5 +75,42 @@ func TestPostgresDatabaseManagement(t *testing.T) {
 	}
 	if _, err := s.PurgeRetentionData(ctx, time.Now().Add(-7*24*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPostgresLegacyRetentionYieldsToUnifiedPolicy(t *testing.T) {
+	s := postgresStore(t)
+	ctx := context.Background()
+	if err := s.EnsureAlertRuleSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
+	if err := s.InsertDetectionEvent(ctx, store.DetectionEventRow{EventID: "test-retain", SessionID: "s", StreamID: "cam1", Type: "PERSON", WallTimeMS: old, CreatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`CREATE TABLE retention_cleanup_policy(id BIGINT PRIMARY KEY, enabled BIGINT NOT NULL); INSERT INTO retention_cleanup_policy VALUES (1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO rule_matches(id,rule_id,stream_id,detection_event_id,pts,occurred_at,candidate_json,created_at,completed_at) VALUES ('m','r','cam1','test-retain',1,?,'{}',?,?)`, old, old, old); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
+	for _, enabled := range []bool{true, false} {
+		if !enabled {
+			if _, err := s.DB().Exec(`UPDATE retention_cleanup_policy SET enabled=0 WHERE id=1`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.PurgeRetentionData(ctx, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PruneRuleRuntime(ctx, time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		var detection, match bool
+		err := s.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM detection_events WHERE event_id='test-retain'), EXISTS(SELECT 1 FROM rule_matches WHERE id='m')`).Scan(&detection, &match)
+		if err != nil || detection != enabled || match != enabled {
+			t.Fatalf("enabled=%v detection=%v rule match=%v err=%v", enabled, detection, match, err)
+		}
 	}
 }

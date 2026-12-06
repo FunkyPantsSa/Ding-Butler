@@ -40,7 +40,14 @@ func setupSnapshotRouter(t *testing.T, media *snapshotSpyClient) (http.Handler, 
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	authMgr := auth.New("session", "live", "admin", "password", true)
-	manager := stream.NewManager(st, nil, nil, nil)
+	manager := stream.NewManager(st, nil, nil, &calibrationHTTPAnalyzer{})
+	camera, err := st.GetStream(context.Background(), "cam1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartStream(context.Background(), *camera); err != nil {
+		t.Fatal(err)
+	}
 	router := NewRouter(config.Config{AuthOptional: true}, st, nil, authMgr, manager, nil, nil, nil, media, nil)
 	return router, st
 }

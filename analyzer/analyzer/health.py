@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -21,7 +22,7 @@ def _diagnostic_route(path: str) -> str:
     path = path.split("?", 1)[0].split("#", 1)[0]
     if path in {"/healthz", "/metrics", "/models", "/models/downloads"}:
         return path
-    for prefix in ("/snapshot/", "/live-detections/"):
+    for prefix in ("/snapshot/", "/snapshot-with-boxes/", "/live-detections/"):
         if path.startswith(prefix):
             return prefix + "{stream_id}"
     return "<unmatched>"
@@ -35,6 +36,7 @@ def start_health_server(
     model_token: str = "",
     service_token: str = "",
     live_detections_fn: Callable[[str], dict] | None = None,
+    snapshot_with_boxes_fn: Callable[[str], tuple[bytes, bytes, int] | None] | None = None,
 ) -> ThreadingHTTPServer:
     host, port_s = addr.rsplit(":", 1) if ":" in addr else ("127.0.0.1", addr)
     port = int(port_s)
@@ -119,6 +121,20 @@ def start_health_server(
                     return
                 sid = unquote(parsed.path[len("/live-detections/"):])
                 self.json_response(200, live_detections_fn(sid))
+            elif parsed.path.startswith("/snapshot-with-boxes/") and snapshot_with_boxes_fn is not None:
+                if not authorized_service(self.headers.get_all("Authorization", []), service_token):
+                    self.json_response(401, {"error": "service authentication required"})
+                    return
+                sid = unquote(parsed.path[len("/snapshot-with-boxes/"):])
+                snapshot = snapshot_with_boxes_fn(sid)
+                if snapshot is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                jpg, boxed, frame_ms = snapshot
+                self.json_response(200, {"jpeg": base64.b64encode(jpg).decode("ascii"),
+                                         "annotated_jpeg": base64.b64encode(boxed).decode("ascii"),
+                                         "wall_time_ms": frame_ms})
             elif self.path.startswith("/snapshot/") and snapshot_fn is not None:
                 if not authorized_service(self.headers.get_all("Authorization", []), service_token):
                     self.json_response(401, {"error": "service authentication required"})

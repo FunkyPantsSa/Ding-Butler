@@ -104,6 +104,7 @@ class StreamSession:
         self._pipeline_lock = threading.Lock()
         self._live_lock = threading.Lock()
         self._live_frame: dict = {}
+        self._snapshot_frame: Optional[np.ndarray] = None
         self._generation = 0
         self._threads: List[threading.Thread] = []
         self._started_at = time.monotonic()
@@ -221,6 +222,11 @@ class StreamSession:
 
     def reset(self, new_calibration_version: Optional[int] = None) -> None:
         with self._pipeline_lock:
+            if (new_calibration_version is not None and new_calibration_version > 0
+                    and new_calibration_version < self.calibration_version):
+                # A delayed RPC must never roll the analyzer back after a newer
+                # calibration has already been applied to this session.
+                return
             if new_calibration_version is not None and new_calibration_version > 0:
                 self.calibration_version = new_calibration_version
             self._generation += 1
@@ -256,6 +262,7 @@ class StreamSession:
     def _clear_live_detections(self) -> None:
         with self._live_lock:
             self._live_frame = {}
+            self._snapshot_frame = None
 
     def get_live_detections(self) -> dict:
         with self._live_lock:
@@ -279,6 +286,52 @@ class StreamSession:
             if time.time() - self._last_frame_ts > 5.0:
                 return None
             return self._latest_jpeg
+
+    def get_camera_snapshot_with_boxes(self) -> Optional[tuple[bytes, bytes, int]]:
+        with self._live_lock:
+            frame = self._snapshot_frame
+            detections = self._live_frame.get("detections", [])
+            frame_ms = self._live_frame.get("wall_time_ms", 0)
+        if frame is None or self._stop.is_set() or int(time.time() * 1000) - frame_ms > 3000:
+            return None
+
+        annotated = frame.copy()
+        height, width = frame.shape[:2]
+        palette = {"PERSON": (50, 220, 90), "PET": (240, 190, 35), "FIRE": (50, 75, 255), "SMOKE": (230, 210, 190)}
+        stroke = max(2, round(min(width, height) / 300))
+        font_scale = max(0.45, min(width, height) / 1100)
+        has_box = False
+        for detection in detections:
+            box = detection.get("bbox")
+            if not box:
+                continue
+            x, y, w, h = (box.get(key, 0) for key in ("x", "y", "w", "h"))
+            if not all(math.isfinite(value) for value in (x, y, w, h)):
+                continue
+            left = min(width - 1, max(0, round(x * width)))
+            top = min(height - 1, max(0, round(y * height)))
+            right = min(width - 1, max(0, round((x + w) * width)))
+            bottom = min(height - 1, max(0, round((y + h) * height)))
+            if left >= right or top >= bottom:
+                continue
+            kind = detection.get("type", "")
+            if kind not in palette:
+                continue
+            label = detection.get("payload", {}).get("species", kind).upper()
+            shade = palette[kind]
+            cv2.rectangle(annotated, (left, top), (right, bottom), shade, stroke)
+            origin = (left + stroke, top - 6 if top > 25 else min(bottom, top + 22))
+            cv2.putText(annotated, label, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), stroke + 2)
+            cv2.putText(annotated, label, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, shade, stroke)
+            has_box = True
+        if not has_box:
+            return None
+        options = [int(cv2.IMWRITE_JPEG_QUALITY), 75]
+        raw_ok, raw = cv2.imencode(".jpg", frame, options)
+        boxed_ok, boxed = cv2.imencode(".jpg", annotated, options)
+        if not raw_ok or not boxed_ok:
+            return None
+        return raw.tobytes(), boxed.tobytes(), frame_ms
 
     def _update_latest_jpeg(self, frame: np.ndarray, is_synthetic: bool = False) -> None:
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
@@ -405,7 +458,7 @@ class StreamSession:
                     analysis_frame = resize_for_analysis(frame, self.analysis_resolution)
                     self.analysis_height, self.analysis_width = analysis_frame.shape[:2]
                     self._update_latest_jpeg(analysis_frame, frame_is_synthetic)
-                    self._enqueue_drop_oldest((analysis_frame, pts_ms, now, generation))
+                    self._enqueue_drop_oldest((analysis_frame, pts_ms, now, generation, frame_is_synthetic))
                     fps_count += 1
                     if now - fps_t0 >= 2.0:
                         self.decode_fps = round(fps_count / (now - fps_t0), 2)
@@ -424,14 +477,14 @@ class StreamSession:
         fps_count = 0
         while not self._stop.is_set():
             try:
-                frame, pts_ms, now, generation = self.frame_queue.get(timeout=0.5)
+                frame, pts_ms, now, generation, *flags = self.frame_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
                 with self._pipeline_lock:
                     if self._stop.is_set() or generation != self._generation:
                         continue
-                    self._infer_frame(frame, pts_ms, now)
+                    self._infer_frame(frame, pts_ms, now, frame_is_synthetic=flags[0] if flags else False)
                     self._failures.recovered("inference")
                     fps_count += 1
                     elapsed = time.time() - fps_t0
@@ -443,7 +496,7 @@ class StreamSession:
                 self._clear_live_detections()
                 self._failures.failed("inference", type(exc).__name__)
 
-    def _infer_frame(self, frame: np.ndarray, pts_ms: int, now: float) -> None:
+    def _infer_frame(self, frame: np.ndarray, pts_ms: int, now: float, frame_is_synthetic: bool = False) -> None:
         t0 = time.perf_counter()
         events = self.pipeline.process_frame(
             frame=frame,
@@ -455,10 +508,12 @@ class StreamSession:
         )
         self.infer_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         with self._live_lock:
+            detections = copy.deepcopy(self.pipeline.live_detections)
             self._live_frame = {
                 "wall_time_ms": int(now * 1000), "frame_width": frame.shape[1], "frame_height": frame.shape[0],
-                "detections": copy.deepcopy(self.pipeline.live_detections),
+                "detections": detections,
             }
+            self._snapshot_frame = frame if detections and not frame_is_synthetic else None
 
         # In pure mock:// mode when ONNX detects nothing on synthetic shapes, emit a realistic periodic person/pet heartbeat event
         if not events and "person" in self.pipeline.enabled and self.source_url.startswith("mock://") and self.frames_processed % 5 == 0:

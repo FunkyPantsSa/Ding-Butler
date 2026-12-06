@@ -1,0 +1,52 @@
+services:
+  redis:
+    profiles: [local-redis]
+
+  media:
+    build:
+      args:
+        GOPROXY: ${BUTLER_GOPROXY:-https://proxy.golang.org,direct}
+    # Xiaomi P2P negotiates directly with LAN cameras on dynamically chosen UDP ports.
+    network_mode: host
+    ports: !reset []
+    environment:
+      MEDIA_DB_DRIVER: postgres
+      MEDIA_DATABASE_URL: ${MEDIA_DATABASE_URL:?Set MEDIA_DATABASE_URL in the deployment env file}
+      MEDIA_INTERNAL_RTSP: ${BUTLER_MEDIA_BRIDGE_IP:?Run deploy/compose-intel.sh or set BUTLER_MEDIA_BRIDGE_IP}:8554
+      MEDIA_ANALYZER_HTTP: ${MEDIA_ANALYZER_HTTP:-http://127.0.0.1:8092}
+
+  analyzer:
+    build:
+      target: intel-gpu
+    extra_hosts:
+      media: ${BUTLER_MEDIA_BRIDGE_IP:?Run deploy/compose-intel.sh or set BUTLER_MEDIA_BRIDGE_IP}
+    environment:
+      ANALYZER_BACKEND: openvino-gpu
+      ANALYZER_REDIS_ADDR: ${ANALYZER_REDIS_ADDR:?Set ANALYZER_REDIS_ADDR in the deployment env file}
+      ANALYZER_REDIS_PASSWORD: ${ANALYZER_REDIS_PASSWORD:?Set ANALYZER_REDIS_PASSWORD in the deployment env file}
+      ANALYZER_REDIS_DB: ${ANALYZER_REDIS_DB:-0}
+    depends_on: !reset {}
+    devices:
+      - "${BUTLER_GPU_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    ports:
+      - "${BUTLER_BIND_HOST:-0.0.0.0}:8092:8092"
+      - "${BUTLER_BIND_HOST:-0.0.0.0}:9092:9092"
+
+  bff:
+    build:
+      args:
+        GOPROXY: ${BUTLER_GOPROXY:-https://proxy.golang.org,direct}
+    extra_hosts:
+      media: ${BUTLER_MEDIA_BRIDGE_IP:?Run deploy/compose-intel.sh or set BUTLER_MEDIA_BRIDGE_IP}
+    environment:
+      BFF_DB_DRIVER: postgres
+      BFF_DATABASE_URL: ${BFF_DATABASE_URL:?Set BFF_DATABASE_URL in the deployment env file}
+      BFF_REDIS_ADDR: ${BFF_REDIS_ADDR:?Set BFF_REDIS_ADDR in the deployment env file}
+      BFF_REDIS_PASSWORD: ${BFF_REDIS_PASSWORD:?Set BFF_REDIS_PASSWORD in the deployment env file}
+      BFF_REDIS_DB: ${BFF_REDIS_DB:-0}
+    depends_on: !override
+      media:
+        condition: service_healthy
+        restart: true
+      analyzer:
+        condition: service_healthy

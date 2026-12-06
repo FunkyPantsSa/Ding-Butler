@@ -28,6 +28,10 @@ func (a *analysisSettingsAnalyzer) CloseSession(context.Context, *analyzerv1.Clo
 	return &commonv1.Empty{}, nil
 }
 
+func (a *analysisSettingsAnalyzer) Heartbeat(_ context.Context, req *analyzerv1.HeartbeatRequest, _ ...grpc.CallOption) (*analyzerv1.HeartbeatAck, error) {
+	return &analyzerv1.HeartbeatAck{SessionId: req.SessionId, Status: "running"}, nil
+}
+
 func TestAnalysisSettingsReloadOnlyWhenAnalysisWasActive(t *testing.T) {
 	_, _, st, rdb, cleanup := setupTestRouter(t)
 	defer cleanup()

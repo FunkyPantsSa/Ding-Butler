@@ -75,11 +75,14 @@ func withRequestLogging(next http.Handler) http.Handler {
 		if route == "" {
 			route = "unmatched"
 			// Authentication can reject before the mux selects a route.
-			for _, known := range []string{"/discover", "/mi/creds", "/mi/devices", "/mi/login/start", "/mi/login/send-code", "/mi/login/verify", "/storage", "/storage/objects", "/storage/cleanup/preview", "/storage/cleanup", "/recordings/cleanup/preview", "/recordings/cleanup", "/recordings/storage", "/recordings/archive", "/recordings/exports", "/streams/diagnostics", "/streams/preset-probe", "/streams/probes"} {
+			for _, known := range []string{"/discover", "/mi/creds", "/mi/devices", "/mi/login/start", "/mi/login/send-code", "/mi/login/verify", "/storage", "/storage/objects", "/storage/cleanup/preview", "/storage/cleanup", "/recordings/cleanup/preview", "/recordings/cleanup", "/recordings/cleanup/jobs", "/recordings/storage", "/recordings/storage/cache", "/recordings/archive", "/recordings/exports", "/streams/diagnostics", "/streams/preset-probe", "/streams/probes"} {
 				if path == known {
 					route = known
 					break
 				}
+			}
+			if strings.HasPrefix(path, "/recordings/cleanup/jobs/") {
+				route = "/recordings/cleanup/jobs/"
 			}
 			if strings.HasPrefix(path, "/streams/probes/") {
 				route = "/streams/probes/"
@@ -94,5 +97,5 @@ func withRequestLogging(next http.Handler) http.Handler {
 }
 
 func quietHTTPRoute(path, method string) bool {
-	return path == "/healthz" || path == "/metrics" || strings.HasPrefix(path, "/live/") || strings.HasPrefix(path, "/files/") || path == "/webrtc" || method == http.MethodGet && (path == "/streams/probes" || strings.HasPrefix(path, "/streams/probes/"))
+	return path == "/healthz" || path == "/metrics" || strings.HasPrefix(path, "/live/") || strings.HasPrefix(path, "/files/") || path == "/webrtc" || method == http.MethodGet && (path == "/streams/probes" || strings.HasPrefix(path, "/streams/probes/") || path == "/recordings/cleanup/jobs" || strings.HasPrefix(path, "/recordings/cleanup/jobs/") || path == "/storage/retention/policy" || path == "/storage/retention/jobs" || strings.HasPrefix(path, "/storage/retention/jobs/"))
 }

@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS media_refs (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_media_refs_be ON media_refs(business_event_id);
+CREATE INDEX IF NOT EXISTS idx_media_refs_path ON media_refs(path);
 
 -- Durable event clip work survives process restarts and is independent of
 -- detection ingestion and notification delivery.

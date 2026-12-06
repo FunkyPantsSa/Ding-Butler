@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -107,20 +108,12 @@ func TestMediaRefsExposeActualClipMIMEType(t *testing.T) {
 	}
 }
 
-func TestClearEventsRollsBackOnFailure(t *testing.T) {
+func TestClearEventsDataDeprecatedDoesNotAccessDatabase(t *testing.T) {
 	s := openTestStore(t, ":memory:")
-	ctx := context.Background()
-	_, err := s.InsertBusinessEvent(ctx, BusinessEvent{ID: "be", StreamID: "cam1", EventType: "fire", Severity: "high", DedupKey: "be", Status: "open"})
-	if err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB().Exec(`DROP TABLE false_positive_feedback`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.ClearEventsData(ctx); err == nil {
-		t.Fatal("expected clear failure")
-	}
-	if _, err := s.GetBusinessEvent(ctx, "be"); err != nil {
-		t.Fatalf("failed clear deleted business event: %v", err)
+	if counts, err := s.ClearEventsData(context.Background()); !errors.Is(err, ErrEventClearDeprecated) || counts != nil {
+		t.Fatalf("deprecated clear must not access the closed database: counts=%v err=%v", counts, err)
 	}
 }

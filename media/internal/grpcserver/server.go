@@ -2,6 +2,7 @@ package grpcserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -18,6 +19,7 @@ import (
 	"github.com/ding-butler/mi-butler/media/internal/onvif"
 	"github.com/ding-butler/mi-butler/media/internal/recorder"
 	"github.com/ding-butler/mi-butler/media/internal/signer"
+	"github.com/ding-butler/mi-butler/media/internal/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -121,6 +123,24 @@ func (s *Server) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotReques
 	default:
 		return nil, status.Error(codes.InvalidArgument, "unknown snapshot purpose")
 	}
+	if wallMS := req.GetRecordedWallTimeMs(); wallMS != 0 {
+		if purpose != recorder.SnapshotEvent || wallMS < 0 || req.GetIncludeDetectionBoxes() {
+			return nil, status.Error(codes.InvalidArgument, "invalid recorded event snapshot request")
+		}
+		path, err := s.rec.CaptureRecordedEventSnapshot(ctx, req.GetStreamId(), wallMS)
+		if errors.Is(err, recorder.ErrClipRecordingUnavailable) {
+			return nil, status.Error(codes.NotFound, "no recording at the event time")
+		}
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "could not extract recorded snapshot")
+		}
+		return &mediav1.SnapshotAck{Path: path, WallTimeMs: wallMS}, nil
+	}
+	if purpose == recorder.SnapshotEvent && req.GetIncludeDetectionBoxes() {
+		if raw, annotated, wallMS, err := s.rec.CaptureEventSnapshotWithBoxes(ctx, req.StreamId); err == nil {
+			return &mediav1.SnapshotAck{Path: raw, AnnotatedPath: annotated, WallTimeMs: wallMS, Pts: req.Pts}, nil
+		}
+	}
 	relPath, wallMS, err := s.rec.GetSnapshotForPurpose(ctx, req.StreamId, req.Pts, purpose)
 	if err != nil {
 		return nil, err
@@ -185,7 +205,17 @@ func (s *Server) SignMediaURL(ctx context.Context, req *mediav1.SignMediaURLRequ
 			return &mediav1.SignedURL{Url: u, ExpiresAtMs: exp}, nil
 		}
 		if st := s.rec.Storage(); st != nil && !recording {
-			if u, exp, ok := st.SignURL(req.Path, req.TtlSeconds); ok {
+			var u string
+			var exp int64
+			var ok bool
+			if s3, remote := st.(*storage.S3Storage); remote && s.rec.HasLocalMedia(req.Path) {
+				checkCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+				u, exp, ok = s3.SignExistingURL(checkCtx, req.Path, req.TtlSeconds)
+				cancel()
+			} else {
+				u, exp, ok = st.SignURL(req.Path, req.TtlSeconds)
+			}
+			if ok {
 				// LocalStorage returns a relative /files/... URL; prepend the
 				// public base URL exactly like the legacy path does.
 				if strings.HasPrefix(u, "/") {
@@ -207,16 +237,21 @@ func (s *Server) Health(ctx context.Context, _ *commonv1.Empty) (*commonv1.Healt
 	if s.rtc.IsRunning() {
 		mode = "go2rtc"
 	}
+	recordingStreams, err := json.Marshal(s.rec.ActiveStreamIDs())
+	if err != nil {
+		return nil, status.Error(codes.Internal, "could not encode active recording streams")
+	}
 	return &commonv1.HealthAck{
 		Status:     "ok",
 		Service:    "media",
 		InstanceId: "media-1",
 		UptimeSec:  int64(time.Since(s.startedAt).Seconds()),
 		Details: map[string]string{
-			"mode":       mode,
-			"has_go2rtc": fmt.Sprintf("%v", s.rtc.HasBinary()),
-			"has_ffmpeg": fmt.Sprintf("%v", s.rec.HasFFmpeg()),
-			"streams":    fmt.Sprintf("%d", len(s.rtc.Streams())),
+			"mode":              mode,
+			"has_go2rtc":        fmt.Sprintf("%v", s.rtc.HasBinary()),
+			"has_ffmpeg":        fmt.Sprintf("%v", s.rec.HasFFmpeg()),
+			"streams":           fmt.Sprintf("%d", len(s.rtc.Streams())),
+			"recording_streams": string(recordingStreams),
 		},
 	}, nil
 }

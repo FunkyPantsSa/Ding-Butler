@@ -65,6 +65,7 @@ func (p *databasePreviewRegistry) consume(request store.CleanupRequest) bool {
 }
 
 func (h *Handler) handleDatabaseOverview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	result, err := h.st.DatabaseOverview(ctx)
@@ -76,6 +77,7 @@ func (h *Handler) handleDatabaseOverview(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleDatabaseRows(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	page, pageSize := 1, 25
 	for key, target := range map[string]*int{"page": &page, "page_size": &pageSize} {
 		if value := r.URL.Query().Get(key); value != "" {

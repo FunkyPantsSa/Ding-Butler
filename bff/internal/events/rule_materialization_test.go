@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
+	"github.com/ding-butler/mi-butler/bff/internal/store"
 )
 
 func TestTwoRulesOnOneObservationRetainIndependentAlertsAndEvidence(t *testing.T) {
@@ -100,7 +101,10 @@ func TestCatZonePipelineRecoversConfirmedMatchAndArchivesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirm := observation("enter-2", 200, true, "cat")
-	if err := c.HandleRawDetection(ctx, confirm); err == nil {
+	if err := c.HandleRawDetection(ctx, confirm); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ProcessPendingRuleMatches(ctx); err == nil {
 		t.Fatal("expected materialization failure")
 	}
 	assertAlertCount(t, st, 0)
@@ -108,6 +112,9 @@ func TestCatZonePipelineRecoversConfirmedMatchAndArchivesOnce(t *testing.T) {
 		t.Fatalf("confirmed enter was lost: %+v %v", pending, err)
 	}
 	if _, err := st.DB().Exec(`DROP TRIGGER fail_rule_outbox`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE rule_match_failures SET next_attempt_at=0`); err != nil {
 		t.Fatal(err)
 	}
 	// Recover the handoff with a fresh consumer before replaying any observation.
@@ -121,13 +128,16 @@ func TestCatZonePipelineRecoversConfirmedMatchAndArchivesOnce(t *testing.T) {
 			t.Fatalf("sequence %d: %v", i, err)
 		}
 	}
+	if err := restarted.ProcessPendingRuleMatches(ctx); err != nil {
+		t.Fatal(err)
+	}
 	assertAlertCount(t, st, 3)
 	alerts, _ := st.ListBusinessEvents(ctx, "cam1", "", 0, 0, 10)
 	for _, alert := range alerts {
 		if alert.RuleVersion != 1 || alert.SnapshotURL == "" || alert.ClipStatus != "pending" || alert.TriggerEvidence["species"] != "cat" {
 			t.Fatalf("alert escaped existing pipeline: %+v", alert)
 		}
-		if alert.EventType == "zone.exited" && alert.TriggerEvidence["observed_duration_ms"] != float64(1700) {
+		if alert.EventType == "zone.exited" && alert.TriggerEvidence["observed_duration_ms"] != float64(1600) {
 			t.Fatalf("incorrect observed visit duration: %+v", alert.TriggerEvidence)
 		}
 	}
@@ -140,4 +150,86 @@ func TestCatZonePipelineRecoversConfirmedMatchAndArchivesOnce(t *testing.T) {
 	if pending, err := st.ListPendingRuleMatches(ctx, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("pending after materialization: %+v %v", pending, err)
 	}
+}
+
+func TestCustomDeliveryFailureDoesNotBlockBuiltinOrDetectionAck(t *testing.T) {
+	c, st, rdb := setupConsumer(t)
+	ctx := context.Background()
+	def := rules.Definition{SchemaVersion: 1, Name: "custom cry", Enabled: true,
+		Scope: rules.RuleScope{StreamIDs: []string{"cam1"}},
+		When:  rules.RuleTrigger{Event: "detection.match", Entity: rules.RuleEntity{Capability: "CRY"}},
+		Then:  rules.RuleAction{EventType: "custom_cry", Severity: "medium", Channels: "inherit", Deduplication: "rule_camera"},
+	}
+	if _, err := rules.CreateRule(ctx, st, def, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`CREATE TRIGGER fail_custom_delivery BEFORE INSERT ON notification_outbox
+		WHEN json_extract(NEW.payload_json, '$.event_type') = 'custom_cry'
+		BEGIN SELECT RAISE(ABORT,'temporary custom delivery failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := BuildSimulatedDetectionJSON("cam1", "cry", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.handleMessage(ctx, enqueuePending(t, rdb, raw))
+	if pending(t, rdb) != 0 {
+		t.Fatal("detection was not acknowledged after durable handoff")
+	}
+	if err := c.ProcessPendingRuleMatches(ctx); err == nil {
+		t.Fatal("expected custom delivery to fail")
+	}
+	assertAlertCount(t, st, 1)
+	matches, err := st.ListPendingRuleMatches(ctx, 10)
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("pending custom matches=%+v err=%v", matches, err)
+	}
+	var retryAt int64
+	if err := st.DB().QueryRow(`SELECT next_attempt_at FROM rule_match_failures WHERE match_id=?`, matches[0].ID).Scan(&retryAt); err != nil || retryAt <= 0 {
+		t.Fatalf("missing retry time: %d err=%v", retryAt, err)
+	}
+	if due, err := st.ListDeliverableRuleMatches(ctx, retryAt-1); err != nil || len(due) != 0 {
+		t.Fatalf("failed match should be in backoff: %+v err=%v", due, err)
+	}
+	if _, err := st.DB().Exec(`DROP TRIGGER fail_custom_delivery`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RetryRuleMatch(ctx, matches[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ProcessPendingRuleMatches(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertAlertCount(t, st, 2)
+}
+
+func TestInvalidRuleMatchIsIsolatedAndCanBeRequeued(t *testing.T) {
+	c, st, _ := setupConsumer(t)
+	ctx := context.Background()
+	valid := `{"EventType":"zone_enter","Severity":"medium","DedupKey":"good"}`
+	for i, payload := range []string{"{", valid} {
+		id := fmt.Sprintf("match_%d", i)
+		if err := st.AdvanceRuleRuntime(ctx, id, "", time.Now().Add(time.Hour).UnixMilli(), func(string, int64) (string, *store.RuleMatchRow, error) {
+			return "{}", &store.RuleMatchRow{ID: id, RuleID: "test", StreamID: "cam1", DetectionEventID: id, CandidateJSON: payload, CreatedAt: int64(i + 1)}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.ProcessPendingRuleMatches(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertAlertCount(t, st, 1)
+	if due, err := st.ListDeliverableRuleMatches(ctx, time.Now().Add(time.Hour).UnixMilli()); err != nil || len(due) != 0 {
+		t.Fatalf("corrupt row must remain isolated: %+v err=%v", due, err)
+	}
+	if _, err := st.DB().Exec(`UPDATE rule_matches SET candidate_json=? WHERE id='match_0'`, `{"EventType":"zone_enter","Severity":"medium","DedupKey":"repaired"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RetryRuleMatch(ctx, "match_0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ProcessPendingRuleMatches(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertAlertCount(t, st, 2)
 }

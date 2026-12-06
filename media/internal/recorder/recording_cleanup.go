@@ -44,7 +44,11 @@ type RecordingCleanupPreview struct {
 	AllBatches           bool   `json:"all_batches,omitempty"`
 }
 type RecordingCleanupResult struct {
-	DeletedCount     int    `json:"deleted_count"`
+	DeletedCount     int `json:"deleted_count"`
+	localBytes       int64
+	remoteBytes      int64
+	localDeleted     int
+	remoteDeleted    int
 	DeletedRefs      int64  `json:"deleted_refs"`
 	SkippedCount     int    `json:"skipped_count"`
 	FailedCount      int    `json:"failed_count"`
@@ -56,18 +60,20 @@ type RecordingCleanupResult struct {
 }
 type recordingCandidate struct {
 	Segment
-	info    os.FileInfo
-	archive *segmentArchive
-	remote  *storage.RecordingObject
+	info           os.FileInfo
+	archive        *segmentArchive
+	remote         *storage.RecordingObject
+	retentionLocal *storage.RetentionObject
 }
 type recordingCleanupPlan struct {
-	expires    time.Time
-	cutoff     int64
-	streamID   string
-	candidates []recordingCandidate
-	partial    bool
-	allBatches bool
-	batchLimit int
+	expires     time.Time
+	cutoff      int64
+	streamID    string
+	retainHours int
+	candidates  []recordingCandidate
+	partial     bool
+	allBatches  bool
+	batchLimit  int
 }
 type recordingProtection struct{ refs, calibrations, jobs bool }
 
@@ -147,10 +153,12 @@ func (r *Recorder) recordingProtection(ctx context.Context) (recordingProtection
 func recordingReferencedPaths(query string) string {
 	return "(g.path IN (" + query + ") OR EXISTS (SELECT 1 FROM segment_archives a WHERE a.segment_id = g.segment_id AND a.object_key IN (" + query + ")))"
 }
-func (p recordingProtection) predicate() string {
+func (p recordingProtection) predicate() string { return p.predicateWithRefFilter("") }
+
+func (p recordingProtection) predicateWithRefFilter(filter string) string {
 	parts := []string{"0 = 1"}
 	if p.refs {
-		parts = append(parts, recordingReferencedPaths(`SELECT m.path FROM media_refs m WHERE m.path IS NOT NULL AND (m.kind <> 'segment' OR COALESCE(m.business_event_id, '') <> '')`))
+		parts = append(parts, recordingReferencedPaths(`SELECT m.path FROM media_refs m WHERE m.path IS NOT NULL AND (m.kind <> 'segment' OR COALESCE(m.business_event_id, '') <> '')`+filter))
 	}
 	if p.calibrations {
 		parts = append(parts, recordingReferencedPaths(`SELECT c.snapshot_ref FROM calibrations c WHERE c.snapshot_ref IS NOT NULL`))
@@ -221,6 +229,10 @@ func (r *Recorder) recordingCandidates(ctx context.Context, streamID string, cut
 }
 
 func (r *Recorder) recordingCandidatesForPreview(ctx context.Context, streamID string, cutoff int64, allBatches bool) ([]recordingCandidate, int, bool, error) {
+	return r.recordingCandidatesProjected(ctx, streamID, cutoff, allBatches, "")
+}
+
+func (r *Recorder) recordingCandidatesProjected(ctx context.Context, streamID string, cutoff int64, allBatches bool, retentionID string) ([]recordingCandidate, int, bool, error) {
 	protection, err := r.recordingProtection(ctx)
 	if err != nil {
 		return nil, 0, false, err
@@ -234,12 +246,22 @@ func (r *Recorder) recordingCandidatesForPreview(ctx context.Context, streamID s
 			return nil, 0, false, fmt.Errorf("recording object storage identity unavailable")
 		}
 		archiveProtected = `NOT EXISTS (SELECT 1 FROM segment_archives a WHERE a.segment_id = g.segment_id AND a.storage_id = ?)`
+		if retentionID != "" {
+			archiveProtected = `EXISTS (SELECT 1 FROM segment_archives a WHERE a.segment_id = g.segment_id AND a.storage_id <> ?)`
+		}
 		args = append(args, remoteStore.RecordingStorageID())
 	}
 	// A newly consolidated recording is the recovery copy for its retired
 	// sources. Reclaim those sources before allowing retention to remove it.
 	compactionProtected := `EXISTS (SELECT 1 FROM segment_compaction_sources c WHERE c.target_id = g.segment_id)`
-	protectedPredicate := "(" + protection.predicate() + " OR " + archiveProtected + " OR " + compactionProtected + ")"
+	references := protection.predicate()
+	if retentionID != "" && protection.refs {
+		references = protection.predicateWithRefFilter(" AND " + retentionProjectedRefs)
+		// The reference path set appears once for the local path and once for
+		// the archive key. Their placeholders precede the storage identity.
+		args = append(append([]any{cutoff, streamID, streamID}, retentionID, retentionID), args[3:]...)
+	}
+	protectedPredicate := "(" + references + " OR " + archiveProtected + " OR " + compactionProtected + ")"
 	batchLimit := recordingCleanupLimit
 	if objectMode {
 		batchLimit = recordingRemoteCleanupLimit
@@ -300,7 +322,7 @@ func (r *Recorder) recordingCandidatesForPreview(ctx context.Context, streamID s
 			protected++
 			continue
 		}
-		if objectMode {
+		if objectMode && (retentionID == "" || c.archive != nil) {
 			if !r.validRecordingArchive(c.Segment, c.archive) || c.archive.StorageID != remoteStore.RecordingStorageID() {
 				protected++
 				continue
@@ -428,7 +450,7 @@ func (r *Recorder) previewRecordingCleanupHours(ctx context.Context, retainHours
 	if _, remote := r.Storage().(storage.RecordingStorage); remote {
 		batchLimit = recordingRemoteCleanupLimit
 	}
-	r.recordingCleanupPlans[result.PreviewToken] = recordingCleanupPlan{expires: time.UnixMilli(result.ExpiresAt), cutoff: cutoff, streamID: streamID, candidates: candidates, partial: partial, allBatches: allBatches, batchLimit: batchLimit}
+	r.recordingCleanupPlans[result.PreviewToken] = recordingCleanupPlan{expires: time.UnixMilli(result.ExpiresAt), cutoff: cutoff, streamID: streamID, retainHours: retainHours, candidates: candidates, partial: partial, allBatches: allBatches, batchLimit: batchLimit}
 	return result, nil
 }
 func (r *Recorder) CleanupRecordings(ctx context.Context, token string, confirm bool) (RecordingCleanupResult, error) {
@@ -447,6 +469,14 @@ func (r *Recorder) CleanupRecordings(ctx context.Context, token string, confirm 
 		r.recordingCleanupMu.Unlock()
 		return RecordingCleanupResult{}, ErrRecordingCleanupPreview
 	}
+	active, activeErr := r.recordingCleanupJobActive(ctx)
+	if activeErr != nil || active {
+		r.recordingCleanupMu.Unlock()
+		if activeErr != nil {
+			return RecordingCleanupResult{}, activeErr
+		}
+		return RecordingCleanupResult{}, ErrRecordingCleanupConflict
+	}
 	delete(r.recordingCleanupPlans, token)
 	r.recordingCleanupInFlight++
 	r.recordingCleanupMu.Unlock()
@@ -457,12 +487,14 @@ func (r *Recorder) CleanupRecordings(ctx context.Context, token string, confirm 
 	}()
 	if !plan.allBatches {
 		result, err := r.cleanupRecordingBatch(ctx, plan.streamID, plan.cutoff, plan.candidates)
+		r.restoreRecordingCleanupPlanOnConflict(token, plan, result, err)
 		result.Partial = result.Partial || plan.partial
 		return result, err
 	}
 	end := min(len(plan.candidates), plan.batchLimit)
 	result, err := r.cleanupRecordingBatchUntil(ctx, plan.streamID, plan.cutoff, plan.candidates[:end], time.Now().Add(recordingCleanupBatchBudget))
 	if err != nil {
+		r.restoreRecordingCleanupPlanOnConflict(token, plan, result, err)
 		return result, err
 	}
 	// A failed or skipped item has still been attempted. Advance past it so it
@@ -481,20 +513,48 @@ func (r *Recorder) CleanupRecordings(ctx context.Context, token string, confirm 
 	result.Partial = result.Partial || plan.partial
 	return result, err
 }
+func (r *Recorder) restoreRecordingCleanupPlanOnConflict(token string, plan recordingCleanupPlan, result RecordingCleanupResult, err error) {
+	// A job may be admitted after the synchronous API's first active check,
+	// while it waits for the file/SQL lock. Preserve an unattempted preview in
+	// that race too; processedCount may already be 1 on this early error path.
+	if !errors.Is(err, ErrRecordingCleanupConflict) || result.DeletedCount+result.SkippedCount+result.FailedCount != 0 {
+		return
+	}
+	r.recordingCleanupMu.Lock()
+	defer r.recordingCleanupMu.Unlock()
+	if time.Now().Before(plan.expires) {
+		r.recordingCleanupPlans[token] = plan
+	}
+}
+
 func (r *Recorder) cleanupRecordingBatch(ctx context.Context, streamID string, cutoff int64, candidates []recordingCandidate) (RecordingCleanupResult, error) {
 	return r.cleanupRecordingBatchUntil(ctx, streamID, cutoff, candidates, time.Time{})
 }
 
 func (r *Recorder) cleanupRecordingBatchUntil(ctx context.Context, streamID string, cutoff int64, candidates []recordingCandidate, yieldAt time.Time) (RecordingCleanupResult, error) {
+	return r.cleanupRecordingBatchForJob(ctx, streamID, cutoff, candidates, yieldAt, nil)
+}
+
+func (r *Recorder) cleanupRecordingBatchForJob(ctx context.Context, streamID string, cutoff int64, candidates []recordingCandidate, yieldAt time.Time, execution *recordingCleanupJobExecution) (RecordingCleanupResult, error) {
 	lockStarted := time.Now()
-	if err := r.lockRecordingCleanupFiles(ctx, true); err != nil {
-		return RecordingCleanupResult{}, err
+	var lockErr error
+	if execution == nil || execution.retention {
+		lockErr = r.lockRecordingCleanupFiles(ctx, true)
+	} else {
+		lockErr = r.lockRecordingCleanupJobFiles(ctx, execution)
+	}
+	if lockErr != nil {
+		return RecordingCleanupResult{}, lockErr
 	}
 	defer r.segmentFilesMu.Unlock()
+	if execution != nil && r.shutdownCtx.Err() != nil {
+		return RecordingCleanupResult{}, errRecordingCleanupShutdown
+	}
 	if !yieldAt.IsZero() {
 		yieldAt = yieldAt.Add(time.Since(lockStarted))
 	}
 	result := RecordingCleanupResult{}
+	legacyAutomatic := candidates == nil && execution == nil
 	if candidates == nil {
 		var err error
 		candidates, _, result.Partial, err = r.recordingCandidates(ctx, streamID, cutoff)
@@ -536,6 +596,50 @@ func (r *Recorder) cleanupRecordingBatchUntil(ctx context.Context, streamID stri
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
 			return result, err
+		}
+		if err := r.lockRecordingCleanupClaim(ctx, tx); err != nil {
+			tx.Rollback()
+			return result, err
+		}
+		if legacyAutomatic {
+			policy, err := readRetentionPolicy(ctx, tx)
+			if err != nil || policy.Enabled {
+				tx.Rollback()
+				return result, err
+			}
+			if _, remote := r.Storage().(storage.RecordingStorage); !remote {
+				minutes, err := r.recordingCacheMinutes(ctx, tx)
+				if err != nil {
+					tx.Rollback()
+					return result, err
+				}
+				if c.EndWallMS >= cacheCutoff(time.Now(), minutes) {
+					tx.Rollback()
+					result.SkippedCount++
+					continue
+				}
+			}
+		}
+		if execution == nil {
+			var active bool
+			err := tx.QueryRowContext(ctx, r.recordingOrRetentionActiveSQL()).Scan(&active)
+			if err != nil || active {
+				tx.Rollback()
+				if err != nil {
+					return result, err
+				}
+				return result, ErrRecordingCleanupConflict
+			}
+		}
+		if execution != nil {
+			lock := r.lockRecordingCleanupJobObject
+			if execution.retention {
+				lock = r.lockRetentionJob
+			}
+			if err := lock(ctx, tx, execution); err != nil {
+				tx.Rollback()
+				return result, err
+			}
 		}
 		// Pair this lock with the BFF's FOR KEY SHARE when publishing a
 		// playback reference. SQLite's single writer lock gives the same order.
@@ -602,7 +706,27 @@ func (r *Recorder) cleanupRecordingBatchUntil(ctx context.Context, streamID stri
 			// RemoveRecording performs one current HEAD and rejects a changed
 			// object. The preview uses the persisted immutable upload identity.
 			remoteCurrent = c.remote
-		} else if objectMode {
+			if execution != nil && execution.retention && remoteCurrent.VersionID != "" {
+				versioned, ok := remoteStore.(*storage.S3Storage)
+				if !ok {
+					tx.Rollback()
+					result.FailedCount++
+					continue
+				}
+				versionCtx, cancel := context.WithTimeout(ctx, recordingCleanupObjectTimeout)
+				allowed, err := versioned.RetentionVersionSafe(versionCtx, remoteCurrent.Key, remoteCurrent.VersionID)
+				cancel()
+				if err != nil || !allowed {
+					tx.Rollback()
+					if err != nil {
+						result.FailedCount++
+					} else {
+						result.SkippedCount++
+					}
+					continue
+				}
+			}
+		} else if objectMode && (execution == nil || !execution.retention) {
 			tx.Rollback()
 			result.SkippedCount++
 			continue
@@ -619,7 +743,12 @@ func (r *Recorder) cleanupRecordingBatchUntil(ctx context.Context, streamID stri
 			result.FailedCount++
 			continue
 		}
-		if (c.info == nil && !missing) || (c.info != nil && !missing && (!current.Mode().IsRegular() || !os.SameFile(c.info, current) || c.info.Size() != current.Size() || !c.info.ModTime().Equal(current.ModTime()))) {
+		changed := (c.info == nil && !missing) || (c.info != nil && !missing && (!current.Mode().IsRegular() || !os.SameFile(c.info, current) || c.info.Size() != current.Size() || !c.info.ModTime().Equal(current.ModTime())))
+		if execution != nil && execution.retention && !missing {
+			local, err := storage.LocalRetentionObject(r.dataRoot(), c.Path)
+			changed = err != nil || c.retentionLocal == nil || *c.retentionLocal != local
+		}
+		if changed {
 			tx.Rollback()
 			result.SkippedCount++
 			continue
@@ -683,6 +812,14 @@ func (r *Recorder) cleanupRecordingBatchUntil(ctx context.Context, streamID stri
 		}
 		result.DeletedCount++
 		result.DeletedRefs += refs
+		if !missing && current != nil {
+			result.localDeleted++
+			result.localBytes += current.Size()
+		}
+		if remoteDeleted {
+			result.remoteDeleted++
+			result.remoteBytes += remoteCurrent.Size
+		}
 		if archive != nil {
 			if remoteDeleted {
 				result.FreedBytes += remoteCurrent.Size

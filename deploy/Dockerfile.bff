@@ -1,11 +1,13 @@
 FROM golang:1.26-alpine AS builder
+ARG GOPROXY
 WORKDIR /src
 COPY go.work ./
 COPY api/gen/go ./api/gen/go
 COPY media/go.mod media/go.sum ./media/
 COPY bff/go.mod bff/go.sum ./bff/
 COPY bff ./bff
-RUN cd bff && CGO_ENABLED=0 go build -o /out/bff ./cmd/bff
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    cd bff && CGO_ENABLED=0 go build -o /out/bff ./cmd/bff
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates wget tzdata

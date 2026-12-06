@@ -13,7 +13,7 @@ export interface RuleDefinition {
     zone_id?: string
     confirmation?: { inside_hits: number; outside_hits: number; lost_grace_ms: number; max_observation_gap_ms?: number }
     duration_ms?: number
-    window?: { window_ms: number; min_hits: number }
+    window?: { window_ms: number; min_hits: number; trigger_mode?: 'threshold_crossing' | 'every_hit'; count_scope?: 'camera' | 'target' }
     confidence_threshold?: number
     attribute?: { name: string; operator: string; value: number }
   }
@@ -53,4 +53,5 @@ export const alertRulesAPI = {
   archive: (id: string, revision: number) => requestJSON<{ deleted: boolean }>(`/alert-rules/${encodeURIComponent(id)}?revision=${revision}`, { method: 'DELETE' }),
   validate: (definition: RuleDefinition) => requestJSON<RuleValidation>('/alert-rules/validate', { method: 'POST', body: JSON.stringify({ definition }) }),
   simulate: (id: string, from: number, to: number) => requestJSON<RuleSimulation>(`/alert-rules/${encodeURIComponent(id)}/simulate`, { method: 'POST', body: JSON.stringify({ from, to, limit: 1000 }) }),
+  simulateDraft: (definition: RuleDefinition, from: number, to: number) => requestJSON<RuleSimulation>('/alert-rules/simulate', { method: 'POST', body: JSON.stringify({ definition, from, to, limit: 1000 }) }),
 }

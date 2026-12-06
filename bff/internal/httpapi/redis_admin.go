@@ -301,16 +301,41 @@ func (a *redisAdmin) list(ctx context.Context, cursor, prefix string, limit int,
 	return items, strconv.FormatUint(next, 10), nil
 }
 
+func redisRuntimeFields(raw string) map[string]any {
+	fields := make(map[string]any)
+	for _, line := range strings.Split(raw, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "redis_version", "maxmemory_policy":
+			if value != "" && len(value) <= 64 && strings.IndexFunc(value, func(r rune) bool {
+				return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || strings.ContainsRune("._-+", r))
+			}) == -1 {
+				fields[key] = value
+			}
+		case "uptime_in_seconds", "connected_clients", "blocked_clients", "used_memory", "used_memory_peak", "maxmemory", "instantaneous_ops_per_sec", "keyspace_hits", "keyspace_misses", "expired_keys", "evicted_keys":
+			if number, err := strconv.ParseUint(value, 10, 64); err == nil {
+				fields[key] = number
+			}
+		}
+	}
+	return fields
+}
+
 func (a *redisAdmin) overview(w http.ResponseWriter, r *http.Request) {
 	if !a.ready(w) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
+	pingStart := time.Now()
 	if err := a.h.rdb.Ping(ctx).Err(); err != nil {
 		redisAdminError(w)
 		return
 	}
+	pingMillis := float64(time.Since(pingStart)) / float64(time.Millisecond)
 	total, err := a.h.rdb.DBSize(ctx).Result()
 	if err != nil {
 		redisAdminError(w)
@@ -360,7 +385,14 @@ scanLoop:
 	if a.h.cfg.EmbeddedRedis {
 		mode = "embedded"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"available": true, "mode": mode, "db": a.h.rdb.Options().DB, "total_keys": total, "scope": "project", "cleanup_scopes": []string{"cache"}, "categories": categories, "scan_complete": complete, "warnings": []string{redisAdminWarning, "分类数量为有界扫描结果；total_keys 包括当前 Redis 数据库内其他应用的键。"}})
+	// Some deployments disable INFO via ACLs. Basic connectivity and key
+	// statistics remain available in that case, with no inferred runtime data.
+	infoCtx, infoCancel := context.WithTimeout(ctx, time.Second)
+	defer infoCancel()
+	raw, _ := a.h.rdb.Info(infoCtx).Result()
+	runtime := redisRuntimeFields(raw)
+	runtime["ping_ms"] = pingMillis
+	writeJSON(w, http.StatusOK, map[string]any{"available": true, "mode": mode, "db": a.h.rdb.Options().DB, "total_keys": total, "scope": "project", "cleanup_scopes": []string{"cache"}, "categories": categories, "scan_complete": complete, "warnings": []string{redisAdminWarning, "分类数量为有界扫描结果；total_keys 包括当前 Redis 数据库内其他应用的键。"}, "runtime": runtime})
 }
 
 func (a *redisAdmin) keys(w http.ResponseWriter, r *http.Request) {

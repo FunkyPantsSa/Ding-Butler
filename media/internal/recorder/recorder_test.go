@@ -3,10 +3,12 @@ package recorder
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +22,35 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ding-butler/mi-butler/media/internal/storage"
 )
+
+func TestRelaySnapshotUsesRegisteredCameraWithoutAnalyzer(t *testing.T) {
+	want := makeTestJPEG(t)
+	var requests atomic.Int32
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		if req.URL.Path != "/api/frame.jpeg" || req.URL.Query().Get("src") != "cam1" {
+			t.Error("relay request must select the registered live source")
+		}
+		_, _ = w.Write(want)
+	}))
+	defer relay.Close()
+	r := &Recorder{rtspURLs: map[string]string{"cam1": "rtsp://relay/cam1", "demo": "mock://demo"}}
+	r.SetGo2RTC(relay.URL, true)
+	if frame, ok := r.FetchRelaySnapshot(context.Background(), "cam1"); !ok || !bytes.Equal(frame, want) {
+		t.Fatal("relay frame was not returned")
+	}
+	for _, stream := range []string{"missing", "demo"} {
+		if _, ok := r.FetchRelaySnapshot(context.Background(), stream); ok {
+			t.Fatalf("unexpected relay frame for %s", stream)
+		}
+	}
+	if requests.Load() != 1 {
+		t.Fatal("unregistered or synthetic sources must not invoke the relay")
+	}
+}
 
 type recordingStorage struct {
 	mu      sync.Mutex
@@ -107,6 +137,33 @@ func makeTestJPEG(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return out.Bytes()
+}
+
+func TestCaptureEventSnapshotWithBoxesArchivesBothImages(t *testing.T) {
+	r, st := newTestRecorder(t)
+	raw := makeTestJPEG(t)
+	boxed := append(bytes.Clone(raw), 0)
+	frameTime := time.Now().Truncate(time.Millisecond)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/snapshot-with-boxes/cam1" || req.Header.Get("Authorization") != "Bearer test-analyzer-token" {
+			t.Error("unexpected snapshot request")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jpeg": raw, "annotated_jpeg": boxed, "wall_time_ms": frameTime.UnixMilli()})
+	}))
+	defer srv.Close()
+	r.SetAnalyzerHTTPBase(srv.URL)
+	r.SetAnalyzerServiceToken("test-analyzer-token")
+
+	rawPath, annotatedPath, wallMS, err := r.CaptureEventSnapshotWithBoxes(context.Background(), "cam1")
+	if err != nil || rawPath == annotatedPath || wallMS != frameTime.UnixMilli() {
+		t.Fatalf("unexpected annotated snapshot result: %q %q %d %v", rawPath, annotatedPath, wallMS, err)
+	}
+	for name, expected := range map[string][]byte{rawPath: raw, annotatedPath: boxed} {
+		assertDatedMediaPath(t, name, "images/events", "cam1", ".jpg", frameTime, frameTime)
+		if data := assertStoredContent(t, r, st, name); !bytes.Equal(data, expected) {
+			t.Errorf("snapshot %q differs from its analyzer response", name)
+		}
+	}
 }
 
 func newSnapshotRecorderWithFFmpeg(t *testing.T, fallbackJPEG []byte) (*Recorder, *recordingStorage, string) {
@@ -252,6 +309,85 @@ func TestRealStreamSnapshotDoesNotReturnSyntheticImage(t *testing.T) {
 	defer st.mu.Unlock()
 	if len(st.objects) != 0 {
 		t.Fatalf("invalid/synthetic snapshot was uploaded: %v", st.objects)
+	}
+}
+
+func TestSnapshotReturnsLocalFileWhenS3UploadExceedsItsBudget(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	uploadStarted := make(chan struct{}, 1)
+	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodHead {
+			return
+		}
+		if req.Method != http.MethodPut {
+			t.Errorf("unexpected object-store request: %s", req.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		uploadStarted <- struct{}{}
+		select {
+		case <-req.Context().Done():
+		case <-time.After(4 * time.Second):
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer objectServer.Close()
+	st, err := storage.NewS3(storage.S3Config{
+		Endpoint: objectServer.URL, Bucket: "bucket", AccessKey: "test-key", SecretKey: "test-secret", Region: "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetStorage(st)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	key, _, err := r.GetSnapshotForPurpose(ctx, "cam1", 0, SnapshotEvent)
+	if err != nil || ctx.Err() != nil || !r.HasLocalMedia(key) {
+		t.Fatalf("expected a local snapshot within the caller's deadline: key=%q capture=%v deadline=%v", key, err, ctx.Err())
+	}
+	select {
+	case <-uploadStarted:
+	default:
+		t.Fatal("snapshot mirror was never attempted")
+	}
+}
+
+func TestRecordedEventSnapshotUsesCoveringRealSegment(t *testing.T) {
+	frame := makeTestJPEG(t)
+	r, st, argsFile := newSnapshotRecorderWithFFmpeg(t, frame)
+	wallTime := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	start := wallTime.Add(-1250 * time.Millisecond).UnixMilli()
+	segmentPath := filepath.Join("segments", "cam1", "event.mp4")
+	filename := filepath.Join(r.dataRoot(), segmentPath)
+	if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filename, []byte("recorded fixture"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.exec(`INSERT INTO segments
+		(segment_id, stream_id, path, start_pts, end_pts, start_wall_ms, end_wall_ms, codec, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'h264', ?)`,
+		"real", "cam1", filepath.ToSlash(segmentPath), start, start+5000, start, start+5000, start+5000); err != nil {
+		t.Fatal(err)
+	}
+	key, err := r.CaptureRecordedEventSnapshot(context.Background(), "cam1", wallTime.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDatedMediaPath(t, key, "images/events", "cam1", ".jpg", wallTime, wallTime)
+	if !bytes.Equal(assertStoredContent(t, r, st, key), frame) {
+		t.Fatal("expected the decoded frame")
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil || !strings.Contains(string(args), "-ss\n1.250\n-i\n") || !strings.Contains(string(args), filename) {
+		t.Fatalf("wrong recording or event offset: %s; %v", args, err)
+	}
+	for _, ms := range []int64{start - 1, start + 5000} {
+		if _, err := r.CaptureRecordedEventSnapshot(context.Background(), "cam1", ms); !errors.Is(err, ErrClipRecordingUnavailable) {
+			t.Fatalf("expected no snapshot for time outside the recording: %v", err)
+		}
 	}
 }
 
@@ -424,20 +560,20 @@ for arg in "$@"; do
   previous="$arg"
   pattern="$arg"
 done
-[ "$list" = "pipe:1" ] || exit 7
+[ -n "$list" ] || exit 7
 first=$(printf "$pattern" 0)
 second=$(printf "$pattern" 1)
 printf 'first MP4' > "$first"
 printf 'second MP4' > "$second"
-printf '"%s",0.000000,5.000000\n' "$first"
-printf '"%s",5.000000,10.000000\n' "$second"
+printf '"%s",0.000000,5.000000\n' "$first" > "$list"
+printf '"%s",5.000000,10.000000\n' "$second" >> "$list"
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	r.ffmpegBin = bin
 	before := time.Now().UnixMilli()
-	if err := r.recordFFmpegSegments(context.Background(), "cam1", "rtsp://example.test/live", streamDir); err != nil {
+	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", "rtsp://example.test/live", streamDir, false); err != nil {
 		t.Fatal(err)
 	}
 	segs, err := r.QuerySegments("cam1", before, before+20000)
@@ -546,19 +682,31 @@ func TestFFmpegIntegrationIndexesPlayableSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.ffmpegBin = bin
-	if err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir); err != nil {
-		t.Fatal(err)
-	}
-	segs, err := r.QuerySegments("cam1", 0, 0)
-	if err != nil || len(segs) != 1 {
-		t.Fatalf("real ffmpeg index: %v, %v", segs, err)
-	}
-	if segs[0].EndWallMS-segs[0].StartWallMS < 1900 {
-		t.Fatalf("segment duration too short: %+v", segs[0])
-	}
-	cmd = exec.Command(bin, "-loglevel", "error", "-i", filepath.Join(r.dataRoot(), segs[0].Path), "-f", "null", "-")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("indexed MP4 cannot decode: %v: %s", err, out)
+	for _, mode := range []struct {
+		name      string
+		copyVideo bool
+	}{{"transcode", false}, {"copy", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			id := "cam-" + mode.name
+			dir := filepath.Join(r.recordDir, id)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.recordFFmpegSegments(context.Background(), id, input, dir, mode.copyVideo); err != nil {
+				t.Fatal(err)
+			}
+			segs, err := r.QuerySegments(id, 0, 0)
+			if err != nil || len(segs) != 1 {
+				t.Fatalf("real ffmpeg index: %v, %v", segs, err)
+			}
+			if segs[0].EndWallMS-segs[0].StartWallMS < 1900 {
+				t.Fatalf("segment duration too short: %+v", segs[0])
+			}
+			cmd := exec.Command(bin, "-loglevel", "error", "-i", filepath.Join(r.dataRoot(), segs[0].Path), "-f", "null", "-")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("indexed MP4 cannot decode: %v: %s", err, out)
+			}
+		})
 	}
 }
 
@@ -779,7 +927,7 @@ func TestFFmpegIntegrationExportsPlayableMultiSegmentClip(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.ffmpegBin, r.hasFFmpeg = bin, true
-	if err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir); err != nil {
+	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir, false); err != nil {
 		t.Fatal(err)
 	}
 	segs, err := r.QuerySegments("cam1", 0, 0)

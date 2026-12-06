@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	analyzerv1 "github.com/ding-butler/mi-butler/api/gen/go/analyzer/v1"
@@ -50,6 +51,8 @@ type Handler struct {
 	logins           loginLimiter
 	databasePreviews databasePreviewRegistry
 	startBackground  func(func(context.Context))
+	notifySettingsMu sync.Mutex
+	qqBindingMu      sync.Mutex
 }
 
 type RouterOption func(*Handler)
@@ -140,6 +143,9 @@ func NewRouter(
 			priv.Get("/streams/{id}/detections", h.handleStreamDetections)
 			priv.Get("/streams/{id}/live-detections", h.handleLiveDetections)
 			priv.Get("/streams/{id}/calibrations", h.handleStreamCalibrations)
+			priv.Post("/streams/{id}/calibrations/cleanup", h.handleCleanupCalibrationVersions)
+			priv.Delete("/streams/{id}/calibrations/{version}", h.handleDeleteCalibrationVersion)
+			priv.Post("/streams/{id}/calibrations/{version}/restore", h.handleRestoreCalibrationVersion)
 			priv.Get("/calibrations", h.handleListCalibrations)
 
 			priv.Get("/cameras/discover", h.handleDiscoverCameras)
@@ -166,10 +172,15 @@ func NewRouter(
 
 			priv.Get("/settings/notifications", h.handleGetSettings)
 			priv.Put("/settings/notifications", h.handlePutSettings)
+			priv.Patch("/settings/notifications", h.handlePutSettings)
+			priv.Post("/settings/notifications/qq/bind", h.handleBindQQTarget)
+			priv.Post("/settings/notifications/qq/test-image", h.handleTestQQImage)
 			priv.Get("/alert-capabilities", h.handleAlertCapabilities)
 			priv.Get("/alert-rules", h.handleListAlertRules)
 			priv.Post("/alert-rules", h.handleCreateAlertRule)
 			priv.Post("/alert-rules/validate", h.handleValidateAlertRule)
+			priv.Post("/alert-rules/simulate", h.handleSimulateAlertRule)
+			priv.Post("/alert-rule-matches/{id}/retry", h.handleRetryRuleMatch)
 			priv.Get("/alert-rules/{id}", h.handleGetAlertRule)
 			priv.Put("/alert-rules/{id}", h.handleUpdateAlertRule)
 			priv.Delete("/alert-rules/{id}", h.handleDeleteAlertRule)
@@ -238,8 +249,12 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "bff_uptime_seconds %d\n", int64(time.Since(h.startedAt).Seconds()))
 	fmt.Fprintf(w, "outbox_pending %d\n", outboxPending)
 	var rulePending, ruleStates, ruleEnabled int
-	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM rule_matches WHERE completed_at=0`).Scan(&rulePending) == nil {
+	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM rule_matches m LEFT JOIN rule_match_failures f ON f.match_id=m.id WHERE m.completed_at=0 AND COALESCE(f.failed_at,0)=0`).Scan(&rulePending) == nil {
 		fmt.Fprintf(w, "rule_matches_pending %d\n", rulePending)
+	}
+	var ruleFailed int
+	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM rule_match_failures WHERE failed_at>0`).Scan(&ruleFailed) == nil {
+		fmt.Fprintf(w, "rule_matches_failed %d\n", ruleFailed)
 	}
 	if h.st.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM rule_runtime_state WHERE expires_at>?`, time.Now().UnixMilli()).Scan(&ruleStates) == nil {
 		fmt.Fprintf(w, "rule_runtime_states %d\n", ruleStates)
@@ -736,6 +751,12 @@ func (h *Handler) handleListOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if items == nil {
 		items = []store.OutboxItem{}
+	}
+	for i := range items {
+		if items[i].Channel == "webhook" || items[i].Channel == "feishu" {
+			// Older delivery errors can contain a complete credential URL.
+			items[i].LastError = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -1291,15 +1312,18 @@ func (h *Handler) handleGetCalibration(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	cal, err := h.st.GetLatestCalibration(r.Context(), id)
 	stale := h.streamMgr.IsCalibrationStale(r.Context(), id)
+	pending, pendingErr := h.st.CalibrationPending(r.Context(), id)
+	pending = pending || pendingErr != nil
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"stream_id":    id,
-			"version":      0,
-			"resolution_w": 640,
-			"resolution_h": 360,
-			"polygons":     map[string]any{},
-			"snapshot_url": nil,
-			"stale":        stale,
+			"stream_id":     id,
+			"version":       0,
+			"resolution_w":  640,
+			"resolution_h":  360,
+			"polygons":      map[string]any{},
+			"snapshot_url":  nil,
+			"stale":         stale,
+			"retry_pending": pending,
 		})
 		return
 	}
@@ -1308,15 +1332,16 @@ func (h *Handler) handleGetCalibration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stream_id":    cal.StreamID,
-		"version":      cal.Version,
-		"preset_id":    cal.PresetID,
-		"resolution_w": cal.ResolutionW,
-		"resolution_h": cal.ResolutionH,
-		"polygons":     cal.Polygons,
-		"snapshot_url": snapshotURLOrNil(cal.SnapshotRef),
-		"created_at":   cal.CreatedAt,
-		"stale":        stale,
+		"stream_id":     cal.StreamID,
+		"version":       cal.Version,
+		"preset_id":     cal.PresetID,
+		"resolution_w":  cal.ResolutionW,
+		"resolution_h":  cal.ResolutionH,
+		"polygons":      cal.Polygons,
+		"snapshot_url":  snapshotURLPtr(cal.SnapshotRef),
+		"created_at":    cal.CreatedAt,
+		"stale":         stale,
+		"retry_pending": pending,
 	})
 }
 
@@ -1393,22 +1418,36 @@ func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
 			snapshotRef = refID
 		}
 	}
-	cal, err := h.st.SaveCalibration(r.Context(), id, body.PresetID, body.ResolutionW, body.ResolutionH, body.Polygons, snapshotRef)
+	cal, err := h.st.SaveCalibrationForApply(r.Context(), id, body.PresetID, body.ResolutionW, body.ResolutionH, body.Polygons, snapshotRef)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	h.streamMgr.ClearCalibrationStale(r.Context(), id, cal.Version)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"stream_id":    cal.StreamID,
-		"version":      cal.Version,
-		"preset_id":    cal.PresetID,
-		"resolution_w": cal.ResolutionW,
-		"resolution_h": cal.ResolutionH,
-		"polygons":     cal.Polygons,
-		"snapshot_url": snapshotURLOrNil(cal.SnapshotRef),
-		"stale":        false,
-	})
+	h.applySavedCalibration(w, r, cal)
+}
+
+func (h *Handler) applySavedCalibration(w http.ResponseWriter, r *http.Request, cal *store.Calibration) {
+	pending, applyErr := h.streamMgr.ClearCalibrationStale(r.Context(), cal.StreamID, cal.Version)
+	response := map[string]any{
+		"stream_id":           cal.StreamID,
+		"version":             cal.Version,
+		"preset_id":           cal.PresetID,
+		"resolution_w":        cal.ResolutionW,
+		"resolution_h":        cal.ResolutionH,
+		"polygons":            cal.Polygons,
+		"snapshot_url":        snapshotURLPtr(cal.SnapshotRef),
+		"configuration_saved": true,
+		"retry_pending":       pending,
+		"stale":               pending,
+	}
+	if applyErr != nil {
+		response["error"] = "calibration was saved but is not yet active"
+		response["retry_pending"] = true
+		response["stale"] = true
+		writeJSON(w, http.StatusBadGateway, response)
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *Handler) handleListEvents(w http.ResponseWriter, r *http.Request) {
@@ -1492,12 +1531,12 @@ func (h *Handler) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleClearEvents(w http.ResponseWriter, r *http.Request) {
-	out, err := h.st.ClearEventsData(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": out})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusGone, map[string]string{
+		"error":       store.ErrEventClearDeprecated.Error(),
+		"code":        "event_clear_deprecated",
+		"preview_url": "/api/database/cleanup/preview",
+	})
 }
 
 func (h *Handler) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -1608,23 +1647,12 @@ func (h *Handler) handleDailyReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	raw, err := h.st.GetSetting(r.Context(), "notifications")
+	obj, err := h.loadNotificationSettings(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"channels": []string{"console"}, "retain_days": 7,
-			"confidence_threshold": store.DefaultConfidenceThreshold,
-		})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "无法读取通知设置"})
 		return
 	}
-	var obj map[string]any
-	if json.Unmarshal([]byte(raw), &obj) != nil || obj == nil {
-		obj = map[string]any{"channels": []string{"console"}, "retain_days": 7}
-	}
-	threshold := h.st.ConfidenceThreshold(r.Context())
-	if saved, ok := obj["confidence_threshold"].(float64); !ok || !store.ValidConfidenceThreshold(saved) || saved != threshold {
-		obj["confidence_threshold"] = threshold
-	}
-	writeJSON(w, http.StatusOK, obj)
+	writeJSON(w, http.StatusOK, publicNotificationSettings(obj))
 }
 
 func (h *Handler) handlePutSettings(w http.ResponseWriter, r *http.Request) {
@@ -1644,23 +1672,25 @@ func (h *Handler) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if value, ok := obj["confidence_threshold"]; ok {
-		threshold, validType := value.(float64)
+	thresholdValue, updatesThreshold := obj["confidence_threshold"]
+	if updatesThreshold {
+		threshold, validType := thresholdValue.(float64)
 		if !validType || !store.ValidConfidenceThreshold(threshold) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "confidence_threshold must be a number between 0 and 1"})
 			return
 		}
-	} else {
-		// Preserve the setting for clients that do not yet send this field.
-		obj["confidence_threshold"] = h.st.ConfidenceThreshold(r.Context())
 	}
-	raw, _ := json.Marshal(obj)
-	if err := h.st.PutSetting(ctxOrReq(r), "notifications", string(raw)); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	_, updatesFPS := obj["analysis_fps"]
+	_, updatesDetectors := obj["enabled_detectors"]
+	status, err := h.saveNotificationSettings(r.Context(), obj)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	h.startBackground(h.streamMgr.BootstrapStreams)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": obj})
+	if updatesThreshold || updatesFPS || updatesDetectors {
+		h.startBackground(h.streamMgr.BootstrapStreams)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": publicNotificationSettings(obj)})
 }
 
 func (h *Handler) handleGetAlertSettings(w http.ResponseWriter, r *http.Request) {
@@ -1768,22 +1798,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// snapshotURLOrNil returns "/api/media/"+ref when ref is non-empty, else nil
-// (which marshals to JSON null).
-func snapshotURLOrNil(ref string) any {
-	if ref == "" {
-		return nil
-	}
-	return "/api/media/" + ref
-}
-
-// snapshotURLPtr returns a *string holding "/api/media/"+ref when ref is
-// non-empty, else nil (which marshals to JSON null).
+// Some older records already stored the API URL instead of a bare reference.
 func snapshotURLPtr(ref string) *string {
 	if ref == "" {
 		return nil
 	}
-	u := "/api/media/" + ref
+	u := "/api/media/" + strings.TrimPrefix(ref, "/api/media/")
 	return &u
 }
 

@@ -3,7 +3,7 @@ package events
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log"
 	"time"
 
@@ -41,21 +41,36 @@ func (c *Consumer) ProcessPendingRuleMatches(ctx context.Context) error {
 	if c.st == nil {
 		return nil
 	}
-	matches, err := c.st.ListPendingRuleMatches(ctx, 100)
+	matches, err := c.st.ListDeliverableRuleMatches(ctx, time.Now().UnixMilli())
 	if err != nil {
 		return err
 	}
+	var deliveryErrors []error
 	for _, match := range matches {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var candidate rules.Candidate
-		if err := json.Unmarshal([]byte(match.CandidateJSON), &candidate); err != nil {
-			return fmt.Errorf("decode persisted rule match: %w", err)
+		if err := json.Unmarshal([]byte(match.CandidateJSON), &candidate); err != nil || candidate.EventType == "" || candidate.DedupKey == "" || candidate.Severity == "" {
+			now := time.Now().UnixMilli()
+			if err := c.st.RecordRuleMatchFailure(ctx, match.ID, "invalid_candidate", now, 0, now); err != nil {
+				deliveryErrors = append(deliveryErrors, err)
+			}
+			continue
 		}
 		if err := c.MaterializeBusinessEvent(ctx, match.StreamID, &candidate, match.DetectionEventID, match.PTS, match.OccurredAt); err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			now := time.Now()
+			delay := time.Second << min(match.Attempts, 8)
+			recordErr := c.st.RecordRuleMatchFailure(ctx, match.ID, "delivery_failed", now.UnixMilli(), now.Add(delay).UnixMilli(), 0)
+			deliveryErrors = append(deliveryErrors, err, recordErr)
+			continue
 		}
 		if err := c.st.MarkRuleMatchDone(ctx, match.ID); err != nil {
-			return err
+			deliveryErrors = append(deliveryErrors, err)
 		}
 	}
-	return nil
+	return errors.Join(deliveryErrors...)
 }

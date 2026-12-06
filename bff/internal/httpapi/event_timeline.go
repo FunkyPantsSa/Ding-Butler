@@ -28,9 +28,23 @@ func eventTimeRange(q url.Values) (int64, int64, error) {
 	return from, to, nil
 }
 
+func eventTimelineFilter(q url.Values) (store.BusinessEventFilter, error) {
+	from, to, err := eventTimeRange(q)
+	if err != nil {
+		return store.BusinessEventFilter{}, err
+	}
+	severity := q.Get("severity")
+	switch severity {
+	case "", "low", "medium", "high":
+		return store.BusinessEventFilter{StreamID: q.Get("stream_id"), EventType: q.Get("type"), Severity: severity, FromMS: from, ToMS: to}, nil
+	default:
+		return store.BusinessEventFilter{}, errors.New("severity must be low, medium or high")
+	}
+}
+
 func (h *Handler) handleListEventPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	from, to, err := eventTimeRange(q)
+	filter, err := eventTimelineFilter(q)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -47,7 +61,7 @@ func (h *Handler) handleListEventPage(w http.ResponseWriter, r *http.Request) {
 		}
 		*target = value
 	}
-	result, err := h.st.ListBusinessEventPage(r.Context(), q.Get("stream_id"), q.Get("type"), from, to, page, pageSize)
+	result, err := h.st.ListBusinessEventPage(r.Context(), filter, page, pageSize)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrEventPagination) {
@@ -60,13 +74,12 @@ func (h *Handler) handleListEventPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleEventStats(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	from, to, err := eventTimeRange(q)
+	filter, err := eventTimelineFilter(r.URL.Query())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	result, err := h.st.BusinessEventStatistics(r.Context(), q.Get("stream_id"), q.Get("type"), from, to)
+	result, err := h.st.BusinessEventStatistics(r.Context(), filter)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

@@ -147,7 +147,7 @@ func run(args []string) error {
 	ruleEngine := rules.NewDefaultEngine(rdb, st)
 	consumer := events.NewConsumer(st, rdb, ruleEngine, mediaClient, sseHub)
 	streamMgr := stream.NewManager(st, rdb, mediaClient, analyzerClient)
-	notifier := notify.NewWorker(st)
+	notifier := notify.NewWorker(st).WithSnapshotSource(mediaClient, cfg.MediaInternalBase)
 	reporter := report.NewGenerator(st, rdb)
 
 	var workers sync.WaitGroup

@@ -28,6 +28,7 @@ const segmentSchema = `CREATE TABLE IF NOT EXISTS segments (
 CREATE INDEX IF NOT EXISTS idx_seg_stream_time ON segments(stream_id, start_pts);
 CREATE INDEX IF NOT EXISTS idx_seg_stream_wall_time ON segments(stream_id, start_wall_ms, end_wall_ms);
 CREATE INDEX IF NOT EXISTS idx_seg_end_wall_time ON segments(end_wall_ms);
+CREATE INDEX IF NOT EXISTS idx_seg_path ON segments(path);
 CREATE TABLE IF NOT EXISTS segment_archives (
  segment_id TEXT PRIMARY KEY,
  storage_id TEXT NOT NULL,
@@ -51,7 +52,11 @@ CREATE TABLE IF NOT EXISTS segment_compaction_sources (
  retired_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_segment_compaction_target ON segment_compaction_sources(target_id);
-CREATE INDEX IF NOT EXISTS idx_segment_compaction_retired ON segment_compaction_sources(retired_at);`
+CREATE INDEX IF NOT EXISTS idx_segment_compaction_retired ON segment_compaction_sources(retired_at);
+CREATE TABLE IF NOT EXISTS recording_cache_policy (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ retain_minutes INTEGER NOT NULL CHECK(retain_minutes BETWEEN 10 AND 525600)
+);`
 
 func openDatabase(opts DatabaseOptions) (*sql.DB, string, error) {
 	driver := strings.ToLower(strings.TrimSpace(opts.Driver))
@@ -101,6 +106,7 @@ func openDatabase(opts DatabaseOptions) (*sql.DB, string, error) {
 		}
 		return nil, "", err
 	}
+	schema := segmentSchema + "\n" + recordingCleanupJobSchema + "\n" + retentionCleanupSchema + "\n" + retentionScheduleSchema
 	if driver == "postgres" {
 		var tx *sql.Tx
 		tx, err = db.BeginTx(ctx, nil)
@@ -108,14 +114,14 @@ func openDatabase(opts DatabaseOptions) (*sql.DB, string, error) {
 			defer tx.Rollback()
 			_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(196322551)`)
 			if err == nil {
-				_, err = tx.ExecContext(ctx, strings.ReplaceAll(segmentSchema, "INTEGER", "BIGINT"))
+				_, err = tx.ExecContext(ctx, strings.ReplaceAll(schema, "INTEGER", "BIGINT"))
 			}
 			if err == nil {
 				err = tx.Commit()
 			}
 		}
 	} else {
-		_, err = db.ExecContext(ctx, segmentSchema)
+		_, err = db.ExecContext(ctx, schema)
 	}
 	if err != nil {
 		_ = db.Close()

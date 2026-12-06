@@ -14,6 +14,7 @@ import (
 	"github.com/ding-butler/mi-butler/bff/internal/auth"
 	"github.com/ding-butler/mi-butler/bff/internal/config"
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
+	"github.com/ding-butler/mi-butler/bff/internal/store"
 )
 
 func customRuleJSON(zone string) string {
@@ -25,7 +26,7 @@ func testCalibrationZone(t *testing.T, h http.Handler) string {
 	return response["polygons"].(map[string]any)["custom_zones_balcony"].([]any)[0].(map[string]any)["id"].(string)
 }
 func TestCustomRuleCRUDRevisionAndReferencedZoneProtection(t *testing.T) {
-	h, _, _, _, cleanup := setupTestRouter(t)
+	h, _, _, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	zone := testCalibrationZone(t, h)
 	definition := customRuleJSON(zone)
@@ -52,7 +53,7 @@ func TestCustomRuleCRUDRevisionAndReferencedZoneProtection(t *testing.T) {
 	confidenceRequest(t, h, http.MethodGet, "/api/alert-rules/"+id, "", 404)
 }
 func TestCustomRuleValidationStrictFieldsCameraZoneAndAudio(t *testing.T) {
-	h, _, _, _, cleanup := setupTestRouter(t)
+	h, _, _, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	zone := testCalibrationZone(t, h)
 	definition := customRuleJSON(zone)
@@ -81,7 +82,7 @@ func TestCustomRuleValidationStrictFieldsCameraZoneAndAudio(t *testing.T) {
 	confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+definition+`} {}`, 400)
 }
 func TestCapabilitiesUseLoadedEnabledAndLiveSourceStatus(t *testing.T) {
-	_, _, st, _, cleanup := setupTestRouter(t)
+	_, _, st, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	var audioReady atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +128,7 @@ func TestCapabilitiesUseLoadedEnabledAndLiveSourceStatus(t *testing.T) {
 	}
 }
 func TestZoneTypesStoredAndUsedTypeCannotBeDeleted(t *testing.T) {
-	h, _, _, _, cleanup := setupTestRouter(t)
+	h, _, _, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	response := confidenceRequest(t, h, http.MethodGet, "/api/settings/zone-types", "", 200)
 	types := response["types"].([]any)
@@ -139,7 +140,7 @@ func TestZoneTypesStoredAndUsedTypeCannotBeDeleted(t *testing.T) {
 	confidenceRequest(t, h, http.MethodPut, "/api/settings/zone-types", string(body), 409)
 }
 func TestRuleSimulationIsBoundedAndDoesNotMaterialize(t *testing.T) {
-	h, _, st, _, cleanup := setupTestRouter(t)
+	h, _, st, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	zone := testCalibrationZone(t, h)
 	created := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+customRuleJSON(zone)+`}`, 201)
@@ -157,7 +158,7 @@ func TestRuleSimulationIsBoundedAndDoesNotMaterialize(t *testing.T) {
 }
 
 func TestBuiltinZoneRuntimeRequiresConfiguredAndCurrentGeometry(t *testing.T) {
-	_, _, st, rdb, cleanup := setupTestRouter(t)
+	_, _, st, rdb, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	ctx := context.Background()
 	if _, err := st.SaveCalibration(ctx, "cam1", 0, 640, 360, map[string]any{}, ""); err != nil {
@@ -199,7 +200,7 @@ func TestBuiltinZoneRuntimeRequiresConfiguredAndCurrentGeometry(t *testing.T) {
 }
 
 func TestLegacyAlertSettingsStorageFailureIsVisible(t *testing.T) {
-	h, _, st, _, cleanup := setupTestRouter(t)
+	h, _, st, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	confidenceRequest(t, h, http.MethodGet, "/api/settings/alerts", "", 200)
 	if _, err := st.DB().Exec(`DROP TABLE alert_rules`); err != nil {
@@ -210,7 +211,7 @@ func TestLegacyAlertSettingsStorageFailureIsVisible(t *testing.T) {
 }
 
 func TestCustomRuleEndpointsRequireLoginAndRejectCrossOriginWrites(t *testing.T) {
-	_, _, st, rdb, cleanup := setupTestRouter(t)
+	_, _, st, rdb, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 	manager := auth.New("sec", "live", "admin", "mibutler", false)
 	h := NewRouter(config.Config{}, st, rdb, manager, nil, nil, nil, nil, nil, nil)
@@ -229,4 +230,58 @@ func TestCustomRuleEndpointsRequireLoginAndRejectCrossOriginWrites(t *testing.T)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("cross-origin rule write returned %d", response.Code)
 	}
+}
+
+func TestUnsavedDisabledDraftEvaluatesWithoutWriting(t *testing.T) {
+	h, _, st, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	for i := 0; i < 4; i++ {
+		if err := st.InsertDetectionEvent(ctx, store.DetectionEventRow{EventID: fmt.Sprintf("draft-%d", i), StreamID: "cam1", SessionID: "test", Type: "FIRE", Confidence: .95, PayloadJSON: "{}", WallTimeMS: now - 1000 + int64(i*100), CreatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	definition := `{"schema_version":1,"name":"未保存的火焰测试","enabled":false,"scope":{"stream_ids":["cam1"]},"when":{"event":"window.count_reached","entity":{"capability":"FIRE"},"window":{"window_ms":6000,"min_hits":2}},"then":{"event_type":"draft_fire","severity":"medium","channels":"inherit","deduplication":"rule_camera","cooldown_seconds":0}}`
+	result := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/simulate", fmt.Sprintf(`{"from":%d,"to":%d,"definition":%s}`, now-2000, now, definition), 200)
+	matches := result["matches"].([]any)
+	if len(matches) != 1 || matches[0].(map[string]any)["event_id"] != "draft-1" {
+		t.Fatalf("draft results should use new window semantics even while disabled: %v", result)
+	}
+	for _, table := range []string{"alert_rules", "rule_matches", "rule_runtime_state", "notification_outbox", "business_events"} {
+		var count int
+		if table == "alert_rules" {
+			if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_rules WHERE builtin_key IS NULL`).Scan(&count); err != nil || count != 0 {
+				t.Fatalf("draft was saved: count=%d err=%v", count, err)
+			}
+			continue
+		}
+		if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("draft wrote %s: count=%d err=%v", table, count, err)
+		}
+	}
+}
+
+func TestRuleMatchRetryEndpointRequeuesAnIsolatedMatch(t *testing.T) {
+	h, _, st, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
+	defer cleanup()
+	ctx := context.Background()
+	const id = "rm_test"
+	now := time.Now().UnixMilli()
+	if err := st.AdvanceRuleRuntime(ctx, id, "", now+1000, func(string, int64) (string, *store.RuleMatchRow, error) {
+		return "{}", &store.RuleMatchRow{ID: id, RuleID: "test", StreamID: "cam1", DetectionEventID: "test", CandidateJSON: "{", CreatedAt: now}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordRuleMatchFailure(ctx, id, "invalid_candidate", now, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	response := confidenceRequest(t, h, http.MethodPost, "/api/alert-rule-matches/"+id+"/retry", "", 202)
+	if response["queued"] != true {
+		t.Fatalf("retry was not queued: %v", response)
+	}
+	if due, err := st.ListDeliverableRuleMatches(ctx, now); err != nil || len(due) != 1 || due[0].ID != id {
+		t.Fatalf("match not requeued: %v %v", due, err)
+	}
+	confidenceRequest(t, h, http.MethodPost, "/api/alert-rule-matches/"+id+"/retry", "", 404)
 }

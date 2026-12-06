@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sort"
 	"strconv"
@@ -46,6 +47,11 @@ CREATE TABLE IF NOT EXISTS rule_matches (
  candidate_json TEXT NOT NULL, created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_rule_matches_pending ON rule_matches(completed_at,created_at);
+CREATE TABLE IF NOT EXISTS rule_match_failures (
+ match_id TEXT PRIMARY KEY REFERENCES rule_matches(id) ON DELETE CASCADE,
+ attempts INTEGER NOT NULL, reason TEXT NOT NULL, updated_at INTEGER NOT NULL,
+ next_attempt_at INTEGER NOT NULL, failed_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 func (s *Store) EnsureAlertRuleSchema(ctx context.Context) error {
@@ -148,14 +154,12 @@ type RuleMatchRow struct {
 	OccurredAt       int64  `json:"occurred_at"`
 	CandidateJSON    string `json:"candidate_json"`
 	CreatedAt        int64  `json:"created_at"`
-	CooldownKey      string `json:"-"`
-	CooldownMS       int64  `json:"-"`
 }
 
-// AdvanceRuleRuntime commits state and its durable handoff together. PostgreSQL
-// serializes the key with an advisory transaction lock; SQLite obtains its write
-// lock before reading state. A failed materializer can safely retry the match.
-func (s *Store) AdvanceRuleRuntime(ctx context.Context, key string, expires int64, advance func(string) (string, []RuleMatchRow, error)) error {
+// AdvanceRuleRuntime commits rule state, shared cooldown and the durable match
+// together. PostgreSQL locks both keys before reading them; SQLite obtains its
+// write lock before reading state.
+func (s *Store) AdvanceRuleRuntime(ctx context.Context, key, cooldownKey string, expires int64, advance func(string, int64) (string, *RuleMatchRow, error)) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -164,6 +168,11 @@ func (s *Store) AdvanceRuleRuntime(ctx context.Context, key string, expires int6
 	if s.Driver() == "postgres" {
 		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`, key); err != nil {
 			return err
+		}
+		if cooldownKey != "" {
+			if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`, cooldownKey); err != nil {
+				return err
+			}
 		}
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO rule_runtime_state (state_key,state_json,expires_at) VALUES (?,'',?) ON CONFLICT(state_key) DO NOTHING`, key, expires)
@@ -183,39 +192,39 @@ func (s *Store) AdvanceRuleRuntime(ctx context.Context, key string, expires int6
 	if err = tx.QueryRowContext(ctx, `SELECT state_json FROM rule_runtime_state WHERE state_key=?`, key).Scan(&raw); err != nil {
 		return err
 	}
-	next, matches, err := advance(raw)
+	var lastAlertMS int64
+	if cooldownKey != "" {
+		var lastRaw string
+		err = tx.QueryRowContext(ctx, `SELECT state_json FROM rule_runtime_state WHERE state_key=?`, cooldownKey).Scan(&lastRaw)
+		if err == nil {
+			lastAlertMS, err = strconv.ParseInt(lastRaw, 10, 64)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	next, match, err := advance(raw, lastAlertMS)
 	if err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE rule_runtime_state SET state_json=?,expires_at=? WHERE state_key=?`, next, expires, key); err != nil {
 		return err
 	}
-	for _, m := range matches {
-		if m.CooldownKey != "" && m.CooldownMS > 0 {
-			if _, err = tx.ExecContext(ctx, `INSERT INTO rule_runtime_state (state_key,state_json,expires_at) VALUES (?,'0',?) ON CONFLICT(state_key) DO NOTHING`, m.CooldownKey, expires); err != nil {
-				return err
-			}
-			var lastRaw string
-			lockQuery := `SELECT state_json FROM rule_runtime_state WHERE state_key=?`
-			if s.Driver() == "postgres" {
-				lockQuery += ` FOR UPDATE`
-			}
-			if err = tx.QueryRowContext(ctx, lockQuery, m.CooldownKey).Scan(&lastRaw); err != nil {
-				return err
-			}
-			last, err := strconv.ParseInt(lastRaw, 10, 64)
+	if m := match; m != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO rule_matches (id,rule_id,stream_id,detection_event_id,pts,occurred_at,candidate_json,created_at,completed_at) VALUES (?,?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`, m.ID, m.RuleID, m.StreamID, m.DetectionEventID, m.PTS, m.OccurredAt, m.CandidateJSON, m.CreatedAt)
+		if err != nil {
+			return err
+		}
+		if cooldownKey != "" {
+			inserted, err := res.RowsAffected()
 			if err != nil {
 				return err
 			}
-			if last > 0 && m.OccurredAt-last < m.CooldownMS {
-				continue
+			if inserted > 0 {
+				if _, err = tx.ExecContext(ctx, `INSERT INTO rule_runtime_state (state_key,state_json,expires_at) VALUES (?,?,?) ON CONFLICT(state_key) DO UPDATE SET state_json=excluded.state_json,expires_at=excluded.expires_at`, cooldownKey, strconv.FormatInt(m.OccurredAt, 10), expires); err != nil {
+					return err
+				}
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE rule_runtime_state SET state_json=?,expires_at=? WHERE state_key=?`, strconv.FormatInt(m.OccurredAt, 10), expires, m.CooldownKey); err != nil {
-				return err
-			}
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO rule_matches (id,rule_id,stream_id,detection_event_id,pts,occurred_at,candidate_json,created_at,completed_at) VALUES (?,?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`, m.ID, m.RuleID, m.StreamID, m.DetectionEventID, m.PTS, m.OccurredAt, m.CandidateJSON, m.CreatedAt); err != nil {
-			return err
 		}
 	}
 	return tx.Commit()
@@ -240,16 +249,33 @@ func (s *Store) ListPendingRuleMatches(ctx context.Context, limit int) ([]RuleMa
 	return out, rows.Err()
 }
 func (s *Store) MarkRuleMatchDone(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE rule_matches SET completed_at=? WHERE id=? AND completed_at=0`, time.Now().UnixMilli(), id)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE rule_matches SET completed_at=? WHERE id=? AND completed_at=0`, time.Now().UnixMilli(), id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM rule_match_failures WHERE match_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func (s *Store) PruneRuleRuntime(ctx context.Context, now int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM rule_runtime_state WHERE expires_at<?`, now)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM rule_matches WHERE completed_at>0 AND completed_at<?`, now-7*24*3600*1000)
-	return err
+	tx, err := s.beginLegacyRetention(ctx)
+	if err != nil || tx == nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM rule_matches WHERE completed_at>0 AND completed_at<?`, now-7*24*3600*1000); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func (s *Store) ListRuleObservations(ctx context.Context, stream string, from, to int64, limit int) ([]DetectionEventRow, error) {
 	if limit < 1 || limit > 10000 {

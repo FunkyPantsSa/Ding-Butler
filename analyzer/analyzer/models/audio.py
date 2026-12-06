@@ -15,6 +15,7 @@ from analyzer.models.onnx_provider import create_inference_session
 from analyzer.runtime_log import FailureLog
 
 SR = 16000
+AUDIO_WINDOW_SEC = 1.0
 logger = logging.getLogger("analyzer.audio")
 
 GROUPS: Dict[str, List[str]] = {
@@ -30,7 +31,7 @@ class YamnetOnnx:
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1
-        self.sess = create_inference_session(model_path, so)
+        self.sess = create_inference_session(model_path, so, input_shape=(int(AUDIO_WINDOW_SEC * SR),))
         self.inp = self.sess.get_inputs()[0].name
         self.score_th = confidence_threshold(score_th)
         with open(class_map_path, encoding="utf-8") as f:
@@ -62,7 +63,7 @@ class YamnetOnnx:
 class AudioListener(threading.Thread):
     """Background 16kHz PCM ffmpeg + YAMNet listener; gracefully skips if ffmpeg/model missing."""
 
-    def __init__(self, source: str, model: YamnetOnnx, on_event: Callable[[dict], None], win: float = 1.0, hop: float = 0.5) -> None:
+    def __init__(self, source: str, model: YamnetOnnx, on_event: Callable[[dict], None], win: float = AUDIO_WINDOW_SEC, hop: float = 0.5) -> None:
         super().__init__(daemon=True, name="analyzer-audio")
         self.source = source
         self.model = model

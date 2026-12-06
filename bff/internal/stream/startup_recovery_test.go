@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	commonv1 "github.com/ding-butler/mi-butler/api/gen/go/common/v1"
 	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
 	"github.com/ding-butler/mi-butler/bff/internal/miniredis"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
@@ -20,6 +21,35 @@ import (
 type startupMediaMock struct {
 	mediav1.MediaServiceClient
 	ensure func(context.Context, ...grpc.CallOption) (*mediav1.StreamInfo, error)
+	active string
+}
+
+func (m *startupMediaMock) Health(context.Context, *commonv1.Empty, ...grpc.CallOption) (*commonv1.HealthAck, error) {
+	return &commonv1.HealthAck{Details: map[string]string{"recording_streams": m.active}}, nil
+}
+
+func TestPatrolRestoresMissingRecorderWithFreshAnalyzerLease(t *testing.T) {
+	calls := 0
+	media := &startupMediaMock{ensure: func(context.Context, ...grpc.CallOption) (*mediav1.StreamInfo, error) {
+		calls++
+		return &mediav1.StreamInfo{InternalRtspUrl: "mock://cam1"}, nil
+	}, active: `["cam1"]`}
+	analyzer := &analyzerMock{}
+	m, _, rdb := setupStartupManager(t, media, analyzer)
+	ctx := context.Background()
+	m.BootstrapStreams(ctx)
+	m.checkLeases(ctx)
+	if calls != 1 || analyzer.opened != 1 {
+		t.Fatalf("healthy camera was reopened: media=%d analyzer=%d", calls, analyzer.opened)
+	}
+	media.active = "[]"
+	if err := rdb.Del(ctx, "lock:lease_patrol").Err(); err != nil {
+		t.Fatal(err)
+	}
+	m.checkLeases(ctx)
+	if calls != 2 || analyzer.opened != 1 {
+		t.Fatalf("missing recording was not restored independently: media=%d analyzer=%d", calls, analyzer.opened)
+	}
 }
 
 func (m *startupMediaMock) EnsureStream(ctx context.Context, _ *mediav1.EnsureStreamRequest, opts ...grpc.CallOption) (*mediav1.StreamInfo, error) {

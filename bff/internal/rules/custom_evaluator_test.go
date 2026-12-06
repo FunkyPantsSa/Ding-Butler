@@ -70,7 +70,9 @@ func TestCatVisitEnterDwellExitAndEvidence(t *testing.T) {
 			t.Fatal(c)
 		}
 		if trigger == "zone.exited" {
-			if c.Evidence["observed_duration_ms"] != float64(3500) {
+			if c.Evidence["observed_duration_ms"] != float64(3000) ||
+				c.Evidence["exit_first_wall_ms"] != float64(13500) ||
+				c.Evidence["exit_confirmed_wall_ms"] != float64(14000) {
 				t.Fatal(c.Evidence)
 			}
 			if len(c.Evidence["detection_event_ids"].([]any)) != 4 {
@@ -208,13 +210,73 @@ func TestSharedZoneCooldownAndIndependentTargets(t *testing.T) {
 					}
 				}
 			}
+			for i, inside := range []bool{false, false, true, true} {
+				d := observation(i+3, inside)
+				if err := e.Evaluate(ctx, d, "home", testCalibration()); err != nil {
+					t.Fatal(err)
+				}
+			}
 			matches, err := st.ListPendingRuleMatches(ctx, 20)
 			want := 2
-			if scope == "rule_camera" {
+			switch scope {
+			case "rule_camera":
 				want = 1
+			case "once_per_visit":
+				want = 3
 			}
 			if err != nil || len(matches) != want {
 				t.Fatalf("got %d want %d err=%v", len(matches), want, err)
+			}
+		})
+	}
+}
+
+func TestDwellRetriesAfterSharedCooldownInLiveAndSimulation(t *testing.T) {
+	for _, scope := range []string{"rule_camera", "rule_zone"} {
+		t.Run(scope, func(t *testing.T) {
+			st := ruleTestStore(t)
+			ctx := context.Background()
+			def := catRule("zone.dwell_threshold")
+			def.When.DurationMS = 1000
+			def.Then.Deduplication = scope
+			def.Then.CooldownSeconds = 3
+			if _, err := CreateRule(ctx, st, def, "test"); err != nil {
+				t.Fatal(err)
+			}
+			e := NewCustomEvaluator(st)
+			cal := testCalibration()
+			var observations []DetectionInput
+			for frame := 0; frame <= 12; frame++ {
+				for _, track := range []string{"a", "b"} {
+					d := observation(frame, frame > 0 && (track == "a" || frame > 1))
+					d.TrackID = track
+					d.EventID += track
+					observations = append(observations, d)
+					if err := e.Evaluate(ctx, d, "home", cal); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			matches, err := st.ListPendingRuleMatches(ctx, 10)
+			if err != nil || len(matches) != 2 {
+				t.Fatalf("live matches=%+v, err=%v", matches, err)
+			}
+			simulated := map[string]bool{}
+			for _, step := range Simulate(def, observations, "home", cal) {
+				if step.EventID == "d4b" && step.Reason != "cooldown_active" {
+					t.Fatalf("expected second visit to wait for cooldown, got %+v", step)
+				}
+				if step.Matched {
+					simulated[step.EventID] = true
+				}
+			}
+			if len(simulated) != 2 || !simulated["d3a"] || !simulated["d9b"] {
+				t.Fatalf("simulation matches=%v", simulated)
+			}
+			for _, match := range matches {
+				if !simulated[match.DetectionEventID] {
+					t.Fatalf("live match differed from simulation: %+v", match)
+				}
 			}
 		})
 	}
@@ -303,14 +365,14 @@ func TestAtomicRuntimeRollbackAndPendingSurvivesCleanup(t *testing.T) {
 	st := ruleTestStore(t)
 	ctx := context.Background()
 	failure := errors.New("commit callback failed")
-	if err := st.AdvanceRuleRuntime(ctx, "state", time.Now().UnixMilli()-1, func(raw string) (string, []store.RuleMatchRow, error) { return "advanced", nil, failure }); !errors.Is(err, failure) {
+	if err := st.AdvanceRuleRuntime(ctx, "state", "", time.Now().UnixMilli()-1, func(string, int64) (string, *store.RuleMatchRow, error) { return "advanced", nil, failure }); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if err := st.AdvanceRuleRuntime(ctx, "state", time.Now().UnixMilli()-1, func(raw string) (string, []store.RuleMatchRow, error) {
+	if err := st.AdvanceRuleRuntime(ctx, "state", "", time.Now().UnixMilli()-1, func(raw string, _ int64) (string, *store.RuleMatchRow, error) {
 		if raw != "" {
 			t.Fatal("failed state leaked", raw)
 		}
-		return "advanced", []store.RuleMatchRow{{ID: "match", RuleID: "r", StreamID: "cam1", DetectionEventID: "d", CandidateJSON: "{}", CreatedAt: 1}}, nil
+		return "advanced", &store.RuleMatchRow{ID: "match", RuleID: "r", StreamID: "cam1", DetectionEventID: "d", CandidateJSON: "{}", CreatedAt: 1}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -460,5 +522,55 @@ func TestZoneOutOfOrderSameFrameSessionAndCalibration(t *testing.T) {
 	m, _ := st.ListPendingRuleMatches(ctx, 10)
 	if len(m) != 0 {
 		t.Fatal(m)
+	}
+}
+
+func TestNewWindowCrossesOnceAndRearmsWithoutChangingLegacyRules(t *testing.T) {
+	ctx := context.Background()
+	st := ruleTestStore(t)
+	def := catRule("window.count_reached")
+	def.When.ZoneID = ""
+	def.When.Confirmation = nil
+	def.When.Window = &RuleWindow{WindowMS: 2000, MinHits: 2}
+	def.Then.Deduplication = "rule_camera"
+	created, err := CreateRule(ctx, st, def, "test")
+	if err != nil || created.Definition.When.Window.TriggerMode != "threshold_crossing" || created.Definition.When.Window.CountScope != "target" {
+		t.Fatalf("new window defaults: %+v err=%v", created, err)
+	}
+	legacyJSON, err := json.Marshal(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertAlertRuleRow(ctx, store.AlertRuleRow{ID: "old_window", Name: def.Name, Enabled: true, DefinitionJSON: string(legacyJSON), SchemaVersion: 1, Revision: 1}, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := UpdateRule(ctx, st, "old_window", 1, def, "test")
+	if err != nil || legacy.Definition.When.Window.TriggerMode != "" || legacy.Definition.When.Window.CountScope != "" {
+		t.Fatalf("legacy update changed behavior: %+v err=%v", legacy, err)
+	}
+	observations := []DetectionInput{observation(0, false), observation(1, false), observation(2, false), observation(3, false), observation(10, false), observation(11, false)}
+	observations[1].TrackID = "other"
+	for _, item := range []struct {
+		rule *Rule
+		want map[string]bool
+	}{
+		{created, map[string]bool{"d2": true, "d11": true}},
+		{legacy, map[string]bool{"d1": true, "d2": true, "d3": true, "d11": true}},
+	} {
+		for _, step := range Simulate(item.rule.Definition, observations, "home", nil) {
+			if step.Matched != item.want[step.EventID] {
+				t.Fatalf("rule=%s step=%+v", item.rule.ID, step)
+			}
+		}
+	}
+	e := NewCustomEvaluator(st)
+	for _, d := range observations {
+		if err := e.Evaluate(ctx, d, "home", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	matches, err := st.ListPendingRuleMatches(ctx, 10)
+	if err != nil || len(matches) != 6 {
+		t.Fatalf("live evaluator and simulation differ: %+v err=%v", matches, err)
 	}
 }

@@ -46,6 +46,13 @@ func (c *Consumer) detectionEligible(ctx context.Context, p rawDetectionPayload,
 			}
 		}
 	}
+	off, err := c.st.GetSetting(ctx, "stream:analysis:off:"+p.StreamID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if off == "1" {
+		return false, nil
+	}
 	if c.rdb != nil {
 		// Redis metadata is advisory for this gate: temporary Redis failure must
 		// not disable unrelated stateless detections. Spatial state has its own

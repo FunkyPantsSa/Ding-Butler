@@ -151,21 +151,38 @@ func normalizeEndpoint(endpoint string, secure bool) (string, bool) {
 func (s *S3Storage) Put(relPath string, data []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	return s.PutContext(ctx, relPath, data)
+}
+
+func (s *S3Storage) PutContext(ctx context.Context, relPath string, data []byte) error {
 	_, err := s.client.PutObject(ctx, s.bucket, s.key(relPath), bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{
 		ContentType: contentTypeFor(relPath),
 	})
 	return err
 }
 
+// SignExistingURL verifies the mirror before redirecting a caller away from a
+// usable local copy. Presigning alone does not check that the upload succeeded.
+func (s *S3Storage) SignExistingURL(ctx context.Context, key string, ttlSec int64) (string, int64, bool) {
+	if object, err := s.client.StatObject(ctx, s.bucket, s.key(key), minio.StatObjectOptions{}); err != nil || object.Size <= 0 {
+		return "", 0, false
+	}
+	return s.signURL(ctx, key, ttlSec)
+}
+
 // SignURL presigns a GET URL for archived media, including uploaded recordings.
 // The caller must check its upload ledger before signing a recording path:
 // an older local-only segment may not exist in the object store.
 func (s *S3Storage) SignURL(relPath string, ttlSec int64) (string, int64, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.signURL(ctx, relPath, ttlSec)
+}
+
+func (s *S3Storage) signURL(ctx context.Context, relPath string, ttlSec int64) (string, int64, bool) {
 	if ttlSec <= 0 {
 		ttlSec = 300
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	u, err := s.client.PresignedGetObject(ctx, s.bucket, s.key(relPath), time.Duration(ttlSec)*time.Second, nil)
 	if err != nil {
 		return "", 0, false

@@ -88,10 +88,14 @@ def validate_model(path: Path, model_id: str) -> None:
     """Check the exact interface consumed by YoloOnnx before installing a file."""
     import numpy as np
     import onnxruntime as ort
+    from analyzer.models.onnx_provider import create_inference_session, intel_gpu_enabled
 
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
-    session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+    if intel_gpu_enabled():
+        session = create_inference_session(str(path), options)
+    else:
+        session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
     inputs, outputs = session.get_inputs(), session.get_outputs()
     channels = 84 if model_id == "person_pet" else 56
     if (len(inputs) != 1 or inputs[0].type != "tensor(float)"
@@ -115,20 +119,26 @@ class ModelManager:
         self.work: queue.Queue = queue.Queue()
         self.stopping = threading.Event()
         self.worker: threading.Thread | None = None
+        from analyzer.models.onnx_provider import intel_gpu_enabled
+
+        self.gpu_enabled = intel_gpu_enabled()
         try:
             import onnxruntime as ort
-            self.providers = ort.get_available_providers()
+            self.providers = ["OpenVINO GPU"] if self.gpu_enabled else ort.get_available_providers()
         except ImportError:
             self.providers = []
 
+    def default_profile(self) -> str:
+        return "fp32" if self.gpu_enabled else recommended_profile(self.system)
+
     def resolve_profile(self, profile: str) -> str:
         if profile == "auto":
-            return recommended_profile(self.system)
+            return self.default_profile()
         if not isinstance(profile, str) or profile not in {item["id"] for item in PROFILES}:
             raise ValueError("未知系统预设，请选择 auto、macos、linux、windows 或 fp32")
         return profile
 
-    def _paths(self, model_id: str) -> list[Path]:
+    def model_paths(self, model_id: str) -> list[Path]:
         overrides = {"stgcn": "FALL_GCN_MODEL", "fire_smoke": "FIRE_MODEL", "audio": "AUDIO_MODEL"}
         env = overrides.get(model_id)
         primary = Path(os.environ[env]) if env and os.environ.get(env) else self.root / MODEL_INFO[model_id][2]
@@ -138,7 +148,7 @@ class ModelManager:
         return [primary]
 
     def _installed(self, model_id: str) -> tuple[bool, int, str]:
-        paths = self._paths(model_id)
+        paths = self.model_paths(model_id)
         try:
             stats = [p.stat() for p in paths]
             installed = all(p.is_file() and st.st_size > 0 for p, st in zip(paths, stats))
@@ -180,7 +190,7 @@ class ModelManager:
             jobs = [dict(job) for job in self.jobs.values()]
         return {
             "environment": {"system": self.system, "architecture": self.machine,
-                            "providers": self.providers, "recommended_profile": recommended_profile(self.system),
+                            "providers": self.providers, "recommended_profile": self.default_profile(),
                             "model_dir": str(self.root)},
             "selected_profile": selected, "profiles": list(PROFILES), "models": models, "jobs": jobs,
         }

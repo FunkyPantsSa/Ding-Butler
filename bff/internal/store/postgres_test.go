@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -112,11 +113,14 @@ func TestPostgresBusinessFlow(t *testing.T) {
 	if rep, err := report.NewGenerator(s, nil).Generate(ctx, time.Now().Format("2006-01-02")); err != nil || rep.TotalEvents != 1 {
 		t.Fatalf("report: %+v %v", rep, err)
 	}
-	if counts, err := s.ClearEventsData(ctx); err != nil || counts["business_events"] != 1 || counts["media_refs"] != 2 {
-		t.Fatalf("clear: %+v %v", counts, err)
+	if counts, err := s.ClearEventsData(ctx); !errors.Is(err, store.ErrEventClearDeprecated) || counts != nil {
+		t.Fatalf("deprecated clear: counts=%v err=%v", counts, err)
+	}
+	if event, err := s.GetBusinessEvent(ctx, "be"); err != nil || event.ClipURL == "" || event.SnapshotURL == "" {
+		t.Fatalf("deprecated clear changed the event or its media: event=%+v err=%v", event, err)
 	}
 	if _, err := s.GetStream(ctx, "cam1"); err != nil {
-		t.Fatalf("clear removed configuration: %v", err)
+		t.Fatalf("deprecated clear changed configuration: %v", err)
 	}
 }
 

@@ -1,131 +1,148 @@
 <template>
   <div class="card playback-page">
-    <div class="top-bar">
-      <div>
-        <h2 style="margin:0">录像回放</h2>
-        <p class="muted playback-caption">选择摄像头与时间范围，查看录像和事件。</p>
-      </div>
+    <header class="top-bar">
+      <h2>录像回放</h2>
       <label class="playback-setting"><input v-model="autoStart" type="checkbox" /> 自动开始播放</label>
-    </div>
-    <div :class="['playback-filters', { 'show-custom-range': showCustomRange }]" aria-label="回放筛选">
+    </header>
+    <div class="playback-filters" aria-label="回放筛选">
       <label class="filter-field">
         <span>摄像头</span>
-        <select v-model="streamId" class="select" aria-label="摄像头" @change="load()">
+        <select v-model="streamId" class="select" aria-label="摄像头" :disabled="exporting" @change="load()">
           <option v-for="s in store.streams" :key="s.id" :value="s.id">{{ s.name }}</option>
         </select>
       </label>
-      <TimeRangePreset label="回放快捷时间范围" @select-range="applyPlaybackTimeRange" />
-      <label class="filter-field custom-time-field" id="playback-from-field">
-        <span>开始时间</span>
-        <input type="datetime-local" step="1" v-model="fromTime" class="select" aria-label="开始时间" @change="load()" />
-      </label>
-      <label class="filter-field custom-time-field" id="playback-to-field">
-        <span>结束时间</span>
-        <input type="datetime-local" step="1" v-model="toTime" class="select" aria-label="结束时间" @change="load()" />
-      </label>
+      <TimeRangePreset label="回放时间" @select-range="applyPlaybackTimeRange" />
       <div class="filter-actions">
-        <button type="button" class="btn custom-range-toggle" :aria-expanded="showCustomRange" aria-controls="playback-from-field playback-to-field" @click="showCustomRange = !showCustomRange">{{ showCustomRange ? '收起时间' : '自定义时间' }}</button>
-        <button class="btn" :disabled="loading" @click="load()">{{ loading ? '正在加载…' : '刷新录像' }}</button>
+        <button type="button" class="btn" :aria-expanded="showCustomRange" aria-controls="playback-custom-range" @click="showCustomRange = !showCustomRange">自定义时间</button>
+        <button type="button" class="btn" :disabled="loading" @click="load()">{{ loading ? '加载中…' : '刷新' }}</button>
+      </div>
+      <div v-show="showCustomRange" id="playback-custom-range" class="custom-range">
+        <label class="filter-field">开始时间
+          <input v-model="fromTime" type="datetime-local" step="1" class="select" aria-label="开始时间" @change="load()" />
+        </label>
+        <label class="filter-field">结束时间
+          <input v-model="toTime" type="datetime-local" step="1" class="select" aria-label="结束时间" @change="load()" />
+        </label>
       </div>
     </div>
-    <p v-if="Number.isFinite(timelineRange.start) && Number.isFinite(timelineRange.end)" class="playback-range muted">回放范围：{{ formatDateTime(timelineRange.start) }} — {{ formatDateTime(timelineRange.end) }}</p>
-    <div v-if="loadError" class="notice" role="alert">{{ loadError }}</div>
-    <div v-if="allMjpeg" class="notice muted">当前时间范围仅有图片记录，可点击「顺序查看」浏览。</div>
+    <p v-if="loadError" class="notice error" role="alert">{{ loadError }}</p>
 
-    <section class="playback-workspace" :style="{ '--playback-aspect': mediaAspect }" aria-label="录像播放器与时间轴">
-      <div class="preview-box">
-        <template v-if="activeSeg">
-          <MediaPreview
-            ref="preview"
-            :src="activeSeg.media_url"
-            :is-clip="!isImage(activeSeg)"
-            :mime-type="activeSeg.mime_type"
-            :start-at="startAt"
-            :play-request="playRequest"
-            :auto-start="playerAutoStart"
-            seamless
-            :next-src="nextVideoURL"
-            :detection-stream-id="!isImage(activeSeg) ? activeSeg.stream_id : undefined"
-            :start-wall-ms="activeSeg.codec === 'event-clip' ? selectedEvent?.clip_start_wall_ms : activeSeg.start_wall_ms"
-            :end-wall-ms="activeSeg.codec === 'event-clip' ? selectedEvent?.clip_end_wall_ms : activeSeg.end_wall_ms"
-            @ended="onVideoEnded"
-            @dimensionschange="mediaAspect = $event.width / $event.height"
-            @timeupdate="onTimeUpdate"
-            @error="onPlaybackError"
-          >
-            <div v-if="isImage(activeSeg) && selectedEvent?.id === activeSeg.segment_id && selectedEvent.bbox" class="snapshot-box" :class="selectedEvent.bbox_type === 'PET' ? 'snapshot-pet' : 'snapshot-person'" :style="snapshotBoxStyle(selectedEvent)">
-              <span>{{ selectedEvent.bbox_type === 'PET' ? '宠物' : '人员' }}</span>
-            </div>
-          </MediaPreview>
-        </template>
-        <div v-else class="empty muted">{{ loading ? '正在加载录像…' : '此时间范围内没有录像，可调整时间或选择事件查看已保存的片段。' }}</div>
+    <section class="playback-workspace" aria-label="录像播放器与时间轴">
+      <div class="playback-main">
+        <div class="player">
+          <div class="preview-box">
+            <template v-if="activeSeg">
+              <MediaPreview
+                ref="preview"
+                :src="activeSeg.media_url"
+                :is-clip="!isImage(activeSeg)"
+                :mime-type="activeSeg.mime_type"
+                :start-at="startAt"
+                :play-request="playRequest"
+                :auto-start="playerAutoStart"
+                seamless
+                :next-src="nextVideoURL"
+                :detection-stream-id="!isImage(activeSeg) ? activeSeg.stream_id : undefined"
+                :start-wall-ms="activeSeg.codec === 'event-clip' ? selectedEvent?.clip_start_wall_ms : activeSeg.start_wall_ms"
+                :end-wall-ms="activeSeg.codec === 'event-clip' ? selectedEvent?.clip_end_wall_ms : activeSeg.end_wall_ms"
+                @ended="onVideoEnded"
+                @timeupdate="onTimeUpdate"
+                @error="onPlaybackError"
+              >
+                <div v-if="isImage(activeSeg) && selectedEvent?.id === activeSeg.segment_id && selectedEvent.bbox" class="snapshot-box" :class="selectedEvent.bbox_type === 'PET' ? 'snapshot-pet' : 'snapshot-person'" :style="snapshotBoxStyle(selectedEvent)">
+                  <span>{{ selectedEvent.bbox_type === 'PET' ? '宠物' : '人员' }}</span>
+                </div>
+              </MediaPreview>
+            </template>
+            <div v-else class="empty-player muted">{{ loading ? '正在加载录像…' : selectedEvent ? '该告警暂无可播放的录像' : '所选时段暂无录像' }}</div>
+          </div>
+          <div v-if="activeSeg || playbackMsg" class="player-status">
+            <time v-if="activeSeg" class="muted">{{ formatDateTime(playheadMS || activeSeg.start_wall_ms) }}</time>
+            <span v-if="activeSeg?.codec === 'event-clip' && !Number.isFinite(selectedEvent?.clip_start_wall_ms)" class="muted">已播放 {{ Math.floor(clipElapsed) }} 秒</span>
+            <span v-if="playbackMsg" class="muted" role="status">{{ playbackMsg }}</span>
+            <button v-if="hasMjpeg && activeSeg && isImage(activeSeg) && !selectedEvent" type="button" class="btn compact-btn" @click="toggleSlideshow">{{ slideshow ? '暂停查看' : '顺序查看' }}</button>
+          </div>
+        </div>
+        <aside class="alert-panel" aria-labelledby="playback-alert-title">
+          <header class="alert-header"><h3 id="playback-alert-title">关联告警</h3><span class="alert-count">{{ streamEvents.length }}{{ alertsHasMore ? '+' : '' }}</span></header>
+          <div ref="alertList" class="alert-list">
+            <button
+              v-for="event in alertsNewestFirst"
+              :key="event.id"
+              type="button"
+              class="alert-row"
+              :aria-pressed="selectedEvent?.id === event.id"
+              :disabled="loading"
+              :title="event.summary || event.event_type"
+              @click="playAlert(event)"
+            >
+              <span class="alert-dot" :class="`severity-${event.severity}`" aria-hidden="true" />
+              <span class="alert-name">{{ event.rule_name || event.event_type }}</span>
+              <time>{{ formatAlertTime(event.occurred_at) }}</time>
+              <span class="alert-play" aria-hidden="true">›</span>
+            </button>
+            <button v-if="alertsHasMore && !alertsLoading && !alertsError" type="button" class="btn compact-btn more-alerts" @click="loadOlderAlerts">加载更早告警</button>
+            <p v-if="alertsLoading" class="alert-empty muted" role="status">正在加载告警…</p>
+            <p v-else-if="alertsError" class="alert-empty error" role="alert">{{ alertsError }}</p>
+            <p v-else-if="!streamEvents.length" class="alert-empty muted">所选时段暂无告警</p>
+          </div>
+          <div v-if="selectedEvent && (selectedEventRecorded || selectedEvent.clip_url)" class="alert-actions">
+            <button v-if="selectedEventRecorded" type="button" class="btn compact-btn" @click="playAlert(selectedEvent, 25)">回看前 25 秒</button>
+            <button v-if="selectedEvent.clip_url" type="button" class="btn compact-btn" @click="playAlert(selectedEvent, 0, true)">播放事件片段</button>
+          </div>
+        </aside>
       </div>
+
       <PlaybackTimeline
-        v-if="streamEvents.length || timelineSegments.length"
         :key="streamId"
         :events="chronologicalEvents"
         :segments="timelineSegments"
         :playhead-ms="playheadMS"
         :selected-event-id="selectedEvent?.id"
+        :loading="loading"
         :range-start="timelineDisplayRange.start"
         :range-end="timelineDisplayRange.end"
-        @select-event="jumpToEvent"
-        @seek="seekFromTimeline"
+        :selecting-range="pickingExportRange"
+        :export-start="exportMarkerStart"
+        :export-end="exportMarkerEnd"
+        @select-event="playAlert"
+        @seek="onTimelineSeek"
       />
-      <template v-if="activeSeg">
-        <div class="preview-controls">
-          <button class="btn" :disabled="activeIndex <= 0" @click="moveSegment(-1)">较早录像</button>
-          <button class="btn" :disabled="activeIndex < 0 || activeIndex >= chrono.length - 1" @click="moveSegment(1)">较新录像</button>
-          <label class="continuous-toggle"><input v-model="continuous" type="checkbox" /> 自动连续播放</label>
-          <button v-if="hasMjpeg" class="btn" @click="toggleSlideshow">{{ slideshow ? '暂停查看' : '顺序查看' }}</button>
-        </div>
-        <div v-if="selectedEvent" class="preview-controls event-controls">
-          <span>{{ selectedEvent.event_type }} · {{ formatTime(selectedEvent.occurred_at) }}</span>
-          <button v-if="selectedEventRecorded" class="btn" @click="jumpToEvent(selectedEvent, 0)">跳到事件时刻</button>
-          <button v-if="selectedEventRecorded" class="btn" @click="jumpToEvent(selectedEvent, 25)">查看前 25 秒</button>
-          <button v-if="selectedEvent.clip_url" class="btn" @click="playEventClip(selectedEvent)">播放完整事件片段</button>
-        </div>
-        <div v-if="playbackMsg" class="notice muted" role="status">{{ playbackMsg }}</div>
-        <div class="muted recording-time">
-          <template v-if="activeSeg.codec === 'event-clip'">事件片段 · 已播放 {{ clipElapsed.toFixed(1) }} 秒</template>
-          <template v-else>当前录像 · {{ formatDateTime(playheadMS || activeSeg.start_wall_ms) }}</template>
-        </div>
-      </template>
-    </section>
 
-    <section class="export-panel" aria-label="拼接录像并下载">
-      <strong>拼接录像</strong>
-      <p class="muted">将已保留录像合并为独立 MP4 保存到 RustFS / S3。需要已配置对象存储和 ffmpeg；所选区间必须有完整录像覆盖，中断不能超过 1 秒，最长 24 小时。</p>
-      <p class="muted">摄像头：{{ exportStreamName }}。在下方单独设置拼接时间，时间按本机时区显示。</p>
-      <form @submit.prevent="exportCurrentRange">
-        <div class="export-fields">
-          <label class="export-field">拼接开始时间
-            <input v-model="exportFromTime" type="datetime-local" step="1" class="select" aria-label="拼接开始时间" aria-describedby="export-range-hint" :aria-invalid="Boolean(exportRangeError)" :disabled="exporting" required />
-          </label>
-          <label class="export-field">拼接结束时间
-            <input v-model="exportToTime" type="datetime-local" step="1" class="select" aria-label="拼接结束时间" aria-describedby="export-range-hint" :aria-invalid="Boolean(exportRangeError)" :disabled="exporting" required />
-          </label>
-          <TimeRangePreset class="export-field" label="拼接快捷时间范围" :disabled="exporting" @select-range="applyExportTimeRange" />
-          <button type="submit" class="btn" :disabled="!validExportRange || exporting">{{ exporting ? '正在拼接并上传…' : '拼接并保存到 RustFS' }}</button>
+      <section class="export-panel" aria-label="拼接录像并下载">
+        <div class="export-bar">
+          <label v-if="activeSeg && !isImage(activeSeg)" class="playback-setting"><input v-model="continuous" type="checkbox" /> 连续播放</label>
+          <button type="button" class="btn export-toggle" :aria-expanded="showExport" aria-controls="recording-export-form" :disabled="!showExport && (loading || !streamId)" @click="toggleExport">
+            {{ showExport ? '收起拼接' : exporting ? '生成中…' : recordingExport ? '查看拼接结果' : '拼接录像' }}
+          </button>
         </div>
-        <div class="export-shortcuts">
-          <button type="button" class="btn" :disabled="exporting || !fromTime || !toTime" @click="usePlaybackRange()">使用回放筛选时间</button>
-          <button type="button" class="btn" :disabled="exporting || !canUseCurrentSegment" @click="useCurrentSegmentRange">使用当前录像段</button>
-          <span v-if="validExportRange" class="muted">所选时长 {{ exportDuration }}</span>
-        </div>
-      </form>
-      <p class="muted">快捷范围和按钮只填入时间；“回放筛选时间”来自页面顶部的开始、结束时间。</p>
-      <p v-if="exportRangeMessage" class="export-range-message" role="status" aria-live="polite">{{ exportRangeMessage }}</p>
-      <p id="export-range-hint" class="muted">{{ exportRangeError || '若提示录像不完整，请缩小范围，或使用当前录像段的时间。' }}</p>
-      <p v-if="exportError" class="notice export-error" role="alert">{{ exportError }}</p>
-      <div v-if="recordingExport" class="export-result" role="status">
-        <span>{{ recordingExport.filename }} · {{ formatBytes(recordingExport.size_bytes) }} · {{ formatDateTime(recordingExport.start_wall_ms) }} – {{ formatDateTime(recordingExport.end_wall_ms) }}</span>
-        <a class="btn" :href="recordingExport.download_url" target="_blank" rel="noopener noreferrer" :download="recordingExport.filename">下载拼接视频</a>
-        <span class="muted">下载链接有效至 {{ formatDateTime(recordingExport.expires_at) }}；视频已单独保存在 RustFS / S3。</span>
-      </div>
+        <form v-show="showExport" id="recording-export-form" ref="exportForm" class="export-form" @submit.prevent="exportCurrentRange">
+          <div class="export-form-heading">
+            <h3>拼接为 MP4</h3>
+            <button v-if="exportableSegments.length" type="button" class="btn compact-btn" :aria-pressed="pickingExportRange" :disabled="exporting" @click="toggleExportPicking">{{ pickingExportRange ? '取消选取' : '在时间轴选取' }}</button>
+          </div>
+          <p v-if="pickingExportRange || exportPickMessage" class="range-guide" role="status">{{ exportPickMessage || (pickedExportStart === null ? '在时间轴点击起点' : '再点击终点') }}</p>
+          <div class="export-fields">
+            <label class="filter-field">开始时间
+              <input v-model="exportFromTime" type="datetime-local" step="1" class="select" aria-label="拼接开始时间" :aria-invalid="Boolean(exportValidationMessage)" :disabled="exporting" required @input="cancelExportPicking" />
+            </label>
+            <label class="filter-field">结束时间
+              <input v-model="exportToTime" type="datetime-local" step="1" class="select" aria-label="拼接结束时间" :aria-invalid="Boolean(exportValidationMessage)" :disabled="exporting" required @input="cancelExportPicking" />
+            </label>
+            <button type="submit" class="btn btn-primary" :disabled="!validExportRange || exporting || pickingExportRange">{{ exporting ? '正在生成 MP4…' : '生成 MP4' }}</button>
+          </div>
+          <p v-if="exportValidationMessage" class="notice error" role="status">{{ exportValidationMessage }}</p>
+          <p v-else-if="validExportRange" class="export-duration muted">时长 {{ exportDuration }}</p>
+          <p v-else-if="!pickingExportRange" class="export-duration muted">填写有连续录像的起止时间。</p>
+          <p v-if="exportError" class="notice error" role="alert">{{ exportError }}</p>
+          <div v-if="recordingExport" class="export-result" role="status">
+            <div><strong>已保存到对象存储</strong><small class="muted">{{ recordingExport.filename }} · {{ formatBytes(recordingExport.size_bytes) }}</small></div>
+            <a class="btn btn-primary" :href="recordingExport.download_url" target="_blank" rel="noopener noreferrer" :download="recordingExport.filename">下载 MP4</a>
+            <span class="muted export-expiry">链接有效至 {{ formatDateTime(recordingExport.expires_at) }}</span>
+          </div>
+        </form>
+      </section>
     </section>
-
-    <RecordingManagementPanel :stream-id="streamId" :show-playback-link="false" @changed="load" />
   </div>
 </template>
 
@@ -135,7 +152,6 @@ import { useRoute } from 'vue-router'
 import { api, type BusinessEvent, type RecordingExport, type RecordingSegment } from '../api/client'
 import MediaPreview from '../components/MediaPreview.vue'
 import PlaybackTimeline from '../components/PlaybackTimeline.vue'
-import RecordingManagementPanel from '../components/RecordingManagementPanel.vue'
 import TimeRangePreset from '../components/TimeRangePreset.vue'
 import { useButlerStore } from '../stores/butler'
 
@@ -153,7 +169,6 @@ const AUTO_START_KEY = 'ding-butler.playback.auto-start'
 const activeSeg = ref<RecordingSegment | null>(null)
 const selectedEvent = ref<BusinessEvent | null>(null)
 const preview = ref<InstanceType<typeof MediaPreview> | null>(null)
-const mediaAspect = ref(16 / 9)
 const slideshow = ref(false)
 const continuous = ref(true)
 const autoStart = ref(readAutoStartPreference())
@@ -164,31 +179,47 @@ const exportError = ref('')
 const exporting = ref(false)
 const exportFromTime = ref('')
 const exportToTime = ref('')
-const exportRangeMessage = ref('')
-const exportStreamName = computed(() => store.streams?.find((stream) => stream.id === streamId.value)?.name || streamId.value || '未选择')
+const showExport = ref(false)
+const exportForm = ref<HTMLFormElement | null>(null)
+const pickingExportRange = ref(false)
+const pickedExportStart = ref<number | null>(null)
+const exportPickMessage = ref('')
+const loadedRecordingRange = ref<{ streamId: string; start: number; end: number } | null>(null)
+const exportStartMS = computed(() => new Date(exportFromTime.value).getTime())
+const exportEndMS = computed(() => new Date(exportToTime.value).getTime())
+const exportMarkerStart = computed(() => showExport.value ? (pickingExportRange.value ? pickedExportStart.value ?? undefined : exportStartMS.value) : undefined)
+const exportMarkerEnd = computed(() => showExport.value && !pickingExportRange.value ? exportEndMS.value : undefined)
 const exportRangeError = computed(() => {
   if (!streamId.value) return '请先选择摄像头。'
   if (!exportFromTime.value || !exportToTime.value) return '请填写拼接开始时间和结束时间。'
-  const start = new Date(exportFromTime.value).getTime()
-  const end = new Date(exportToTime.value).getTime()
+  const start = exportStartMS.value
+  const end = exportEndMS.value
   if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0) return '请填写有效的拼接起止时间。'
   if (end <= start) return '拼接结束时间须晚于开始时间。'
   if (end - start > 24 * 60 * 60 * 1000) return '拼接时间范围不能超过 24 小时。'
   if (end > Date.now()) return '拼接结束时间不能晚于当前时间。'
+  const loaded = loadedRecordingRange.value
+  if (loaded?.streamId === streamId.value && start >= loaded.start && end <= loaded.end
+    && !exportableRanges.value.some(range => range.start <= start && range.end >= end)) {
+    return '所选时段缺少连续录像，请缩小范围。'
+  }
   return ''
 })
 const validExportRange = computed(() => !exportRangeError.value)
+const exportValidationMessage = computed(() => exportFromTime.value && exportToTime.value && !pickingExportRange.value ? exportRangeError.value : '')
+const alertList = ref<HTMLDivElement | null>(null)
+const alertsNewestFirst = computed(() => [...chronologicalEvents.value].reverse())
+const alertsHasMore = ref(false)
+const alertsLoading = ref(false)
+const alertsError = ref('')
+let alertPage = 0
+let alertParams: Record<string, string> = {}
+let alertController: AbortController | undefined
 const exportDuration = computed(() => {
-  const seconds = (new Date(exportToTime.value).getTime() - new Date(exportFromTime.value).getTime()) / 1000
+  const seconds = (exportEndMS.value - exportStartMS.value) / 1000
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor(seconds % 3600 / 60)
   return [hours ? `${hours} 小时` : '', minutes ? `${minutes} 分` : '', seconds % 60 ? `${seconds % 60} 秒` : ''].filter(Boolean).join(' ')
-})
-const canUseCurrentSegment = computed(() => {
-  const seg = activeSeg.value
-  return Boolean(seg && seg.stream_id === streamId.value && !isImage(seg) && seg.codec !== 'event-clip'
-    && Number.isFinite(seg.start_wall_ms) && Number.isFinite(seg.end_wall_ms) && seg.start_wall_ms > 0
-    && Math.ceil(seg.start_wall_ms / 1000) < Math.floor(seg.end_wall_ms / 1000))
 })
 const loading = ref(false)
 const loadError = ref('')
@@ -215,16 +246,37 @@ watch([streamId, exportFromTime, exportToTime], () => {
   exportSequence++
   recordingExport.value = null
   exportError.value = ''
-  exportRangeMessage.value = ''
-  exporting.value = false
 }, { flush: 'sync' })
-watch([fromTime, toTime], () => { exportRangeMessage.value = '' }, { flush: 'sync' })
+watch(streamId, () => {
+  exportFromTime.value = ''
+  exportToTime.value = ''
+  cancelExportPicking()
+}, { flush: 'sync' })
+watch(() => selectedEvent.value?.id, async (id) => {
+  if (!id) return
+  await nextTick()
+  const list = alertList.value
+  const row = list?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+  if (!list || !row) return
+  const offset = row.getBoundingClientRect().top - list.getBoundingClientRect().top
+  if (offset < 0 || offset + row.offsetHeight > list.clientHeight) list.scrollTop += offset
+})
 
 function isImage(seg: RecordingSegment) { return seg.codec === 'mjpeg-mock' || Boolean(seg.mime_type?.startsWith('image/')) }
 const hasMjpeg = computed(() => segments.value.some(isImage))
-const allMjpeg = computed(() => segments.value.length > 0 && segments.value.every(isImage))
 
 const chrono = computed(() => [...segments.value].sort((a, b) => a.start_wall_ms - b.start_wall_ms))
+const exportableSegments = computed(() => chrono.value.filter(seg => seg.stream_id === streamId.value && !isImage(seg) && seg.codec !== 'event-clip'
+  && Number.isFinite(seg.start_wall_ms) && Number.isFinite(seg.end_wall_ms) && seg.end_wall_ms > seg.start_wall_ms))
+const exportableRanges = computed(() => {
+  const ranges: { start: number; end: number }[] = []
+  for (const seg of exportableSegments.value) {
+    const last = ranges[ranges.length - 1]
+    if (last && seg.start_wall_ms <= last.end + 1000) last.end = Math.max(last.end, seg.end_wall_ms)
+    else ranges.push({ start: seg.start_wall_ms, end: seg.end_wall_ms })
+  }
+  return ranges
+})
 const activeClip = computed(() => {
   const seg = activeSeg.value
   return seg?.codec === 'event-clip' && Number.isFinite(seg.start_wall_ms) && Number.isFinite(seg.end_wall_ms) && seg.end_wall_ms > seg.start_wall_ms ? seg : null
@@ -245,7 +297,11 @@ const nextVideoURL = computed(() => {
   return next && !isImage(next) ? next.media_url : undefined
 })
 
-function formatTime(ms: number) { return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false }) }
+function formatAlertTime(ms: number) {
+  const date = new Date(ms)
+  const time = date.toLocaleTimeString('zh-CN', { hour12: false })
+  return date.toDateString() === new Date(timelineRange.value.end).toDateString() ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`
+}
 function formatDateTime(ms: number) { return new Date(ms).toLocaleString('zh-CN', { hour12: false }) }
 function formatBytes(bytes: number) {
   if (!Number.isFinite(bytes) || bytes < 0) return '—'
@@ -263,10 +319,6 @@ function applyPlaybackTimeRange(range: { from: string; to: string }) {
   fromTime.value = range.from
   toTime.value = range.to
   void load()
-}
-function applyExportTimeRange(range: { from: string; to: string }) {
-  exportFromTime.value = range.from
-  exportToTime.value = range.to
 }
 function snapshotBoxStyle(event: BusinessEvent) {
   const box = event.bbox!
@@ -311,6 +363,7 @@ function moveSegment(direction: number) {
   const next = chrono.value[activeIndex.value + direction]
   if (!next) return
   const gap = activeSeg.value && direction > 0 ? next.start_wall_ms - activeSeg.value.end_wall_ms : 0
+  selectedEvent.value = null
   playbackMsg.value = gap > 500 ? `已跳过 ${(gap / 1000).toFixed(1)} 秒无录像时段` : ''
   selectSeg(next)
 }
@@ -358,84 +411,176 @@ async function onPlaybackError() {
   }
 }
 
-function usePlaybackRange(showMessage = true) {
-  const unchanged = exportFromTime.value === fromTime.value && exportToTime.value === toTime.value
-  exportFromTime.value = fromTime.value
-  exportToTime.value = toTime.value
-  if (showMessage) {
-    exportError.value = ''
-    exportRangeMessage.value = `${unchanged ? '当前拼接时间已与回放筛选一致' : '已填入回放筛选时间'}：${formatDateTime(new Date(exportFromTime.value).getTime())} – ${formatDateTime(new Date(exportToTime.value).getTime())}。确认后点击「拼接并保存到 RustFS」开始拼接。`
-  }
+function seedExportRange() {
+  const ranges = exportableRanges.value
+  const range = ranges.find(item => item.start <= playheadMS.value && item.end >= playheadMS.value) || ranges[ranges.length - 1]
+  if (!range) return
+  const min = Number.isFinite(timelineRange.value.start) ? timelineRange.value.start : range.start
+  const max = Number.isFinite(timelineRange.value.end) ? timelineRange.value.end : Date.now()
+  const end = Math.floor(Math.min(range.end, max, Date.now()) / 1000) * 1000
+  const start = Math.ceil(Math.max(range.start, min, end - 86_400_000) / 1000) * 1000
+  if (end > start) setExportTimes(start, end)
 }
 
-function useCurrentSegmentRange() {
-  const seg = activeSeg.value
-  if (!seg || !canUseCurrentSegment.value) return
-  // Keep second-precision inputs inside the segment's actual coverage.
-  exportFromTime.value = toLocalInput(new Date(Math.ceil(seg.start_wall_ms / 1000) * 1000))
-  exportToTime.value = toLocalInput(new Date(Math.floor(seg.end_wall_ms / 1000) * 1000))
-  exportError.value = ''
-  exportRangeMessage.value = `已填入当前录像段时间：${formatDateTime(new Date(exportFromTime.value).getTime())} – ${formatDateTime(new Date(exportToTime.value).getTime())}。确认后点击「拼接并保存到 RustFS」开始拼接。`
+function setExportTimes(start: number, end: number) {
+  exportFromTime.value = toLocalInput(new Date(start))
+  exportToTime.value = toLocalInput(new Date(end))
+}
+
+async function toggleExport() {
+  showExport.value = !showExport.value
+  if (!showExport.value) {
+    cancelExportPicking()
+    return
+  }
+  if (!exporting.value && !exportFromTime.value && !exportToTime.value) seedExportRange()
+  await nextTick()
+  if (showExport.value) exportForm.value?.scrollIntoView({ block: 'nearest' })
+}
+
+function cancelExportPicking() {
+  pickingExportRange.value = false
+  pickedExportStart.value = null
+  exportPickMessage.value = ''
+}
+
+function toggleExportPicking() {
+  if (exporting.value || loading.value) return
+  if (pickingExportRange.value) {
+    cancelExportPicking()
+    return
+  }
+  preview.value?.pause()
+  stopSlideshow()
+  exportPickMessage.value = ''
+  pickingExportRange.value = true
+}
+
+function onTimelineSeek(time: number) {
+  if (!pickingExportRange.value) {
+    seekFromTimeline(time)
+    return
+  }
+  if (!exportableSegments.value.some(seg => seg.start_wall_ms <= time && time <= seg.end_wall_ms)) {
+    exportPickMessage.value = '请在绿色录像条上选取。'
+    return
+  }
+  exportPickMessage.value = ''
+  const first = pickedExportStart.value
+  if (first === null) {
+    pickedExportStart.value = time
+    return
+  }
+  const start = Math.ceil(Math.min(first, time) / 1000) * 1000
+  const end = Math.floor(Math.max(first, time) / 1000) * 1000
+  if (end <= start) {
+    exportPickMessage.value = '请选择相距至少一秒的起止时间。'
+    return
+  }
+  setExportTimes(start, end)
+  cancelExportPicking()
 }
 
 async function exportCurrentRange() {
-  if (!validExportRange.value || exporting.value) return
+  if (!validExportRange.value || exporting.value || pickingExportRange.value) return
   const sequence = ++exportSequence
   const body = {
     stream_id: streamId.value,
-    start_wall_ms: new Date(exportFromTime.value).getTime(),
-    end_wall_ms: new Date(exportToTime.value).getTime(),
+    start_wall_ms: exportStartMS.value,
+    end_wall_ms: exportEndMS.value,
   }
   exporting.value = true
   exportError.value = ''
-  exportRangeMessage.value = ''
   recordingExport.value = null
   try {
     const result = await api.exportRecordings(body)
     if (!result?.download_url || !result.filename || !Number.isSafeInteger(result.expires_at) || !Number.isSafeInteger(result.size_bytes)) throw new Error('服务返回的拼接结果不完整')
     if (sequence === exportSequence) recordingExport.value = result
   } catch (error: any) {
-    if (sequence === exportSequence) exportError.value = error?.message || '录像拼接失败，请检查对象存储、ffmpeg 和所选区间的录像覆盖。'
+    if (sequence === exportSequence) exportError.value = error?.message || '生成 MP4 失败，请重试。'
   } finally {
-    if (sequence === exportSequence) exporting.value = false
+    // A selection edit invalidates the result, not the server-side POST. Keep
+    // the lock until this request settles so it cannot be duplicated.
+    exporting.value = false
   }
+}
+
+async function loadOlderAlerts() {
+  if (alertsLoading.value || !alertsHasMore.value || !alertController) return
+  await loadAlertPage(loadSequence, alertPage + 1, alertController.signal)
+}
+
+async function loadAlertPage(sequence: number, page: number, signal: AbortSignal) {
+  alertsLoading.value = true
+  alertsError.value = ''
+  const params = alertParams
+  try {
+    const result = await api.getEvents({ ...params, page: String(page), page_size: '100' }, signal)
+    if (sequence !== loadSequence) return
+    mergeAlertPage(result.events || [])
+    alertPage = page
+    alertsHasMore.value = Boolean(result.has_more)
+  } catch {
+    if (sequence === loadSequence) alertsError.value = '告警加载失败，请刷新重试。'
+  } finally {
+    if (sequence === loadSequence) alertsLoading.value = false
+  }
+}
+
+function mergeAlertPage(events: BusinessEvent[]) {
+  const existing = new Map(streamEvents.value.map(event => [event.id, event]))
+  for (const event of events) existing.set(event.id, event)
+  streamEvents.value = [...existing.values()]
 }
 
 async function load(preferredWallMS?: number) {
   const sequence = ++loadSequence
+  alertController?.abort()
+  alertsLoading.value = false
+  alertsHasMore.value = false
+  alertsError.value = ''
   stopSlideshow()
+  cancelExportPicking()
   playbackMsg.value = ''
   loadError.value = ''
   loading.value = false
   selectedEvent.value = null
+  loadedRecordingRange.value = null
   const previousId = activeSeg.value?.stream_id === streamId.value ? activeSeg.value.segment_id : undefined
   activeSeg.value = null
+  playheadMS.value = 0
   segments.value = []
   streamEvents.value = []
   if (!streamId.value) return
-  const fromMS = fromTime.value ? new Date(fromTime.value).getTime() : undefined
-  const toMS = toTime.value ? new Date(toTime.value).getTime() : undefined
-  if ((fromMS !== undefined && !Number.isFinite(fromMS)) || (toMS !== undefined && !Number.isFinite(toMS)) || (fromMS !== undefined && toMS !== undefined && fromMS > toMS)) {
+  const fromMS = fromTime.value ? timelineRange.value.start : undefined
+  const toMS = toTime.value ? timelineRange.value.end : undefined
+  if ((fromMS !== undefined && !Number.isFinite(fromMS)) || (toMS !== undefined && !Number.isFinite(toMS)) || (fromMS !== undefined && toMS !== undefined && fromMS >= toMS)) {
     loadError.value = '请选择有效的起止时间，结束时间应晚于开始时间。'
     return
   }
+  const camera = streamId.value
+  const params: Record<string, string> = { stream_id: camera }
+  if (fromMS !== undefined) params.from = String(fromMS)
+  if (toMS !== undefined) params.to = String(toMS)
+  alertParams = params
+  alertController = new AbortController()
+  const alerts = loadAlertPage(sequence, 1, alertController.signal)
   loading.value = true
   try {
-    const params: Record<string, string> = { stream_id: streamId.value }
-    if (fromMS !== undefined) params.from = String(fromMS)
-    if (toMS !== undefined) params.to = String(toMS)
-    const [segRes, evRes] = await Promise.all([api.getSegments(streamId.value, fromMS, toMS), api.getEvents(params)])
+    const segRes = await api.getSegments(camera, fromMS, toMS)
     if (sequence !== loadSequence) return
     segments.value = segRes.segments || []
-    streamEvents.value = evRes.events || []
+    loadedRecordingRange.value = { streamId: camera, start: fromMS ?? -Infinity, end: toMS ?? Infinity }
     const preferredSeg = preferredWallMS === undefined ? null : chrono.value.find((seg) => !isImage(seg) && seg.start_wall_ms <= preferredWallMS && preferredWallMS < seg.end_wall_ms)
     const fallbackSeg = chrono.value.find((seg) => seg.segment_id === previousId) || chrono.value[chrono.value.length - 1] || null
-    selectSeg(preferredSeg || fallbackSeg, preferredSeg && preferredWallMS !== undefined ? (preferredWallMS - preferredSeg.start_wall_ms) / 1000 : 0)
+    if (!selectedEvent.value) selectSeg(preferredSeg || fallbackSeg, preferredSeg && preferredWallMS !== undefined ? (preferredWallMS - preferredSeg.start_wall_ms) / 1000 : 0)
+    if (showExport.value && !exporting.value && !exportFromTime.value && !exportToTime.value) seedExportRange()
   } catch (error: any) {
     if (sequence === loadSequence) loadError.value = error?.message || '录像加载失败，请重试。'
   } finally {
     if (sequence === loadSequence) loading.value = false
   }
+  await alerts
 }
 
 function toggleSlideshow() {
@@ -451,8 +596,8 @@ function scheduleSlideshow() {
   if (slideshow.value && activeSeg.value && isImage(activeSeg.value)) slideshowTimer = window.setTimeout(onVideoEnded, 1200)
 }
 
-function seekToTime(wallMS: number) {
-  const match = chrono.value.find((s) => s.start_wall_ms <= wallMS && wallMS < s.end_wall_ms)
+function seekToTime(wallMS: number, videoOnly = false) {
+  const match = chrono.value.find((s) => (!videoOnly || !isImage(s)) && s.start_wall_ms <= wallMS && wallMS < s.end_wall_ms)
   if (match) { selectSeg(match, (wallMS - match.start_wall_ms) / 1000); return true }
   return false
 }
@@ -496,16 +641,31 @@ function jumpToEvent(ev: BusinessEvent, preSeconds = 0) {
   playbackMsg.value = ''
   // Verify the event itself exists in the recording before choosing its lead-in;
   // otherwise an old event could land on an unrelated nearby recording.
-  const matched = chrono.value.find((s) => s.start_wall_ms <= ev.occurred_at && ev.occurred_at < s.end_wall_ms)
+  const matched = chrono.value.find((s) => !isImage(s) && s.start_wall_ms <= ev.occurred_at && ev.occurred_at < s.end_wall_ms)
   if (matched) {
     const target = ev.occurred_at - preSeconds * 1000
-    if (!seekToTime(target)) {
-      const firstAvailable = chrono.value.find((s) => s.start_wall_ms >= target && s.start_wall_ms <= ev.occurred_at) || matched
+    if (!seekToTime(target, true)) {
+      const firstAvailable = chrono.value.find((s) => !isImage(s) && s.start_wall_ms >= target && s.start_wall_ms <= ev.occurred_at) || matched
       selectSeg(firstAvailable, preSeconds === 0 ? (ev.occurred_at - firstAvailable.start_wall_ms) / 1000 : 0)
       if (preSeconds) playbackMsg.value = '事件前的部分录像不可用，已从可用录像开始播放。'
     }
   } else if (ev.clip_url || ev.snapshot_url) playEventClip(ev)
-  else playbackMsg.value = (ev.clip_status === 'pending' || ev.clip_status === 'processing') ? '事件片段正在生成，完成后会自动更新。' : '此事件时刻没有可用录像，可能已过录像保留期。'
+  else {
+    selectSeg(null)
+    playbackMsg.value = (ev.clip_status === 'pending' || ev.clip_status === 'processing') ? '事件片段正在生成' : ''
+  }
+}
+
+function playAlert(event: BusinessEvent, preSeconds = 0, useClip = false) {
+  if (useClip) playEventClip(event)
+  else jumpToEvent(event, preSeconds)
+  return playSelectedVideo()
+}
+
+async function playSelectedVideo() {
+  const request = playRequest.value
+  await nextTick()
+  if (request === playRequest.value && activeSeg.value && !isImage(activeSeg.value)) void preview.value?.play()
 }
 
 async function initializeFromRoute() {
@@ -515,6 +675,7 @@ async function initializeFromRoute() {
   const query = route.query
   const id = typeof query.event_id === 'string' ? query.event_id : ''
   const queryTime = Number(query.time)
+  const playOnOpen = query.autoplay === '1'
   let event: BusinessEvent | undefined
   if (id) {
     try { event = await api.getEventDetail(id) } catch { /* The time in the link still allows continuous playback. */ }
@@ -525,7 +686,6 @@ async function initializeFromRoute() {
   const time = event?.occurred_at || (Number.isFinite(queryTime) && queryTime > 0 ? queryTime : undefined)
   fromTime.value = toLocalInput(new Date(time ? time - 2 * 60000 : Date.now() - 24 * 3600 * 1000))
   toTime.value = toLocalInput(new Date(time ? time + 2 * 60000 : Date.now()))
-  usePlaybackRange(false)
   deferAutoStart.value = Boolean(time)
   const expectedLoadSequence = loadSequence + 1
   await load(time)
@@ -534,11 +694,15 @@ async function initializeFromRoute() {
     return
   }
   if (event) {
+    if (!streamEvents.value.some(item => item.id === event.id)) mergeAlertPage([event])
     jumpToEvent(event)
-  } else if (time) {
-    if (!seekToTime(time)) playbackMsg.value = '所选事件时刻没有可用录像。'
+  } else if (time && !seekToTime(time, playOnOpen)) {
+    selectSeg(null)
+    playbackMsg.value = '所选事件时刻没有可用录像。'
   }
   deferAutoStart.value = false
+  // A link labeled “播放录像” is an explicit play action even if passive autoplay is off.
+  if (playOnOpen && time && !autoStart.value) await playSelectedVideo()
 }
 
 onMounted(async () => { mounted = true; await initializeFromRoute() })
@@ -551,68 +715,86 @@ watch(() => store.events, (events) => {
     if (!updated) return
     const wasReady = Boolean(selectedEvent.value.clip_url)
     selectedEvent.value = { ...selectedEvent.value, ...updated }
-    if (!wasReady && updated.clip_url) playbackMsg.value = '事件片段已生成，可点击「播放完整事件片段」查看。'
+    if (!wasReady && updated.clip_url) playbackMsg.value = '事件片段已生成'
   }
 }, { deep: true })
-onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequence++; stopSlideshow() })
+onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequence++; alertController?.abort(); stopSlideshow() })
 </script>
 
 <style scoped>
 .playback-page { container: playback / inline-size; }
-.top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 12px; }
-.top-bar > div { min-width: 0; }
-.playback-caption { margin: 5px 0 0; font-size: 13px; }
-.playback-filters { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(140px, 1fr) repeat(2, minmax(210px, 1.25fr)) auto; align-items: end; gap: 12px; margin-bottom: 10px; }
-.filter-actions { display: flex; gap: 8px; }
-.custom-range-toggle { display: none; }
-.playback-range { margin: 0 0 16px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.filter-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
+.top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.top-bar h2 { margin: 0; }
+.playback-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-bottom: 14px; }
+.playback-filters > .filter-field, .playback-filters > .time-range-preset { flex: 0 1 184px; }
+.filter-actions { display: flex; gap: 6px; }
+.custom-range { display: flex; flex-wrap: wrap; gap: 10px; flex-basis: 100%; }
+.filter-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: 12px; color: var(--muted); }
 .filter-field .select { width: 100%; min-height: 40px; }
-.row { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
-.playback-setting { display: flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
-.select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; min-width: 0; max-width: 100%; }
-.playback-workspace { width: 100%; max-width: min(1120px, calc(clamp(220px, 44vh, 560px) * var(--playback-aspect, 1.777778) + 26px)); margin-inline: auto; padding: 12px; background: #020617; border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
-.playback-workspace > .playback-timeline { margin: 12px 0 0; padding: 12px 0 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: transparent; }
-.export-panel { margin: 16px 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; }
-.export-panel p { margin: 6px 0 10px; font-size: 13px; line-height: 1.6; }
-.export-fields { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
-.export-field { display: flex; flex: 0 1 280px; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; font-size: 13px; }
-.export-field .select { width: 100%; min-height: 40px; }
-.export-shortcuts, .export-result { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
-.export-error { color: #f87171; }
-.export-range-message { color: var(--ok); }
-.export-result { justify-content: flex-start; font-size: 13px; }
-.preview-box { min-height: 180px; min-width: 0; overflow-wrap: anywhere; }
-.preview-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.playback-setting { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.playback-setting input { margin: 0; accent-color: var(--accent); }
+.select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
+.playback-workspace { overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: #0b1425; }
+.playback-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(210px, 28%); border-bottom: 1px solid var(--border); }
+.player { min-width: 0; padding: 10px 12px; background: #060d1c; }
+.preview-box { min-width: 0; }
+.preview-box :deep(.media-stage) { --preview-media-height: clamp(170px, 39vh, 520px); border-radius: 8px; }
+.preview-box :deep(.media-preview:fullscreen .media-stage) { --preview-media-height: calc(100vh - 100px); }
+.preview-box :deep(.player-controls .btn) { min-height: 34px; padding-block: 5px; }
+.empty-player { display: grid; min-height: clamp(170px, 35vh, 460px); place-items: center; text-align: center; font-size: 13px; }
+.player-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-height: 25px; margin-top: 6px; font-size: 12px; }
+.player-status time { font-variant-numeric: tabular-nums; }
+.alert-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--border); }
+.alert-header, .alert-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 11px 12px; }
+.alert-header { justify-content: space-between; border-bottom: 1px solid var(--border); }
+.alert-header h3, .export-form-heading h3 { margin: 0; font-size: 14px; }
+.alert-count { min-width: 23px; padding: 2px 6px; border-radius: 6px; background: var(--panel-alt); color: var(--muted); font-size: 11px; text-align: center; }
+.alert-list { flex: 1 1 0; min-height: 100px; padding: 6px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.alert-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto 8px; align-items: center; gap: 7px; width: 100%; min-height: 39px; padding: 6px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; font-size: 12px; cursor: pointer; }
+.alert-row:disabled { cursor: wait; opacity: .6; }
+.alert-row:hover:not(:disabled), .alert-row[aria-pressed="true"] { background: #13263b; }
+.alert-row[aria-pressed="true"] { border-color: #29617f; }
+.alert-row:focus-visible { outline-offset: -2px; }
+.alert-row time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.alert-dot { width: 6px; height: 6px; border-radius: 1px; transform: rotate(45deg); background: #fbbf24; }
+.alert-dot.severity-high { background: #fca5a5; }
+.alert-dot.severity-low { background: #7dd3fc; }
+.alert-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alert-play { color: #7dd3fc; font-size: 16px; }
+.alert-actions { border-top: 1px solid var(--border); }
+.alert-empty { margin: 8px 6px; font-size: 12px; }
+.more-alerts { margin: 4px 0 0; width: 100%; }
+.export-panel { border-top: 1px solid var(--border); }
+.export-bar, .export-form-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 7px; }
+.export-bar { padding: 8px 16px; }
+.export-toggle { margin-left: auto; min-height: 34px; padding-block: 4px; font-size: 12px; }
+.export-form { margin: 0 16px 14px; padding: 12px; border: 1px solid #2d4664; border-radius: 9px; background: #101e31; }
+.export-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; margin-top: 9px; }
+.export-fields .filter-field { flex: 0 1 222px; }
+.export-duration, .range-guide { margin: 8px 0 0; font-size: 12px; }
+.range-guide { color: #7dd3fc; }
+.export-result { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; padding: 10px; border: 1px solid #2b5c4e; border-radius: 8px; background: #102823; font-size: 13px; }
+.export-result strong { color: #86efac; }
+.export-result small { display: block; }
+.export-expiry { font-size: 11px; }
+.compact-btn { min-height: 30px; border-radius: 7px; padding: 4px 9px; font-size: 12px; }
+.notice { margin: 8px 0; font-size: 12px; }
+.error { color: #fca5a5; }
 .snapshot-box { position: absolute; border: 2px solid #38bdf8; box-sizing: border-box; pointer-events: none; }
 .snapshot-pet { border-color: #4ade80; }
 .snapshot-box span { position: absolute; left: -2px; top: 0; background: #0284c7; color: white; padding: 1px 5px; font-size: 12px; }
 .snapshot-pet span { background: #15803d; }
-.continuous-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-.event-controls { padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px; }
-.notice { margin: 10px 0; font-size: 13px; }
-.empty { padding: 48px 12px; text-align: center; }
-.recording-time { margin-top: 10px; font-size: 13px; }
-.muted { color: var(--muted); }
-button:disabled { opacity: .45; cursor: default; }
-@container playback (max-width: 850px) {
-  .playback-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
+@container playback (max-width: 595px) {
+  .playback-main { grid-template-columns: minmax(0, 1fr); }
+  .alert-panel { border-left: 0; border-top: 1px solid var(--border); }
+  .alert-list { flex-basis: auto; min-height: 0; max-height: 154px; }
+  .alert-header, .alert-actions { padding-block: 8px; }
+  .playback-filters > .filter-field, .playback-filters > .time-range-preset { flex: 1 1 130px; }
 }
-@container playback (max-width: 480px) {
-  .playback-filters { gap: 10px; }
-  .playback-filters:not(.show-custom-range) .custom-time-field { display: none; }
-  .custom-time-field { grid-column: 1 / -1; }
-  .filter-actions > .btn { flex: 1; }
-  .custom-range-toggle { display: block; }
-  .export-field { flex-basis: 100%; }
-  .export-fields > .btn { width: 100%; }
+@container playback (max-width: 410px) {
+  .export-fields .filter-field, .export-fields > .btn, .custom-range > .filter-field { flex: 1 1 100%; }
 }
-@media (max-width: 640px) {
-  .playback-workspace { padding: 8px; }
-  .preview-controls { gap: 8px; }
-  .continuous-toggle { min-height: 44px; }
-  .export-field { flex-basis: 100%; }
-  .export-fields > .btn { width: 100%; }
+@media (pointer: coarse) {
+  .compact-btn, .alert-row { min-height: 44px; }
 }
 </style>

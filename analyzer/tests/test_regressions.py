@@ -1,3 +1,4 @@
+import copy
 import io
 import queue
 import sys
@@ -114,6 +115,77 @@ def test_inference_continues_after_one_bad_frame():
     sess._infer_loop()
     assert calls == [1, 2]
     assert sess.frames_processed == 1
+
+
+def test_reset_ignores_delayed_older_calibration_without_clearing_pipeline():
+    sess = session()
+    sess.reset(3)
+    assert sess.calibration_version == 3
+    assert sess._generation == 1
+
+    # Rebuild real temporal state after applying the newer calibration. The
+    # decoder has consumed the reconnect request and queued a current frame.
+    sess._reset_req.clear()
+    sess.pipeline.det = lambda *_args: [PERSON]
+    sess._infer_frame(FRAME, 1000, 1.0)
+    sess._infer_frame(FRAME, 1200, 1.2)
+    assert sess.pipeline.tracker.tracks
+    assert sess.pipeline.posture.sm and sess.pipeline.mobility.seen
+    assert sess.pipeline.live_detections and sess._live_frame
+    tracks = sess.pipeline.tracker.tracks.copy()
+    posture = copy.deepcopy(sess.pipeline.posture.sm)
+    mobility = copy.deepcopy(sess.pipeline.mobility.seen)
+    preview = copy.deepcopy(sess.pipeline.live_detections)
+    live_frame = copy.deepcopy(sess._live_frame)
+    queued_frame = (FRAME, 1400, 1.4, sess._generation)
+    sess.frame_queue.put(queued_frame)
+
+    sess.reset(2)
+
+    assert sess.calibration_version == 3
+    assert sess._generation == 1
+    assert sess.pipeline.tracker.tracks == tracks
+    assert sess.pipeline.posture.sm == posture
+    assert sess.pipeline.mobility.seen == mobility
+    assert sess.pipeline.live_detections == preview
+    assert sess._live_frame == live_frame
+    assert not sess._reset_req.is_set()
+    assert sess.frame_queue.get_nowait() is queued_frame
+    assert sess.frame_queue.empty()
+
+
+@pytest.mark.parametrize("version", [
+    pytest.param(3, id="same-version"),
+    pytest.param(None, id="unspecified-version"),
+    pytest.param(0, id="zero-version"),
+    pytest.param(-1, id="negative-version"),
+])
+def test_reset_same_or_unspecified_version_still_clears_state(version):
+    sess = session()
+    sess.reset(3)
+    sess._reset_req.clear()
+    sess.pipeline.det = lambda *_args: [PERSON]
+    sess._infer_frame(FRAME, 1000, 1.0)
+    sess._infer_frame(FRAME, 1200, 1.2)
+    assert sess.pipeline.tracker.tracks
+    assert sess.pipeline.posture.sm and sess.pipeline.mobility.seen
+    assert sess.pipeline.live_detections and sess._live_frame
+    sess.frame_queue.put((FRAME, 1400, 1.4, sess._generation))
+
+    if version is None:
+        sess.reset()
+    else:
+        sess.reset(version)
+
+    assert sess.calibration_version == 3
+    assert sess._generation == 2
+    assert not sess.pipeline.tracker.tracks
+    assert not sess.pipeline.posture.sm
+    assert not sess.pipeline.mobility.seen
+    assert sess.pipeline.live_detections == []
+    assert sess._live_frame == {}
+    assert sess.frame_queue.empty()
+    assert sess._reset_req.is_set()
 
 
 def test_reset_discards_frame_that_was_decoding_before_reset():

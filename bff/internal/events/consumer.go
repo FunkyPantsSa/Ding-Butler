@@ -66,49 +66,70 @@ func (c *Consumer) Run(ctx context.Context) {
 
 	var readFailedAt time.Time
 	for ctx.Err() == nil {
-		// SQL handoff rows survive detection acknowledgements and process restarts.
-		if err := c.ProcessPendingRuleMatches(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("[events] materialize rule matches failed error_type=%T reason=%q", err, store.ConnectionFailureReason(err))
+		err := c.processDetectionCycle(ctx)
+		if ctx.Err() != nil {
+			return
 		}
-		// Recover this consumer's unacknowledged messages on startup and retry
-		// transient failures while still allowing new detections to progress.
-		for _, id := range []string{"0", ">"} {
-			if ctx.Err() != nil {
-				return
+		if err == nil {
+			if !readFailedAt.IsZero() {
+				log.Printf("[events] Redis consumption recovered stream=detection.events group=bff outage_ms=%d", time.Since(readFailedAt).Milliseconds())
+				readFailedAt = time.Time{}
 			}
-			block := time.Duration(-1)
-			if id == ">" {
-				block = time.Second
-			}
-			res, err := c.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
-				Group: "bff", Consumer: "bff-1", Streams: []string{"detection.events", id},
-				Count: 32, Block: block,
-			}).Result()
-			if ctx.Err() != nil {
-				return
-			}
-			if err == nil || err == redis.Nil {
-				if !readFailedAt.IsZero() {
-					log.Printf("[events] Redis consumption recovered stream=detection.events group=bff outage_ms=%d", time.Since(readFailedAt).Milliseconds())
-					readFailedAt = time.Time{}
-				}
-			} else if readFailedAt.IsZero() {
-				readFailedAt = time.Now()
-				log.Printf("[events] Redis consumption failed stream=detection.events group=bff reason=%q", store.ConnectionFailureReason(err))
-			}
-			if err != nil {
-				if err != redis.Nil && !waitForRetry(ctx) {
-					return
-				}
-				continue
-			}
-			for _, strm := range res {
-				for _, msg := range strm.Messages {
-					c.handleMessage(ctx, msg)
-				}
-			}
+			continue
+		}
+		if readFailedAt.IsZero() {
+			readFailedAt = time.Now()
+			log.Printf("[events] Redis consumption failed stream=detection.events group=bff reason=%q", store.ConnectionFailureReason(err))
+		}
+		if !waitForRetry(ctx) {
+			return
 		}
 	}
+}
+
+// Walk the complete pending list in Redis stream order before reading new work.
+// Once an observation fails, later observations for its camera stay pending.
+// Other cameras can progress, including when a single camera spans many pages.
+func (c *Consumer) processDetectionCycle(ctx context.Context) error {
+	const batchSize = 32
+	blocked := make(map[string]bool)
+	for cursor := "0"; ctx.Err() == nil; {
+		block := time.Duration(-1)
+		if cursor == ">" {
+			block = time.Second
+		}
+		streams, err := c.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group: "bff", Consumer: "bff-1", Streams: []string{"detection.events", cursor}, Count: batchSize, Block: block,
+		}).Result()
+		if err != nil && err != redis.Nil {
+			return err
+		}
+		count := 0
+		lastID := cursor
+		for _, stream := range streams {
+			for _, message := range stream.Messages {
+				count++
+				lastID = message.ID
+				var header struct {
+					StreamID string `json:"stream_id"`
+				}
+				if raw, ok := message.Values["data"].(string); ok {
+					_ = json.Unmarshal([]byte(raw), &header)
+				}
+				if !blocked[header.StreamID] && !c.handleMessage(ctx, message) && header.StreamID != "" {
+					blocked[header.StreamID] = true
+				}
+			}
+		}
+		if cursor == ">" {
+			return nil
+		}
+		cursor = lastID
+		if count < batchSize {
+			cursor = ">"
+		}
+	}
+	return ctx.Err()
 }
 
 func waitForRetry(ctx context.Context) bool {
@@ -124,9 +145,9 @@ func waitForRetry(ctx context.Context) bool {
 
 type permanentDetectionError struct{ error }
 
-func (c *Consumer) handleMessage(ctx context.Context, msg redis.XMessage) {
+func (c *Consumer) handleMessage(ctx context.Context, msg redis.XMessage) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	raw, ok := msg.Values["data"].(string)
 	var err error
@@ -138,19 +159,22 @@ func (c *Consumer) handleMessage(ctx context.Context, msg redis.XMessage) {
 	var permanent permanentDetectionError
 	if err != nil {
 		if ctx.Err() != nil {
-			return // Cancellation deliberately leaves work pending for the next run.
+			return false // Cancellation deliberately leaves work pending for the next run.
 		}
 		if !errors.As(err, &permanent) {
 			log.Printf("[events] detection remains pending message_id=%q error_type=%T reason=%q", msg.ID, err, store.ConnectionFailureReason(err))
-			return
+			return false
 		}
 		log.Printf("[events] discarding invalid detection message_id=%q error_type=%T", msg.ID, permanent.error)
 	}
-	if ctx.Err() == nil {
-		if err := c.rdb.XAck(ctx, "detection.events", "bff", msg.ID).Err(); err != nil {
-			log.Printf("[events] acknowledge detection failed message_id=%q reason=%q", msg.ID, store.ConnectionFailureReason(err))
-		}
+	if ctx.Err() != nil {
+		return false
 	}
+	if err := c.rdb.XAck(ctx, "detection.events", "bff", msg.ID).Err(); err != nil {
+		log.Printf("[events] acknowledge detection failed message_id=%q reason=%q", msg.ID, store.ConnectionFailureReason(err))
+		return false
+	}
+	return true
 }
 
 type rawDetectionPayload struct {
@@ -262,24 +286,28 @@ func (c *Consumer) HandleRawDetection(ctx context.Context, rawJSON string) error
 		Payload:            p.Payload,
 	}
 	customCalibration := cal
+	pending, err := c.st.CalibrationPending(ctx, p.StreamID)
+	if err != nil {
+		return err
+	}
+	stale := pending
 	if c.rdb != nil && cal != nil {
-		stale, redisErr := c.rdb.Get(ctx, "stream:calibration:stale:"+p.StreamID).Result()
-		if stale == "1" || redisErr != nil && redisErr != redis.Nil {
-			// Never interpret an unavailable view marker as a valid spatial baseline.
-			customCalibration = nil
-			detInput.CalibrationStale = true
-			if c.customRules != nil {
-				if err := c.customRules.ResetStream(ctx, p.StreamID); err != nil {
-					return err
-				}
+		value, redisErr := c.rdb.Get(ctx, "stream:calibration:stale:"+p.StreamID).Result()
+		stale = stale || value == "1" || redisErr != nil && redisErr != redis.Nil
+	}
+	if stale {
+		// Durable pending work also invalidates the spatial baseline when Redis
+		// is empty. Unavailable markers must never be treated as a valid view.
+		customCalibration = nil
+		detInput.CalibrationStale = true
+		if c.customRules != nil {
+			if err := c.customRules.ResetStream(ctx, p.StreamID); err != nil {
+				return err
 			}
 		}
 	}
 	if c.customRules != nil {
 		if err := c.customRules.Evaluate(ctx, detInput, streamObj.Mode, customCalibration); err != nil {
-			return err
-		}
-		if err := c.ProcessPendingRuleMatches(ctx); err != nil {
 			return err
 		}
 	}
@@ -329,57 +357,76 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 			}
 		}
 	}
-	channels := c.configuredChannels(ctx)
-	outPayload, _ := json.Marshal(map[string]any{
+	settings := c.notificationSettings(ctx)
+	payload := map[string]any{
 		"business_event_id": be.ID, "stream_id": be.StreamID, "event_type": be.EventType,
 		"severity": be.Severity, "summary": be.Summary, "occurred_at": be.OccurredAt,
 		"rule_id": be.RuleID, "rule_name": be.RuleName, "rule_version": be.RuleVersion,
 		"trigger_evidence": be.TriggerEvidence,
-	})
-	items := make([]store.OutboxItem, 0, len(channels))
-	for _, ch := range channels {
-		items = append(items, store.OutboxItem{
+	}
+	outPayload, _ := json.Marshal(payload)
+	items := make([]store.OutboxItem, 0, len(settings.Channels))
+	includeDetectionBoxes := false
+	for _, ch := range settings.Channels {
+		item := store.OutboxItem{
 			ID: "ob_" + randHex(6), BusinessEventID: be.ID, Channel: ch,
 			PayloadJSON: string(outPayload), Status: "pending", CreatedAt: now,
-		})
+		}
+		if ch == notify.QQChannel && settings.QQBot.IncludeSnapshot &&
+			(c.mediaClient != nil || settings.QQBot.WaitForSnapshot) && be.EventType != "test_alert" {
+			includeDetectionBoxes = settings.QQBot.IncludeDetectionBoxes
+			payload["qq_snapshot_target"] = settings.QQBot.TargetFingerprint()
+			withSnapshot, _ := json.Marshal(payload)
+			item.PayloadJSON = string(withSnapshot)
+			// The snapshot RPC below can run for five seconds after the event commits.
+			item.NextAttemptAt = now + (7 * time.Second).Milliseconds()
+		}
+		items = append(items, item)
 	}
 	inserted, err := c.st.InsertBusinessEventWithOutboxAndClip(ctx, be, items, c.mediaClient != nil)
 	if err != nil || !inserted {
 		return err
 	}
 
-	// Capture the immediate snapshot. The durable archive worker exports the
-	// video after its post-event window has actually been recorded.
+	// Capture the immediate snapshot. Once the recording window closes, the
+	// archive worker can recover a missing snapshot from the event's footage.
 	if c.mediaClient != nil {
 		be.ClipStatus = "pending"
 		snapshotStarted := time.Now()
 		mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		snap, snapshotErr := c.mediaClient.GetSnapshot(mCtx, &mediav1.GetSnapshotRequest{
-			StreamId: streamID,
-			Pts:      pts,
-			Purpose:  mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT,
+			StreamId:              streamID,
+			Pts:                   pts,
+			Purpose:               mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT,
+			IncludeDetectionBoxes: includeDetectionBoxes,
 		})
 		if snapshotErr != nil {
 			log.Printf("[events] snapshot failed event_id=%q stream_id=%q code=%s elapsed_ms=%d", beID, streamID, status.Code(snapshotErr), time.Since(snapshotStarted).Milliseconds())
 		} else if snap == nil || snap.Path == "" {
 			log.Printf("[events] snapshot unavailable event_id=%q stream_id=%q reason=empty_response elapsed_ms=%d", beID, streamID, time.Since(snapshotStarted).Milliseconds())
 		} else {
-			refID := "ref_snap_" + beID
-			attached, refErr := c.st.InsertEventSnapshotRef(ctx, store.MediaRef{
-				RefID:           refID,
+			ref := store.MediaRef{
+				RefID:           "ref_snap_" + beID,
 				BusinessEventID: beID,
 				StreamID:        streamID,
 				Kind:            "snapshot",
 				Path:            snap.Path,
 				StartPTS:        pts,
 				EndPTS:          pts,
-				CreatedAt:       now,
-			})
+				CreatedAt:       time.Now().UnixMilli(),
+			}
+			attached, refErr := c.st.InsertEventSnapshotRef(ctx, ref)
 			if refErr == nil && attached {
-				be.SnapshotURL = "/api/media/" + refID
+				be.SnapshotURL = "/api/media/" + ref.RefID
 			}
 			if refErr != nil {
 				log.Printf("[events] snapshot reference failed event_id=%q stream_id=%q error_type=%T", beID, streamID, refErr)
+			}
+			if includeDetectionBoxes && snap.GetAnnotatedPath() != "" {
+				ref.RefID, ref.Kind, ref.Path = "ref_snap_boxed_"+beID, "annotated_snapshot", snap.GetAnnotatedPath()
+				if _, err := c.st.InsertEventSnapshotRef(ctx, ref); err != nil {
+					log.Printf("[events] annotated snapshot reference failed event_id=%q error_type=%T", beID, err)
+				}
 			}
 		}
 		cancel()
@@ -393,16 +440,16 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 	return nil
 }
 
-func (c *Consumer) configuredChannels(ctx context.Context) []string {
+func (c *Consumer) notificationSettings(ctx context.Context) notify.Settings {
 	raw, err := c.st.GetSetting(ctx, "notifications")
 	if err != nil {
-		return []string{"console"}
+		return notify.Settings{Channels: []string{"console"}}
 	}
 	var s notify.Settings
 	if err := json.Unmarshal([]byte(raw), &s); err != nil || len(s.Channels) == 0 {
-		return []string{"console"}
+		return notify.Settings{Channels: []string{"console"}}
 	}
-	return s.Channels
+	return s
 }
 
 func randHex(nBytes int) string {

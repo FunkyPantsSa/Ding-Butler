@@ -29,6 +29,7 @@ function mount(overrides = {}) {
   const state = module.exports.default.setup(props, { expose() {}, emit(...args) { emitted.push(args) } })
   const viewport = vue.markRaw({
     clientWidth: 600, scrollLeft: 0,
+    querySelector() { return null },
     getBoundingClientRect() { return { left: 0, width: this.clientWidth } },
     setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return true },
     scrollTo(value) { this.scrollLeft = value.left },
@@ -80,7 +81,7 @@ test('event-only history keeps old saved events inside its timeline bounds', () 
   page.dispose()
 })
 
-test('timeline places newer events to the right, preserves recorded durations and separates simultaneous labels', () => {
+test('timeline places events chronologically and groups simultaneous events', () => {
   const page = mount({ events: [event('first', 0), event('middle', 3600), event('last', 10800), event('same-time', 3600)] })
   const byId = new Map(page.state.eventMarkers.value.map(marker => [marker.event.id, marker]))
   const first = byId.get('first'), middle = byId.get('middle'), last = byId.get('last'), simultaneous = byId.get('same-time')
@@ -88,26 +89,28 @@ test('timeline places newer events to the right, preserves recorded durations an
   assert.ok(first.left < middle.left && middle.left < last.left)
   assert.ok(Math.abs((last.left - first.left) / (middle.left - first.left) - 3) < 1e-8)
   assert.equal(middle.left, simultaneous.left)
-  assert.notEqual(middle.lane, simultaneous.lane, 'labels at the same time need separate lanes')
+  const group = page.state.visibleMarkers.value.find(marker => marker.events.some(item => item.id === 'middle'))
+  assert.ok(group.events.some(item => item.id === 'same-time'))
   page.dispose()
 })
 
 test('unrecorded hours collapse into a narrow break while recorded time remains proportional', async () => {
   const page = mount({ segments: [segment(0, 60), segment(4 * 3600, 4 * 3600 + 60)], rangeStart: base - 3600_000, rangeEnd: base + 24 * 3600_000 })
   const { state } = page
-  await state.changeScale(1000)
+  await state.zoom(1)
   assert.equal(state.intervals.value.length, 2)
   assert.equal(state.recordedDuration.value, 120_000, 'leading, trailing and internal empty time must not consume ruler duration')
-  assert.equal(state.gapsWidth.value, 22)
+  assert.ok(state.regions.value.filter(region => region.folded).every(region => region.width <= 22))
   assert.ok(state.trackWidth.value < 13_000, 'four empty hours must not expand the timeline')
   const newest = base + (4 * 3600 + 60) * 1000
-  assert.equal(state.leftAt(newest), state.regions.value[1].right)
+  const [older, newer] = state.regions.value.filter(region => region.recorded)
+  assert.equal(state.leftAt(newest), newer.right)
   assert.ok(state.leftAt(base) < state.leftAt(newest), 'older time must appear to the left of newer time')
   for (const seconds of [0, 15, 60, 4 * 3600, 4 * 3600 + 30, 4 * 3600 + 60]) {
     const time = base + seconds * 1000
     assert.ok(Math.abs(state.timeAt(state.leftAt(time)) - time) < 1, `wall time ${seconds}s must round-trip through its compressed position`)
   }
-  assert.equal(state.regions.value[0].width, state.regions.value[1].width, 'equally long recordings retain equally long spans')
+  assert.ok(Math.abs(older.width - newer.width) < 1e-8, 'equally long recordings retain equally long spans')
   assert.ok(state.ticks.value.every(tick => state.intervals.value.some(region => tick.time >= region.start && tick.time <= region.end)), 'ticks must never label a collapsed empty interval')
   page.dispose()
 })
@@ -148,14 +151,15 @@ test('independent saved events remain selectable without stretching empty hours 
 test('zoom buttons enlarge a short recording immediately and preserve an anchor in compressed history', async () => {
   const short = mount({ segments: [segment(0, 20)], playheadMs: base + 10_000 })
   const shortWidth = short.state.contentWidth.value
-  await short.state.zoom(-1)
-  assert.ok(short.state.contentWidth.value > shortWidth, 'zoom must skip scales that would still fit at the same width')
+  await short.state.zoom(1)
+  assert.equal(short.state.contentWidth.value, shortWidth * 2, 'zoom doubles the content width independently of the ruler step')
   short.dispose()
   const page = mount({ segments: [segment(0, 1800), segment(6 * 3600, 6 * 3600 + 1800)] })
-  const center = base + 600_000
+  await page.state.zoom(1)
+  const center = base + 1200_000
   page.state.scrollTo(page.state.leftAt(center) - page.viewport.clientWidth / 2)
   const before = page.state.timeAt(page.viewport.scrollLeft + page.viewport.clientWidth / 2)
-  await page.state.zoom(-1)
+  await page.state.zoom(1)
   const after = page.state.timeAt(page.viewport.scrollLeft + page.viewport.clientWidth / 2)
   assert.ok(Math.abs(after - before) < 1)
   page.dispose()
@@ -170,13 +174,14 @@ test('a requested range with no recordings or events stays empty', () => {
   page.dispose()
 })
 
-test('timeline limits rendered ruler ticks to the visible portion of a day', () => {
+test('timeline limits rendered ruler ticks to the visible portion of a day', async () => {
   const page = mount()
-  assert.ok(page.state.trackWidth.value > page.state.viewportWidth.value)
+  assert.equal(page.state.trackWidth.value, page.state.viewportWidth.value)
+  await page.state.zoom(1)
+  await page.state.zoom(1)
   assert.ok(page.state.ticks.value.length > 0)
   assert.ok(page.state.ticks.value.length < 100, 'a day of history should not render every minute tick at once')
-  page.viewport.scrollLeft = page.state.trackWidth.value / 2
-  page.state.syncScroll()
+  page.state.scrollTo(page.state.trackWidth.value / 2)
   assert.ok(page.state.ticks.value.length < 100)
   assert.ok(page.state.ticks.value.some(tick => tick.time > base + 8 * 3600_000))
   page.dispose()
@@ -188,7 +193,7 @@ test('timeline opens on the newest playhead at the right side of the ruler', asy
   page.mounted.forEach(fn => fn())
   await vue.nextTick()
   assert.equal(page.state.playheadLeft.value, page.state.leftAt(latest))
-  assert.ok(page.viewport.scrollLeft > 0, 'opening at the latest recording should scroll to the newer end')
+  assert.equal(page.viewport.scrollLeft, 0, 'the full range fits without scrolling before zooming')
   assert.ok(page.state.playheadLeft.value > page.viewport.scrollLeft + page.viewport.clientWidth / 2, 'the latest playhead should appear on the right half')
   assert.ok(page.state.playheadLeft.value <= page.viewport.scrollLeft + page.viewport.clientWidth)
   page.dispose()
@@ -200,6 +205,7 @@ test('dragging scrubs to the selected time and suppresses the release click', ()
   state.following.value = true
   state.startDrag(pointer(viewport, 300))
   state.moveDrag(pointer(viewport, 180))
+  assert.equal(page.emitted.length, 0, 'drag movement previews a timestamp without repeatedly restarting playback')
   state.endDrag(pointer(viewport, 180))
   assert.equal(viewport.scrollLeft, 0, 'scrubbing must leave the timeline position stable')
   assert.ok(page.emitted.some(item => item[0] === 'seek'), 'dragging across the ruler must seek playback')
@@ -226,13 +232,16 @@ test('an ordinary event click still selects and emits the original event', () =>
   page.dispose()
 })
 
-test('wheel and direction controls pan horizontally within the available range', () => {
+test('horizontal wheel and direction controls pan without changing magnification', async () => {
   const page = mount()
   const { state, viewport } = page
+  await state.zoom(1)
+  state.scrollTo(0)
   let prevented = false
-  state.onWheel({ deltaX: 0, deltaY: 120, deltaMode: 0, ctrlKey: false, preventDefault() { prevented = true } })
+  state.onWheel({ deltaX: 120, deltaY: 0, deltaMode: 0, ctrlKey: false, preventDefault() { prevented = true } })
   assert.ok(viewport.scrollLeft > 0)
   assert.equal(prevented, true)
+  assert.equal(state.zoomLevel.value, 1)
   assert.equal(state.following.value, false)
   const prior = viewport.scrollLeft
   state.pan(1)
@@ -242,13 +251,74 @@ test('wheel and direction controls pan horizontally within the available range',
   page.dispose()
 })
 
-test('changing timeline scale preserves the time at the visible center', async () => {
+test('Shift and diagonal horizontal gestures pan without spilling into zoom', async () => {
   const page = mount()
   const { state, viewport } = page
-  viewport.scrollLeft = 1800
-  state.syncScroll()
+  await state.zoom(1)
+  state.scrollTo(0)
+  const wheel = (deltaX, deltaY, timeStamp, shiftKey = false) => ({
+    clientX: 250, deltaX, deltaY, timeStamp, shiftKey, deltaMode: 0, preventDefault() {},
+  })
+  await state.onWheel(wheel(80, 10, 500))
+  const afterHorizontal = viewport.scrollLeft
+  await state.onWheel(wheel(5, -85, 510))
+  assert.equal(viewport.scrollLeft, afterHorizontal + 5)
+  assert.equal(state.zoomLevel.value, 1)
+  await state.onWheel(wheel(0, 100, 520, true))
+  assert.equal(viewport.scrollLeft, afterHorizontal + 105)
+  assert.equal(state.zoomLevel.value, 1)
+  await state.onWheel(wheel(5, -85, 800))
+  assert.equal(state.zoomLevel.value, 2)
+  page.dispose()
+})
+
+test('vertical wheel zooms in and out around the timestamp under the pointer', async () => {
+  const page = mount()
+  const { state, viewport } = page
+  await state.zoom(1)
+  state.scrollTo(state.maxScroll.value / 2)
+  const clientX = 155
+  const anchor = state.timeAt(viewport.scrollLeft + clientX)
+  let prevented = 0
+  const wheel = deltaY => ({ clientX, deltaX: 0, deltaY, deltaMode: 0, timeStamp: 100, preventDefault() { prevented++ } })
+  await state.onWheel(wheel(-120))
+  assert.equal(state.zoomLevel.value, 2)
+  assert.ok(Math.abs(state.timeAt(viewport.scrollLeft + clientX) - anchor) < 1)
+  await state.onWheel(wheel(120))
+  assert.equal(state.zoomLevel.value, 1)
+  assert.ok(Math.abs(state.timeAt(viewport.scrollLeft + clientX) - anchor) < 1)
+  assert.equal(prevented, 2)
+  assert.equal(state.following.value, false)
+  assert.deepEqual(page.emitted, [])
+  page.dispose()
+})
+
+test('small trackpad steps accumulate and vertical scrolling passes through at zoom limits', async () => {
+  const page = mount()
+  let prevented = 0
+  const wheel = (deltaY, timeStamp) => ({ clientX: 200, deltaX: 0, deltaY, deltaMode: 0, timeStamp, preventDefault() { prevented++ } })
+  await page.state.onWheel(wheel(120, 0))
+  assert.equal(prevented, 0)
+  await page.state.onWheel(wheel(-25, 200))
+  await page.state.onWheel(wheel(-25, 220))
+  assert.equal(page.state.zoomLevel.value, 1)
+  await page.state.onWheel(wheel(-25, 230))
+  await page.state.onWheel(wheel(-25, 500))
+  assert.equal(page.state.zoomLevel.value, 1, 'separate gestures must not accumulate')
+  page.state.zoomLevel.value = page.state.maxZoom.value
+  await page.state.onWheel(wheel(-120, 520))
+  assert.equal(prevented, 4)
+  page.dispose()
+})
+
+test('zooming out preserves the center time when it remains within the scrollable range', async () => {
+  const page = mount()
+  const { state, viewport } = page
+  await state.zoom(1)
+  await state.zoom(1)
+  state.scrollTo(state.maxScroll.value / 2)
   const centerBefore = state.timeAt(viewport.scrollLeft + viewport.clientWidth / 2)
-  await state.changeScale(300_000)
+  await state.zoom(-1)
   await vue.nextTick()
   const centerAfter = state.timeAt(viewport.scrollLeft + viewport.clientWidth / 2)
   assert.ok(Math.abs(centerAfter - centerBefore) < 2, 'zooming should keep the same visible center time')
@@ -272,8 +342,6 @@ test('clicking a ruler position emits its wall time while marker clicks do not s
   const page = mount()
   const { state, viewport } = page
   const targetTime = base + 2 * 3600_000
-  viewport.scrollLeft = 10_000
-  state.syncScroll()
   const clientX = state.leftAt(targetTime) - viewport.scrollLeft
   state.seekOnTrack({ clientX, target: { closest() { return null } } })
   assert.equal(page.emitted.length, 1)
@@ -284,12 +352,14 @@ test('clicking a ruler position emits its wall time while marker clicks do not s
   page.dispose()
 })
 
-test('wheel gestures preserve browser zoom and pass through at the timeline boundaries', () => {
+test('wheel gestures preserve browser zoom and pass through at the timeline boundaries', async () => {
   const page = mount()
+  await page.state.zoom(1)
+  page.state.scrollTo(0)
   let prevented = 0
-  const wheel = extra => ({ deltaX: 0, deltaY: 120, deltaMode: 0, ctrlKey: false, metaKey: false, preventDefault() { prevented++ }, ...extra })
-  page.state.onWheel(wheel({ ctrlKey: true }))
-  page.state.onWheel(wheel({ metaKey: true }))
+  const wheel = extra => ({ deltaX: 0, deltaY: 120, shiftKey: true, deltaMode: 0, ctrlKey: false, metaKey: false, preventDefault() { prevented++ }, ...extra })
+  page.state.onWheel(wheel({ shiftKey: false, ctrlKey: true }))
+  page.state.onWheel(wheel({ shiftKey: false, metaKey: true }))
   page.state.onWheel(wheel({ deltaY: -120 }))
   assert.equal(prevented, 0)
   assert.equal(page.viewport.scrollLeft, 0)
@@ -302,6 +372,7 @@ test('wheel gestures preserve browser zoom and pass through at the timeline boun
 
 test('event metadata and renewed recording URLs preserve manual browsing when time bounds are unchanged', async () => {
   const page = mount({ events: [event('updated', 120)] })
+  await page.state.zoom(1)
   page.state.pan(1)
   const left = page.viewport.scrollLeft
   assert.equal(page.state.following.value, false)
@@ -317,6 +388,9 @@ test('event metadata and renewed recording URLs preserve manual browsing when ti
 
 test('programmatic scroll preserves following while a native scroll change pauses future playhead tracking', async () => {
   const page = mount({ playheadMs: base + 12 * 3600_000 })
+  await page.state.zoom(1)
+  await page.state.zoom(1)
+  await page.state.zoom(1)
   page.state.followPlayhead()
   const followedLeft = page.viewport.scrollLeft
   page.state.syncScroll({ type: 'scroll' })
@@ -352,28 +426,49 @@ test('a released mouse cancels stale dragging and drag suppression keeps keyboar
   page.dispose()
 })
 
-test('offscreen event clusters do not reserve empty timeline lanes', () => {
-  const events = Array.from({ length: 10 }, (_, index) => event(`crowded-${index}`, index))
-  events.push(event('later', 3600))
-  const page = mount({ events })
-  assert.ok(page.state.trackHeight.value > 300, 'overlapping visible labels still have separate lanes')
-  page.state.scrollTo(page.state.leftAt(base + 3600_000) - 200)
-  assert.equal(page.state.visibleMarkers.value.length, 1)
-  assert.equal(page.state.visibleMarkers.value[0].lane, 0)
-  assert.equal(page.state.trackHeight.value, 108, 'a distant cluster must not leave a tall empty ruler')
-  page.state.scrollTo(page.state.leftAt(base + 1800_000))
-  assert.equal(page.state.trackHeight.value, 64, 'a window with no event labels only needs the recording rail')
+test('dense alerts in folded gaps do not change the scale or recording positions', async () => {
+  const page = mount({ segments: [segment(0, 60), segment(3600, 3660)], rangeStart: base - 60_000, rangeEnd: base + 3720_000 })
+  const { state } = page
+  await state.zoom(1)
+  const snapshot = () => ({
+    scale: state.pixelsPerMs.value,
+    ticks: state.tickLabel.value,
+    width: state.trackWidth.value,
+    recordings: Array.from(state.regions.value.filter(region => region.recorded), ({ left, right }) => [left, right]),
+  })
+  const before = snapshot()
+  page.props.events = Array.from({ length: 100 }, (_, index) => event(`dense-${index}`, 1800 + index))
+  assert.deepEqual(snapshot(), before)
+  assert.equal(state.markerGroups.value.length, 1)
+  assert.equal(state.markerGroups.value[0].events.length, 100)
   page.dispose()
 })
 
-test('a trailing event label moves to the first visible lane after earlier labels leave the viewport', async () => {
-  const page = mount({ segments: [segment(0, 60)], events: [event('a', 0), event('b', 1), event('c', 2), event('d', 3)] })
-  await page.state.changeScale(1000)
-  page.state.scrollTo(page.state.leftAt(base) + 365)
-  assert.equal(page.state.visibleMarkers.value.length, 1)
-  assert.equal(page.state.visibleMarkers.value[0].event.id, 'd')
-  assert.equal(page.state.visibleMarkers.value[0].lane, 0)
-  assert.equal(page.state.trackHeight.value, 108)
+test('one visible alert row groups nearby events and opens a chooser without seeking', async () => {
+  const events = Array.from({ length: 15 }, (_, index) => event(`nearby-${index}`, index))
+  events.push(event('later', 12 * 3600))
+  const page = mount({ events })
+  const { state } = page
+  const group = state.visibleMarkers.value[0]
+  assert.equal(group.events.length, 15)
+  let focusCalls = 0
+  await state.activateMarker(group, { currentTarget: { focus() { focusCalls++ } } })
+  assert.equal(state.openedMarker.value, group)
+  assert.deepEqual(page.emitted, [])
+  state.chooseEvent(group.events[4])
+  assert.equal(state.openedMarker.value, undefined)
+  assert.equal(focusCalls, 1)
+  assert.equal(page.emitted[0][1].id, 'nearby-4')
+
+  state.zoomLevel.value = 4
+  state.scrollTo(state.leftAt(base + 12 * 3600_000) - 200)
+  assert.equal(state.visibleMarkers.value.length, 1)
+  const single = state.visibleMarkers.value[0]
+  assert.deepEqual(Array.from(single.events, item => item.id), ['later'])
+  await state.activateMarker(single, {})
+  assert.equal(page.emitted[1][1].id, 'later')
+  state.scrollTo(state.leftAt(base + 1800_000))
+  assert.equal(state.visibleMarkers.value.length, 0)
   page.dispose()
 })
 

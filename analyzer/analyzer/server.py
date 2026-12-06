@@ -108,11 +108,22 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
         self.started_at = time.time()
         self.lock = threading.Lock()
         self.sessions: Dict[str, StreamSession] = {}
+        # Guarded by self.lock and retained after CloseSession: a delayed Open
+        # must not replace a confirmed calibration with an older version.
+        self._calibration_versions: Dict[str, int] = {}
 
     @_logged_session_operation
     def OpenSession(self, request, context):
         with self.lock:
             old = self.sessions.pop(request.stream_id, None)
+            calibration_version = max(
+                1, request.calibration_version,
+                self._calibration_versions.get(request.stream_id, 0),
+                getattr(old, "calibration_version", 0),
+            )
+            # Remember before replacing the session so failed opens also retain
+            # the version floor for subsequent delayed requests.
+            self._calibration_versions[request.stream_id] = calibration_version
             if old is not None:
                 logger.info("operation=session_replace stream_id=%r old_session_id=%r session_id=%r",
                             request.stream_id, old.session_id, request.session_id)
@@ -121,7 +132,7 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                 session_id=request.session_id,
                 stream_id=request.stream_id,
                 source_url=request.internal_rtsp_url,
-                calibration_version=request.calibration_version or 1,
+                calibration_version=calibration_version,
                 target_fps=request.target_fps or self.cfg.target_fps,
                 enabled_detectors=enabled_detectors_from_request(request),
                 model_dir=self.cfg.model_dir,
@@ -149,6 +160,10 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
         with self.lock:
             sess = self.sessions.get(request.stream_id)
             if sess is not None and (not request.session_id or request.session_id == sess.session_id):
+                self._calibration_versions[request.stream_id] = max(
+                    self._calibration_versions.get(request.stream_id, 0),
+                    getattr(sess, "calibration_version", 0),
+                )
                 del self.sessions[request.stream_id]
                 sess.stop()
             else:
@@ -162,6 +177,10 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             sess = self.sessions.get(request.stream_id)
             if sess is not None and (not request.session_id or request.session_id == sess.session_id):
                 sess.reset(request.calibration_version)
+                self._calibration_versions[request.stream_id] = max(
+                    self._calibration_versions.get(request.stream_id, 0),
+                    sess.calibration_version,
+                )
                 logger.info("operation=session_reset stream_id=%r session_id=%r calibration_version=%d",
                             request.stream_id, sess.session_id, sess.calibration_version)
             else:
@@ -305,6 +324,11 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             "confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD, "detections": [],
         }
 
+    def get_snapshot_with_boxes(self, stream_id: str):
+        with self.lock:
+            sess = self.sessions.get(stream_id)
+        return sess.get_camera_snapshot_with_boxes() if sess is not None else None
+
     def shutdown(self) -> None:
         with self.lock:
             for s in list(self.sessions.values()):
@@ -317,6 +341,13 @@ def serve(cfg: AnalyzerConfig | None = None) -> None:
         cfg = load_startup_config(logger)
         if cfg is None:
             raise SystemExit(1)
+    from analyzer.models.onnx_provider import intel_gpu_enabled
+
+    if intel_gpu_enabled():
+        from analyzer.models.openvino_gpu import gpu_core
+
+        core = gpu_core()
+        logger.info("[analyzer] OpenVINO GPU: %s", core.get_property("GPU", "FULL_DEVICE_NAME"))
     logger.info("[analyzer] Python dependency check OK")
     publisher = EventPublisher(cfg.redis_host, cfg.redis_port, cfg.instance_id, password=cfg.redis_password, db=cfg.redis_db)
     if not check_redis(cfg, logger, publisher.client):
@@ -325,7 +356,8 @@ def serve(cfg: AnalyzerConfig | None = None) -> None:
     model_manager = ModelManager(cfg.model_dir)
     health_srv = start_health_server(cfg.http_addr, servicer.status_dict, servicer.get_snapshot,
                                      model_manager, model_token=cfg.model_token, service_token=cfg.service_token,
-                                     live_detections_fn=servicer.get_live_detections)
+                                     live_detections_fn=servicer.get_live_detections,
+                                     snapshot_with_boxes_fn=servicer.get_snapshot_with_boxes)
 
     grpc_srv = grpc.server(futures.ThreadPoolExecutor(max_workers=8),
                            interceptors=(ServiceAuthInterceptor(cfg.service_token),))

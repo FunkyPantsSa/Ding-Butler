@@ -115,6 +115,7 @@ func CreateRule(ctx context.Context, st *store.Store, d Definition, source strin
 	if d.Legacy != nil || d.When.Event == "legacy.builtin" {
 		return nil, &DefinitionError{[]FieldError{{"when.event", "内置规则请编辑原模板；自定义规则请选择检测或区域触发"}}}
 	}
+	d = NewWindowDefaults(d)
 	if errs := ValidateDefinition(d); len(errs) > 0 {
 		return nil, &DefinitionError{errs}
 	}
@@ -143,6 +144,27 @@ func UpdateRule(ctx context.Context, st *store.Store, id string, expected int, d
 	}
 	if expected != row.Revision {
 		return nil, ErrRevisionConflict
+	}
+	if d.When.Event == "window.count_reached" && d.When.Window != nil {
+		original, err := ruleFromRow(*row)
+		if err != nil {
+			return nil, err
+		}
+		if old := original.Definition.When.Window; original.Definition.When.Event == d.When.Event && old != nil {
+			window := *d.When.Window
+			if window.TriggerMode == "" {
+				window.TriggerMode = old.TriggerMode
+			}
+			if window.CountScope == "" && (old.CountScope != "target" || windowTracksTargets(d.When.Entity.Capability)) {
+				window.CountScope = old.CountScope
+			}
+			d.When.Window = &window
+			if window.TriggerMode == "threshold_crossing" {
+				d = NewWindowDefaults(d)
+			}
+		} else {
+			d = NewWindowDefaults(d)
+		}
 	}
 	if row.BuiltinKey != "" {
 		original, err := ruleFromRow(*row)

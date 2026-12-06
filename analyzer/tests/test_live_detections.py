@@ -1,9 +1,11 @@
+import base64
 import http.client
 import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
@@ -58,13 +60,14 @@ def fixture_session():
     return session, publisher, frame, wire
 
 
-def request(server, stream="cam1", token="test-fixture-service-token"):
+def request(server, stream="cam1", token="test-fixture-service-token", route="/live-detections/"):
     connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
     try:
         headers = {"Authorization": "Bearer " + token} if token else {}
-        connection.request("GET", "/live-detections/" + stream, headers=headers)
+        connection.request("GET", route + stream, headers=headers)
         response = connection.getresponse()
-        return response.status, json.loads(response.read()), response.getheader("Cache-Control")
+        body = response.read()
+        return response.status, json.loads(body) if body else None, response.getheader("Cache-Control")
     finally:
         connection.close()
 
@@ -143,3 +146,45 @@ def test_fire_smoke_preview_keeps_all_current_targets_and_respects_enabled_class
     )
     session._infer_frame(frame, 1_000_000, 1000.0)
     assert [d["type"] for d in session.pipeline.live_detections] == ["SMOKE", "SMOKE"]
+
+
+def test_snapshot_with_boxes_uses_the_same_analyzed_frame_for_both_images(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(session_module.time, "time", lambda: now)
+    session, publisher, _, _ = fixture_session()
+    session.pipeline.enabled = {"person", "pet"}
+    session.pipeline.det = lambda *_args: [
+        {"cls": 0, "bbox": [32, 48, 108, 155], "score": 0.9},
+        {"cls": 15, "bbox": [170, 64, 260, 158], "score": 0.9},
+    ]
+    frame = np.full((240, 320, 3), 20, dtype=np.uint8)
+    session._infer_frame(frame, 1_000_000, now)
+    # Decoder preview may already be on a newer frame while inference is processing this one.
+    session._update_latest_jpeg(np.full_like(frame, 180))
+
+    servicer = AnalyzerServicer(SimpleNamespace(), publisher)
+    servicer.sessions["cam1"] = session
+    server = start_health_server("127.0.0.1:0", lambda: {}, service_token="test-fixture-service-token",
+                                 snapshot_with_boxes_fn=servicer.get_snapshot_with_boxes)
+    route = "/snapshot-with-boxes/"
+    try:
+        assert request(server, token="", route=route)[0] == 401
+        status, body, cache = request(server, route=route)
+        assert status == 200 and cache == "no-store"
+        assert body["wall_time_ms"] == 1_000_000
+
+        raw, boxed = (cv2.imdecode(np.frombuffer(base64.b64decode(body[key]), dtype=np.uint8), cv2.IMREAD_COLOR)
+                      for key in ("jpeg", "annotated_jpeg"))
+        assert raw.shape == boxed.shape == frame.shape
+        assert np.all(raw == 20)
+        assert boxed[100, 32, 1] > 100
+        assert boxed[120, 170, 0] > 100
+        assert boxed[200, 100].max() < 40
+
+        now += 3.001
+        assert request(server, route=route)[0] == 404
+        session._infer_frame(frame, int(now * 1000), now, frame_is_synthetic=True)
+        assert request(server, route=route)[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()

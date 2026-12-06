@@ -31,7 +31,7 @@
             @error="onVideoError"
           />
         </template>
-        <img v-else :src="src" alt="media preview" @load="onImageLoad" @error="mediaError = true" />
+        <img v-else :src="src" alt="媒体预览" @load="onImageLoad" @error="mediaError = true" />
         <DetectionOverlay
           v-if="detectionStreamId && startWallMs !== undefined && !imageFallback"
           v-show="mediaReady && !mediaError"
@@ -52,7 +52,7 @@
       <button v-if="detectionStreamId && fullscreenSupported" class="btn fullscreen-btn" aria-label="全屏或退出全屏" @click="toggleFullscreen">全屏切换</button>
       <span v-if="!mediaReady && !mediaError" class="muted" role="status">正在加载录像…</span>
     </div>
-    <div v-if="mediaError" class="muted">无法播放此媒体，请检查录像是否仍在保留期内或浏览器是否支持该视频编码。</div>
+    <div v-if="mediaError" class="muted">{{ isClip && !imageFallback ? '录像无法播放，请检查保留期限或视频编码。' : '快照加载失败，请刷新重试。' }}</div>
     <button v-else-if="autoplayBlocked" class="btn resume-btn" @click="play">点击继续播放</button>
     <div v-else-if="isClip && imageFallback" class="muted">此事件仅有快照记录。</div>
     <button v-if="detectionStreamId && fullscreenSupported && !(seamless && isClip && !imageFallback)" class="btn fullscreen-btn" @click="toggleFullscreen">全屏 / 退出全屏</button>

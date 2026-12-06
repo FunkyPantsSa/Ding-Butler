@@ -50,6 +50,19 @@ export interface CalibrationVersion {
   created_at: number
 }
 
+export interface CalibrationSaveResponse {
+  stream_id: string
+  version: number
+  preset_id: number
+  resolution_w: number
+  resolution_h: number
+  polygons: Record<string, unknown>
+  snapshot_url: string | null
+  stale: boolean
+  retry_pending: boolean
+  configuration_saved: boolean
+}
+
 export interface BusinessEvent {
   id: string
   stream_id: string
@@ -89,12 +102,29 @@ export interface RecordingSegment {
   mime_type?: string
 }
 
+export type RecentReportEvent = Pick<BusinessEvent,
+  'id' | 'stream_id' | 'occurred_at' | 'event_type' | 'rule_name' | 'severity' | 'summary' | 'snapshot_url'
+>
+
+export interface DailyReport {
+  date: string
+  total_events: number
+  by_type: Record<string, number>
+  hourly_active: number[]
+  heatmap: number[][]
+  routine_insights: string[]
+  recent_events?: RecentReportEvent[]
+  markdown: string
+  generated_at_ms: number
+}
+
 export interface EventStats {
   total: number
   pending: number
   acked: number
   false_positive: number
   high: number
+  severity?: BusinessEvent['severity']
 }
 
 export interface EventListResponse {
@@ -102,6 +132,7 @@ export interface EventListResponse {
   page?: number
   page_size?: number
   has_more?: boolean
+  severity?: BusinessEvent['severity']
 }
 
 export interface DetectionEvent {
@@ -152,10 +183,36 @@ export interface RecordingCleanupResult {
   partial: boolean
 }
 
-export interface RecordingStorageStatus {
+export type RecordingCleanupJobState = 'queued' | 'running' | 'cancelling' | 'completed' | 'completed_with_errors' | 'cancelled' | 'interrupted' | 'failed'
+
+export interface RecordingCleanupJob {
+  id: string
+  state: RecordingCleanupJobState
+  stream_id: string
+  retain_hours: number
+  before_ms: number
+  created_at: number
+  updated_at: number
+  finished_at: number
+  total_count: number
+  processed_count: number
+  remaining_count: number
+  deleted_count: number
+  deleted_refs: number
+  skipped_count: number
+  failed_count: number
+  freed_bytes: number
+  error?: string
+}
+
+export interface RecordingCachePolicy {
+  local_cache_minutes: number
+  local_cache_managed_by_unified: boolean
+}
+
+export interface RecordingStorageStatus extends RecordingCachePolicy {
   storage_mode: 'local' | 's3'
   archive_retention_days: number
-  local_cache_minutes: number
   archived_count: number
   pending_count: number
   unavailable_count: number
@@ -206,6 +263,44 @@ export interface MiLoginResp {
   user_id?: string
 }
 
+export interface QQNotificationSettings {
+  app_id: string
+  target_type: string
+  target_openid: string
+  include_snapshot: boolean
+  include_detection_boxes?: boolean
+  wait_for_snapshot?: boolean
+}
+
+export interface NotificationSettings {
+  channels?: string[]
+  webhook_url_configured?: boolean
+  feishu_webhook_configured?: boolean
+  qq_bot?: QQNotificationSettings & { app_secret_configured?: boolean }
+  analysis_fps?: number
+  enabled_detectors?: string[]
+  confidence_threshold?: number
+  retain_days?: number
+}
+
+export interface NotificationSettingsUpdate {
+  channels?: string[]
+  webhook_url?: string
+  feishu_webhook?: string
+  qq_bot?: QQNotificationSettings & { app_secret?: string }
+  analysis_fps?: number
+  enabled_detectors?: string[]
+  confidence_threshold?: number
+}
+
+export interface NotificationOutboxItem {
+  id: string
+  business_event_id: string
+  channel: string
+  status: string
+  last_error?: string
+}
+
 export type AlertSeverity = 'low' | 'medium' | 'high'
 
 export interface AlertRuleConfig {
@@ -233,6 +328,13 @@ export interface DatabaseTableInfo {
   row_count: number
   oldest_at: number | null
   newest_at: number | null
+  storage?: {
+    table_bytes: number
+    index_bytes: number
+    total_bytes: number
+    dead_rows_estimate: number
+    last_autovacuum_at?: number
+  }
 }
 
 export interface DatabaseOverview {
@@ -242,6 +344,18 @@ export interface DatabaseOverview {
   tables: DatabaseTableInfo[]
   retain_days: number
   notes: string[]
+  postgres?: {
+    version: string
+    connections: number
+    committed: number
+    rolled_back: number
+    blocks_read: number
+    blocks_hit: number
+    deadlocks: number
+    temp_bytes: number
+    stats_reset_at?: number
+  }
+  sqlite?: { page_size: number; page_count: number; free_bytes: number }
 }
 
 export interface DatabaseTablePage {
@@ -251,6 +365,38 @@ export interface DatabaseTablePage {
   total: number
   page: number
   page_size: number
+}
+
+export interface RetentionTotals {
+  candidates: number
+  bytes: number
+  protected: number
+  deleted: number
+  freed_bytes: number
+}
+
+export interface RetentionPolicy {
+  enabled: boolean
+  retain_hours: number
+  next_run_at: number
+  last_issue: string
+}
+
+export interface RetentionJob {
+  id: string
+  state: 'preview' | 'running' | 'completed' | 'completed_with_errors' | 'failed' | 'interrupted'
+  trigger: 'manual' | 'scheduled'
+  retain_hours: number
+  before_ms: number
+  expires_at: number
+  database: RetentionTotals
+  local: RetentionTotals
+  rustfs: RetentionTotals
+  rustfs_active: boolean
+  remaining: number
+  skipped: number
+  failed: number
+  issues: { area: string; key: string; reason: string }[] | null
 }
 
 export type DatabaseCleanupScope = 'detections' | 'history'
@@ -280,6 +426,22 @@ export interface RedisOverview {
   categories: Array<{ category: string; count: number }>
   scan_complete: boolean
   warnings: string[]
+  runtime?: {
+    ping_ms: number
+    redis_version?: string
+    uptime_in_seconds?: number
+    connected_clients?: number
+    blocked_clients?: number
+    used_memory?: number
+    used_memory_peak?: number
+    maxmemory?: number
+    maxmemory_policy?: string
+    instantaneous_ops_per_sec?: number
+    keyspace_hits?: number
+    keyspace_misses?: number
+    expired_keys?: number
+    evicted_keys?: number
+  }
 }
 
 export interface RedisKeyPage { items: RedisKeyInfo[]; next_cursor: string; limit: number }
@@ -317,6 +479,16 @@ export interface StorageOverview {
   partial: boolean
   scope: string
   cleanup_supported: boolean
+  scan_limited?: boolean
+  unverified_count?: number
+  kinds?: {
+    kind: string
+    objects_count: number
+    size_bytes: number
+    protected_count: number
+    referenced_count: number
+    newest_at: number
+  }[]
 }
 
 export interface StorageObjectPage {
@@ -445,7 +617,7 @@ export interface AnalyzerRuntimeStatus {
 }
 
 // Retain the API operation while excluding query values and resource identifiers.
-const diagnosticSegments = new Set(('auth login logout me password settings security streams export import reconnect ptz mode analysis-settings presets goto live-token snapshot segments calibration analysis detections live-detections calibrations cameras discover mi creds devices send-code verify start events stream outbox retry media reports daily notifications test-notify alert-capabilities alert-rules validate simulate zone-types alerts system status analyzer database tables cleanup preview storage objects recordings archive exports quality quality-probes diagnostics preset-probe redis keys key models downloads reload').split(' '))
+const diagnosticSegments = new Set(('auth login logout me password settings security streams export import reconnect ptz mode analysis-settings presets goto live-token snapshot segments calibration analysis detections live-detections calibrations restore cameras discover mi creds devices send-code verify start events stream outbox retry media reports daily notifications test-notify alert-capabilities alert-rules alert-rule-matches validate simulate zone-types alerts system status analyzer database tables cleanup preview storage retention policy jobs resume objects recordings archive exports quality quality-probes diagnostics preset-probe redis keys key models downloads reload').split(' '))
 function diagnosticRoute(path: string): string {
   return path.split(/[?#]/, 1)[0]
     .split('/').map(segment => segment === '' || diagnosticSegments.has(segment) ? segment : ':id').join('/')
@@ -475,10 +647,11 @@ export async function requestJSON<T>(path: string, init?: RequestInit): Promise<
     console.warn('[web.api] request_failed', { ...diagnostic(), status: res.status, request_id: requestId })
     handleUnauthorized(res.status, revision, path === '/auth/login')
     const txt = await res.text()
-    let payload: { error?: string; code?: string; configuration_saved?: boolean; errors?: Array<{field: string; message: string}> } = {}
+    let payload: { error?: string; code?: string; configuration_saved?: boolean; retry_pending?: boolean; version?: number; stale?: boolean; errors?: Array<{field: string; message: string}> } = {}
     try { payload = JSON.parse(txt) } catch {}
     throw Object.assign(new Error(payload.error || txt || `HTTP ${res.status}`), {
-      status: res.status, configurationSaved: Boolean(payload.configuration_saved), errors: payload.errors || [],
+      status: res.status, configurationSaved: Boolean(payload.configuration_saved), retryPending: Boolean(payload.retry_pending),
+      version: Number.isInteger(payload.version) ? payload.version : undefined, stale: Boolean(payload.stale), errors: payload.errors || [],
       requestId,
       ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
     })
@@ -508,6 +681,10 @@ export async function requestJSON<T>(path: string, init?: RequestInit): Promise<
 }
 
 const req = requestJSON
+
+function verifyEventSeverity(requested?: string, applied?: string) {
+  if (requested && requested !== applied) throw new Error('请重启后端服务后使用风险筛选。')
+}
 
 export const api = {
   getZoneTypes: () => req<{ types: Array<{ key: string; label: string; builtin: boolean }> }>('/settings/zone-types'),
@@ -597,10 +774,20 @@ export const api = {
   },
   getCalibration: (id: string, signal?: AbortSignal) => req<any>(`/streams/${id}/calibration`, { signal }),
   putCalibration: (id: string, body: any) =>
-    req<any>(`/streams/${id}/calibration`, { method: 'PUT', body: JSON.stringify(body) }),
+    req<CalibrationSaveResponse>(`/streams/${id}/calibration`, { method: 'PUT', body: JSON.stringify(body) }),
   getCalibrations: () => req<{ items: any[] }>('/calibrations'),
   getStreamCalibrations: (id: string, signal?: AbortSignal) =>
     req<{ items: CalibrationVersion[] }>(`/streams/${encodeURIComponent(id)}/calibrations`, { signal }),
+  restoreCalibrationVersion: (id: string, version: number, currentVersion: number) =>
+    req<CalibrationSaveResponse>(`/streams/${encodeURIComponent(id)}/calibrations/${version}/restore`, {
+      method: 'POST', body: JSON.stringify({ current_version: currentVersion }),
+    }),
+  deleteCalibrationVersion: (id: string, version: number) =>
+    req<{ deleted: boolean }>(`/streams/${encodeURIComponent(id)}/calibrations/${version}`, { method: 'DELETE' }),
+  cleanupCalibrationVersions: (id: string, beforeVersion: number) =>
+    req<{ deleted_count: number }>(`/streams/${encodeURIComponent(id)}/calibrations/cleanup`, {
+      method: 'POST', body: JSON.stringify({ before_version: beforeVersion }),
+    }),
 
   getEvents: async (params: Record<string, string> = {}, signal?: AbortSignal) => {
     const qs = new URLSearchParams(params).toString()
@@ -608,12 +795,15 @@ export const api = {
     if ((params.page || params.page_size) && (!Number.isInteger(result.page) || !Number.isInteger(result.page_size) || typeof result.has_more !== 'boolean')) {
       throw new Error('后端服务版本尚未更新，暂不支持事件分页，请重启服务后刷新页面。')
     }
+    verifyEventSeverity(params.severity, result.severity)
     return result
   },
   getEventStats: async (params: Record<string, string> = {}, signal?: AbortSignal) => {
     const qs = new URLSearchParams(params).toString()
     try {
-      return await req<EventStats>(`/events/stats${qs ? '?' + qs : ''}`, { signal })
+      const result = await req<EventStats>(`/events/stats${qs ? '?' + qs : ''}`, { signal })
+      verifyEventSeverity(params.severity, result.severity)
+      return result
     } catch (error) {
       if ((error as { status?: number })?.status === 404) {
         throw Object.assign(new Error('后端服务版本尚未更新，事件统计接口不可用，请重启服务后刷新页面。'), { status: 404, requestId: (error as { requestId?: string }).requestId })
@@ -621,47 +811,74 @@ export const api = {
       throw error
     }
   },
-  clearEvents: () => req<{ ok: boolean; deleted: Record<string, number> }>('/events/clear', { method: 'POST', body: '{}' }),
   getEventDetail: (id: string, signal?: AbortSignal) => req<BusinessEvent>(`/events/${encodeURIComponent(id)}`, { signal }),
   updateEventStatus: (id: string, status: string) =>
     req(`/events/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ status }) }),
 
-  getOutbox: () => req<{ items: any[] }>('/outbox'),
-  retryOutbox: (id: string) => req(`/outbox/${id}/retry`, { method: 'POST' }),
-  getDailyReport: (date: string) => req<any>(`/reports/daily?date=${encodeURIComponent(date)}`),
-  getSettings: () => req<any>('/settings/notifications'),
-  putSettings: (body: any) => req<any>('/settings/notifications', { method: 'PUT', body: JSON.stringify(body) }),
+  getOutbox: () => req<{ items: NotificationOutboxItem[] }>('/outbox'),
+  retryOutbox: (id: string) => req(`/outbox/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+  getDailyReport: (date: string, signal?: AbortSignal) => req<DailyReport>(`/reports/daily?date=${encodeURIComponent(date)}`, { signal }),
+  getSettings: () => req<NotificationSettings>('/settings/notifications'),
+  updateNotificationSettings: (body: NotificationSettingsUpdate) => req<{ ok: boolean; settings: NotificationSettings }>('/settings/notifications', { method: 'PATCH', body: JSON.stringify(body) }),
+  bindQQTarget: (body: { app_id: string; app_secret?: string; target_type: string; code: string }, signal: AbortSignal) =>
+    req<{ target_openid: string }>('/settings/notifications/qq/bind', { method: 'POST', body: JSON.stringify(body), signal }),
+  testQQImage: () => req('/settings/notifications/qq/test-image', { method: 'POST', body: '{}' }),
   getAlertSettings: () => req<AlertSettings>('/settings/alerts'),
   putAlertSettings: (body: AlertSettings) => req<{ ok: boolean; settings?: AlertSettings }>('/settings/alerts', { method: 'PUT', body: JSON.stringify(body) }),
   testNotify: () => req('/settings/test-notify', { method: 'POST', body: '{}' }),
   getSystemStatus: () => req<any>('/system/status'),
-  getDatabase: () => req<DatabaseOverview>('/database'),
-  getDatabaseTable: (table: string, page = 1, pageSize = 25) =>
-    req<DatabaseTablePage>(`/database/tables/${encodeURIComponent(table)}?page=${page}&page_size=${pageSize}`),
-  previewDatabaseCleanup: (body: { scope: DatabaseCleanupScope; retain_hours: number }) =>
-    req<DatabaseCleanupPreview>('/database/cleanup/preview', { method: 'POST', body: JSON.stringify(body) }),
+  getDatabase: (signal?: AbortSignal) => req<DatabaseOverview>('/database', { signal }),
+  getDatabaseTable: (table: string, page = 1, pageSize = 25, signal?: AbortSignal) =>
+    req<DatabaseTablePage>(`/database/tables/${encodeURIComponent(table)}?page=${page}&page_size=${pageSize}`, { signal }),
+  retryRuleMatch: (id: string) => req<{ queued: boolean }>(`/alert-rule-matches/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+  retentionPolicy: (signal?: AbortSignal) => req<RetentionPolicy>('/storage/retention/policy', { signal }),
+  saveRetentionPolicy: (enabled: boolean, retainHours: number) => req<RetentionPolicy>('/storage/retention/policy', {
+    method: 'POST', body: JSON.stringify({ enabled, retain_hours: retainHours }),
+  }),
+  previewRetention: (retainHours: number) => req<RetentionJob>('/storage/retention/preview', {
+    method: 'POST', body: JSON.stringify({ retain_hours: retainHours }),
+  }),
+  startRetention: (previewId: string) => req<RetentionJob>('/storage/retention/jobs', {
+    method: 'POST', body: JSON.stringify({ preview_id: previewId, confirm: true }),
+  }),
+  latestRetention: (signal?: AbortSignal) => req<RetentionJob | null>('/storage/retention/jobs', { signal }),
+  getRetention: (id: string, signal?: AbortSignal) => req<RetentionJob>(`/storage/retention/jobs/${encodeURIComponent(id)}`, { signal }),
+  resumeRetention: (id: string) => req<RetentionJob>(`/storage/retention/jobs/${encodeURIComponent(id)}/resume`, {
+    method: 'POST', body: JSON.stringify({ confirm: true }),
+  }),
+  previewDatabaseCleanup: (body: { scope: DatabaseCleanupScope; retain_hours: number }, signal?: AbortSignal) =>
+    req<DatabaseCleanupPreview>('/database/cleanup/preview', { method: 'POST', body: JSON.stringify(body), signal }),
   cleanupDatabase: (body: { scope: DatabaseCleanupScope; retain_hours: number; before_ms: number; confirm: true }) =>
     req<{ deleted: Record<string, number>; before_ms: number; scope: DatabaseCleanupScope }>('/database/cleanup', {
       method: 'POST', body: JSON.stringify(body),
     }),
-  getRedis: () => req<RedisOverview>('/redis'),
-  getRedisKeys: (cursor = '0', prefix = '', limit = 50) =>
-    req<RedisKeyPage>(`/redis/keys?${new URLSearchParams({ cursor, prefix, limit: String(limit) })}`),
-  getRedisKey: (key: string) => req<RedisKeyDetail>(`/redis/key?${new URLSearchParams({ key })}`),
-  previewRedisCleanup: (body: { scope: 'cache'; prefix?: string; cursor?: string }) =>
-    req<RedisCleanupPreview>('/redis/cleanup/preview', { method: 'POST', body: JSON.stringify(body) }),
+  getRedis: (signal?: AbortSignal) => req<RedisOverview>('/redis', { signal }),
+  getRedisKeys: (cursor = '0', prefix = '', limit = 50, signal?: AbortSignal) =>
+    req<RedisKeyPage>(`/redis/keys?${new URLSearchParams({ cursor, prefix, limit: String(limit) })}`, { signal }),
+  getRedisKey: (key: string, signal?: AbortSignal) => req<RedisKeyDetail>(`/redis/key?${new URLSearchParams({ key })}`, { signal }),
+  previewRedisCleanup: (body: { scope: 'cache'; prefix?: string; cursor?: string }, signal?: AbortSignal) =>
+    req<RedisCleanupPreview>('/redis/cleanup/preview', { method: 'POST', body: JSON.stringify(body), signal }),
   cleanupRedis: (body: { preview_token: string; confirm: true }) =>
     req<{ scope: 'cache'; deleted: number; skipped: number; error_count?: number; warnings?: string[]; deleted_keys: string[]; skipped_keys: string[] }>('/redis/cleanup', { method: 'POST', body: JSON.stringify(body) }),
-  getStorage: () => req<StorageOverview>('/storage'),
-  getStorageObjects: (cursor = '', limit = 50, directory = '') =>
-    req<StorageObjectPage>(`/storage/objects?${new URLSearchParams({ directory, cursor, limit: String(limit) })}`),
-  previewStorageCleanup: (body: { retain_days: number; cursor?: string }) =>
-    req<StorageCleanupPreview>('/storage/cleanup/preview', { method: 'POST', body: JSON.stringify(body) }),
+  getStorage: (signal?: AbortSignal) => req<StorageOverview>('/storage', { signal }),
+  getStorageObjects: (cursor = '', limit = 50, directory = '', signal?: AbortSignal) =>
+    req<StorageObjectPage>(`/storage/objects?${new URLSearchParams({ directory, cursor, limit: String(limit) })}`, { signal }),
+  previewStorageCleanup: (body: { retain_days: number; cursor?: string }, signal?: AbortSignal) =>
+    req<StorageCleanupPreview>('/storage/cleanup/preview', { method: 'POST', body: JSON.stringify(body), signal }),
   previewRecordingCleanup: (body: { retain_hours: number; stream_id: string; all_batches?: boolean }) =>
     req<RecordingCleanupPreview>('/recordings/cleanup/preview', { method: 'POST', body: JSON.stringify(body) }),
   cleanupRecordings: (body: { preview_token: string; confirm: true }) =>
     req<RecordingCleanupResult>('/recordings/cleanup', { method: 'POST', body: JSON.stringify(body) }),
-  getRecordingStorage: () => req<RecordingStorageStatus>('/recordings/storage'),
+  startRecordingCleanupJob: (body: { preview_token: string; confirm: true }) =>
+    req<RecordingCleanupJob>('/recordings/cleanup/jobs', { method: 'POST', body: JSON.stringify(body) }),
+  getRecordingCleanupJobs: (signal?: AbortSignal) => req<{ items: RecordingCleanupJob[] }>('/recordings/cleanup/jobs', { signal }),
+  getRecordingCleanupJob: (id: string, signal?: AbortSignal) => req<RecordingCleanupJob>(`/recordings/cleanup/jobs/${encodeURIComponent(id)}`, { signal }),
+  cancelRecordingCleanupJob: (id: string) =>
+    req<RecordingCleanupJob>(`/recordings/cleanup/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' }),
+  getRecordingStorage: (signal?: AbortSignal) => req<RecordingStorageStatus>('/recordings/storage', { signal }),
+  saveRecordingCache: (minutes: number) => req<RecordingCachePolicy>('/recordings/storage/cache', {
+    method: 'POST', body: JSON.stringify({ local_cache_minutes: minutes }),
+  }),
   archiveRecordings: () => req<RecordingArchiveResult>('/recordings/archive', { method: 'POST', body: '{}' }),
   exportRecordings: (body: { stream_id: string; start_wall_ms: number; end_wall_ms: number }) =>
     req<RecordingExport>('/recordings/exports', { method: 'POST', body: JSON.stringify(body) }),

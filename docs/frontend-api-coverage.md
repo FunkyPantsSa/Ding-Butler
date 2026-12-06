@@ -2,7 +2,7 @@
 
 核对日期：2026-12-05。以当前注册的路由、前端 API 调用和可达页面为准，覆盖 BFF、media 与 Analyzer；不以 OpenAPI 是否列出或 client 中是否存在方法代替入口检查。
 
-BFF 共注册 **92 个 `/api` 下的 HTTP 方法与路径组合**，另有 `/healthz`、`/metrics` 和可选的 SPA 静态文件兜底。下表完整列出这 92 个组合；路径均省略 `/api` 前缀，`GET/PUT` 等写法分别计数。页面均可从主导航或管理页签进入。
+原核对基线包含 92 个 `/api` 方法与路径组合，后续补充了四个录像后台清理接口和三个标定历史管理接口。另有 `/healthz`、`/metrics` 和可选的 SPA 静态文件兜底。下表的路径均省略 `/api` 前缀，`GET/PUT` 等写法分别计数。页面均可从主导航或管理页签进入。
 
 | 功能（组合数） | 后端方法与路径 | 前端可达入口或用途 |
 | --- | --- | --- |
@@ -15,28 +15,29 @@ BFF 共注册 **92 个 `/api` 下的 HTTP 方法与路径组合**，另有 `/hea
 | 云台预置位（4） | `GET/PUT /streams/{id}/presets`；`DELETE /streams/{id}/presets/{preset_id}`；`POST /streams/{id}/presets/{preset_id}/goto` | 摄像头管理 → 摄像头设置 → 预置位管理；实时看护 → 转到预置位 |
 | 实时画面（3） | `GET /streams/{id}/live-token`；`GET /streams/{id}/snapshot`；`GET /streams/{id}/live-detections` | 实时看护 → 播放、抓拍与实时检测框；区域标定 → 底图与实时预览 |
 | 录像与检测记录（2） | `GET /streams/{id}/segments`；`GET /streams/{id}/detections` | 录像回放 → 时间范围录像、历史检测框；`detections` 的近期查询与历史查询共享一路由 |
-| 区域标定（4） | `GET/PUT /streams/{id}/calibration`；`GET /streams/{id}/calibrations`；`GET /calibrations` | 智能配置 → 区域标定 → 编辑/保存、全部流最新区域、标定版本历史 |
+| 区域标定（7） | `GET/PUT /streams/{id}/calibration`；`GET /streams/{id}/calibrations`；`GET /calibrations`；`DELETE /streams/{id}/calibrations/{version}`；`POST /streams/{id}/calibrations/{version}/restore`；`POST /streams/{id}/calibrations/cleanup` | 智能配置 → 区域标定 → 编辑、版本预览和对比、使用旧版、删除与批量清理 |
 | 局域网发现（1） | `GET /cameras/discover` | 摄像头管理 → 局域网扫描；实时看护 → 添加摄像头 |
-| 米家账号与设备（7） | `GET/POST/DELETE /mi/creds`；`GET /mi/devices`；`POST /mi/login/start`；`POST /mi/login/send-code`；`POST /mi/login/verify` | 设置与状态 → 系统设置 → 小米账号与设备接入、二次验证、断开账号、高级凭据导入；摄像头管理 → 米家账号导入 |
-| 告警事件（5） | `GET /events`；`GET /events/stream`；`GET/POST /events/{id}`；`POST /events/clear` | 事件时间线 → 筛选、详情、确认/误报、清空；SSE 驱动全局实时通知与连接状态；录像回放 → 事件定位 |
-| 通知队列（2） | `GET /outbox`；`POST /outbox/{id}/retry` | 设置与状态 → 系统设置 → 通知 Outbox / 重试队列 |
+| 米家账号与设备（7） | `GET/POST/DELETE /mi/creds`；`GET /mi/devices`；`POST /mi/login/start`；`POST /mi/login/send-code`；`POST /mi/login/verify` | 系统设置 → 米家接入，支持小米账号登录、二次验证、查看与接入云端设备、断开账号。手动凭据导入保留 API |
+| 告警事件（5） | `GET /events`；`GET /events/stream`；`GET/POST /events/{id}`；`POST /events/clear` | 事件时间线 → 筛选、详情、确认/误报；旧 clear 已废弃为 410，历史清理转到清理中心；SSE 驱动全局实时通知与连接状态；录像回放 → 事件定位 |
+| 通知队列（2） | `GET /outbox`；`POST /outbox/{id}/retry` | 设置与状态 → 系统设置 → 通知渠道 → 测试与投递记录 |
 | 媒体读取（1） | `GET /media/{ref}` | 事件图片、片段播放、录像、标定底图的 URL 读取；由媒体控件使用 |
 | 看护日报（1） | `GET /reports/daily` | 主导航 → 看护日报 → 按日期查看统计与热力图 |
-| 通知与检测设置（3） | `GET/PUT /settings/notifications`；`POST /settings/test-notify` | 设置与状态 → 系统设置 → 通知渠道与检测模型开关、发送测试通知；分析服务 → 检测置信度 |
+| 通知与检测设置 | `GET/PATCH /settings/notifications`；`POST /settings/test-notify` | 系统设置 → 通知渠道；分析服务 → 检测器与默认帧率、检测置信度 |
 | 内置告警（2） | `GET/PUT /settings/alerts` | 智能配置 → 内置告警；兼容同一份版本化内置配置 |
-| 自定义规则（8） | `GET /alert-capabilities`；`GET/POST /alert-rules`；`GET/PUT/DELETE /alert-rules/{id}`；`POST /alert-rules/validate`；`POST /alert-rules/{id}/simulate` | 智能配置 → 自定义规则 → 能力状态、模板、列表/编辑/复制/归档、摘要校验和历史试运行 |
+| 自定义规则（10） | `GET /alert-capabilities`；`GET/POST /alert-rules`；`GET/PUT/DELETE /alert-rules/{id}`；`POST /alert-rules/validate`；`POST /alert-rules/{id}/simulate`；`POST /alert-rules/simulate`；`POST /alert-rule-matches/{id}/retry` | 自定义规则支持已保存规则和草稿的历史试运行。数据库管理的「告警交付故障」支持重试 |
 | 区域类型（2） | `GET/PUT /settings/zone-types` | 智能配置 → 区域标定 → 区域类型设置；旧浏览器类型迁入服务端 |
-| 服务状态（2） | `GET /system/status`；`GET /analyzer/status` | 设置与状态 → 系统设置中的健康状态、分析服务、go2rtc 与米家；实时看护和摄像头分析状态 |
+| 服务状态（2） | `GET /system/status`；`GET /analyzer/status` | 实时看护 → 服务与分析状态；设置与状态 → 分析服务 |
 | 数据库管理（4） | `GET /database`；`GET /database/tables/{table}`；`POST /database/cleanup/preview`；`POST /database/cleanup` | 数据与存储 → 数据库 → 概览、表记录与详情、清理预览及确认 |
 | 对象存储（4） | `GET /storage`；`GET /storage/objects`；`POST /storage/cleanup/preview`；`POST /storage/cleanup` | 数据与存储 → 对象存储 → 用量、文件夹浏览、清理预览及确认 |
-| 录像管理（5） | `GET /recordings/storage`；`POST /recordings/archive`；`POST /recordings/exports`；`POST /recordings/cleanup/preview`；`POST /recordings/cleanup` | 对象存储/录像回放 → 录像管理与上传、历史录像清理；录像回放 → 选择时间段导出 |
+| 录像管理（5） | `GET /recordings/storage`；`POST /recordings/archive`；`POST /recordings/exports`；`POST /recordings/cleanup/preview`；`POST /recordings/cleanup` | 对象存储/录像回放 → 录像管理与上传、历史录像预览；录像回放 → 选择时间段导出。旧同步 cleanup 仅保留兼容封装，当前页面不调用 |
+| 录像后台清理（新增 4） | `GET/POST /recordings/cleanup/jobs`；`GET /recordings/cleanup/jobs/{job_id}`；`POST /recordings/cleanup/jobs/{job_id}/cancel` | 清理中心/对象存储/录像回放 → 创建任务、列表恢复与进度结果、停止；单任务详情仅有 API 封装，作为备用重复读取能力，当前页面使用列表 |
 | Redis 管理（5） | `GET /redis`；`GET /redis/keys`；`GET /redis/key`；`POST /redis/cleanup/preview`；`POST /redis/cleanup` | 数据与存储 → Redis → 概览、键列表/详情、缓存清理预览及确认 |
-| 中转与档位检测（5） | `GET /streams/{id}/diagnostics`；`POST /streams/{id}/quality`；`POST /streams/{id}/quality-probes`；`GET/DELETE /streams/{id}/quality-probes/{probe_id}` | 设置与状态 → go2rtc 与米家 → 实际流参数、拉流设置、检测可用档位、进度/结果、取消检测、应用此档；摄像头设置提供跳转 |
+| 中转与档位检测（5） | `GET /streams/{id}/diagnostics`；`POST /streams/{id}/quality`；`POST /streams/{id}/quality-probes`；`GET/DELETE /streams/{id}/quality-probes/{probe_id}` | 设置与状态 → 摄像头中转 → 实际流参数、拉流设置、检测可用档位、进度/结果、取消检测、应用此档；摄像头设置提供跳转 |
 | 模型管理（3） | `GET /analyzer/models`；`POST /analyzer/models/downloads`；`POST /analyzer/models/reload` | 智能配置 → 模型管理 → 系统预设、下载、进度、重试、重载会话；分析服务也读取模型状态 |
 
 ## 本次补齐的入口
 
-`GET /api/streams/{id}/calibrations` 原先只有前端 API 封装，没有页面调用。区域标定页新增“标定版本历史”，按版本倒序显示保存时间、预置位、分辨率、底图和区域叠加，支持刷新；切换摄像头和保存新版本后自动更新。历史内容只供查阅，不改变当前生效标定。
+区域标定页在编辑器下方显示当前摄像头的版本历史。选择版本可查看保存时间、预置位、分辨率、底图和区域叠加，也可与当前配置并排对比。使用旧版会复制它的底图、预置位和区域 ID，保存为新版本后交由分析端应用。删除和批量清理只处理所选摄像头的旧版记录，保留当前配置及底图文件。批量清理先展示拟删除数量和版本范围。
 
 实现位于 `web/src/components/CalibrationHistory.vue`，由 `web/src/views/CalibrationView.vue` 挂载，通过 `web/src/api/client.ts` 的 `getStreamCalibrations` 读取。档位检测目前也已具备完整的前后端实现，入口位于 `XiaomiStreamDiagnostics.vue`，启动、轮询与取消均有对应 BFF 和 media 路由。
 

@@ -6,11 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/ding-butler/mi-butler/bff/internal/store"
 	"math"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ding-butler/mi-butler/bff/internal/store"
 )
 
 type CustomEvaluator struct {
@@ -94,27 +95,30 @@ func (e *CustomEvaluator) Evaluate(ctx context.Context, d DetectionInput, mode s
 				continue
 			}
 		}
-		err = e.st.AdvanceRuleRuntime(ctx, runtimeKey(*r, d, cal), now+86400000, func(raw string) (string, []store.RuleMatchRow, error) {
+		err = e.st.AdvanceRuleRuntime(ctx, runtimeKey(*r, d, cal), cooldownKey(*r, d), now+86400000, func(raw string, lastAlertMS int64) (string, *store.RuleMatchRow, error) {
 			var state runtimeState
 			if raw != "" {
 				if err := json.Unmarshal([]byte(raw), &state); err != nil {
 					return "", nil, err
 				}
 			}
-			cand, _ := advanceRule(*r, &state, d, mode, cal)
+			cand, _ := advanceRule(*r, &state, d, mode, cal, lastAlertMS)
 			encoded, err := json.Marshal(state)
 			if err != nil {
 				return "", nil, err
 			}
-			matches := []store.RuleMatchRow{}
-			if cand != nil {
-				raw, err := json.Marshal(cand)
-				if err != nil {
-					return "", nil, err
-				}
-				matches = append(matches, store.RuleMatchRow{ID: cand.DedupKey, RuleID: r.ID, StreamID: d.StreamID, DetectionEventID: d.EventID, PTS: d.PTS, OccurredAt: d.WallTimeMS, CandidateJSON: string(raw), CreatedAt: now, CooldownKey: cooldownKey(*r, d), CooldownMS: int64(r.Definition.Then.CooldownSeconds) * 1000})
+			if cand == nil {
+				return string(encoded), nil, nil
 			}
-			return string(encoded), matches, nil
+			candidate, err := json.Marshal(cand)
+			if err != nil {
+				return "", nil, err
+			}
+			return string(encoded), &store.RuleMatchRow{
+				ID: cand.DedupKey, RuleID: r.ID, StreamID: d.StreamID,
+				DetectionEventID: d.EventID, PTS: d.PTS, OccurredAt: d.WallTimeMS,
+				CandidateJSON: string(candidate), CreatedAt: now,
+			}, nil
 		})
 		if err != nil {
 			return err
@@ -128,7 +132,12 @@ func runtimeKey(r Rule, d DetectionInput, cal *store.Calibration) string {
 		epoch = cal.Version
 	}
 	entity := d.SessionID + ":" + d.TrackID
-	if !strings.HasPrefix(r.Definition.When.Event, "zone.") {
+	window := r.Definition.When.Window
+	if r.Definition.When.Event == "window.count_reached" && window != nil && window.CountScope != "" {
+		if window.CountScope == "camera" {
+			entity = "camera"
+		}
+	} else if !strings.HasPrefix(r.Definition.When.Event, "zone.") {
 		switch r.Definition.Then.Deduplication {
 		case "rule_camera":
 			entity = "camera"
@@ -173,12 +182,15 @@ func prefilter(def Definition, d DetectionInput) string {
 	if strings.HasPrefix(def.When.Event, "zone.") && (d.BBox == nil || d.TrackID == "" || d.SessionID == "") {
 		return "no_track_geometry"
 	}
+	if def.When.Event == "window.count_reached" && def.When.Window != nil && def.When.Window.CountScope == "target" && (d.TrackID == "" || d.SessionID == "") {
+		return "no_track_geometry"
+	}
 	if d.WallTimeMS <= 0 || d.EventID == "" {
 		return "invalid_observation"
 	}
 	return ""
 }
-func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *store.Calibration) (*Candidate, string) {
+func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *store.Calibration, lastAlertMS int64) (*Candidate, string) {
 	def := r.Definition
 	if reason := prefilter(def, d); reason != "" {
 		return nil, reason
@@ -260,6 +272,7 @@ func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *st
 					s.VisitID = hashID(d.StreamID, d.SessionID, d.TrackID, def.When.ZoneID, s.PendingIDs[0])
 					s.PendingIDs = nil
 					s.DwellMS = 0
+					s.CooldownMS = 0
 					transition = "zone.entered"
 				}
 			}
@@ -287,7 +300,11 @@ func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *st
 		}
 		ev["visit_id"] = s.VisitID
 		ev["entry_wall_ms"] = s.EntryMS
-		ev["observed_duration_ms"] = d.WallTimeMS - s.EntryMS
+		durationEndMS := d.WallTimeMS
+		if transition == "zone.exited" {
+			durationEndMS = s.PendingMS
+		}
+		ev["observed_duration_ms"] = durationEndMS - s.EntryMS
 		ev["duration_estimated"] = true
 		ev["short_gaps_included"] = true
 		ev["entry_detection_event_ids"] = s.EntryIDs
@@ -328,6 +345,7 @@ func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *st
 				next = append(next, hit)
 			}
 		}
+		alreadyAboveThreshold := len(next) >= w.MinHits
 		s.Window = append(next, windowObservation{d.EventID, d.WallTimeMS})
 		if len(s.Window) > 1000 {
 			s.Window = s.Window[len(s.Window)-1000:]
@@ -336,6 +354,9 @@ func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *st
 		ev["window_ms"] = w.WindowMS
 		if len(s.Window) < w.MinHits {
 			return nil, "window_not_reached"
+		}
+		if w.TriggerMode == "threshold_crossing" && alreadyAboveThreshold {
+			return nil, "window_already_reached"
 		}
 	case "attribute.threshold":
 		if !inside {
@@ -386,13 +407,18 @@ func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *st
 		ev["timezone"] = sch.Timezone
 		ev["local_time"] = clock
 	}
-	if s.CooldownMS > 0 && d.WallTimeMS-s.CooldownMS < int64(def.Then.CooldownSeconds)*1000 {
+	if def.Then.Deduplication == "once_per_visit" {
+		lastAlertMS = s.CooldownMS
+	}
+	if def.Then.CooldownSeconds > 0 && lastAlertMS > 0 && d.WallTimeMS-lastAlertMS < int64(def.Then.CooldownSeconds)*1000 {
 		return nil, "cooldown_active"
 	}
 	if def.When.Event == "zone.dwell_threshold" {
 		s.DwellMS = d.WallTimeMS
 	}
-	s.CooldownMS = d.WallTimeMS
+	if def.Then.Deduplication == "once_per_visit" && def.Then.CooldownSeconds > 0 {
+		s.CooldownMS = d.WallTimeMS
+	}
 	identity := d.EventID
 	if strings.HasPrefix(def.When.Event, "zone.") {
 		identity = s.VisitID + ":" + def.When.Event
@@ -481,6 +507,7 @@ func pointInZone(x, y float64, poly [][2]float64) bool {
 }
 func Simulate(def Definition, observations []DetectionInput, mode string, cal *store.Calibration) []SimulationStep {
 	states := map[string]*runtimeState{}
+	cooldowns := map[string]int64{}
 	r := Rule{ID: "simulation", Revision: 1, Definition: def}
 	out := make([]SimulationStep, 0, len(observations))
 	for _, d := range observations {
@@ -490,10 +517,14 @@ func Simulate(def Definition, observations []DetectionInput, mode string, cal *s
 			state = &runtimeState{}
 			states[key] = state
 		}
-		cand, reason := advanceRule(r, state, d, mode, cal)
+		cooldown := cooldownKey(r, d)
+		cand, reason := advanceRule(r, state, d, mode, cal, cooldowns[cooldown])
 		step := SimulationStep{EventID: d.EventID, WallTimeMS: d.WallTimeMS, Matched: cand != nil, Reason: reason}
 		if cand != nil {
 			step.Evidence = cand.Evidence
+			if cooldown != "" {
+				cooldowns[cooldown] = d.WallTimeMS
+			}
 		}
 		out = append(out, step)
 	}
@@ -501,6 +532,9 @@ func Simulate(def Definition, observations []DetectionInput, mode string, cal *s
 }
 
 func cooldownKey(r Rule, d DetectionInput) string {
+	if r.Definition.Then.CooldownSeconds == 0 {
+		return ""
+	}
 	scope := d.StreamID
 	switch r.Definition.Then.Deduplication {
 	case "rule_entity_session":

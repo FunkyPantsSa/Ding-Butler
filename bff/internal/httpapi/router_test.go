@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	analyzerv1 "github.com/ding-butler/mi-butler/api/gen/go/analyzer/v1"
 	"github.com/ding-butler/mi-butler/bff/internal/auth"
 	"github.com/ding-butler/mi-butler/bff/internal/config"
 	"github.com/ding-butler/mi-butler/bff/internal/events"
@@ -23,6 +24,10 @@ import (
 )
 
 func setupTestRouter(t *testing.T) (http.Handler, *events.Consumer, *store.Store, *redis.Client, func()) {
+	return setupTestRouterWithAnalyzer(t, nil)
+}
+
+func setupTestRouterWithAnalyzer(t *testing.T, analyzer analyzerv1.AnalyzerServiceClient) (http.Handler, *events.Consumer, *store.Store, *redis.Client, func()) {
 	t.Helper()
 	mini, err := miniredis.Start("127.0.0.1:0")
 	if err != nil {
@@ -45,7 +50,16 @@ func setupTestRouter(t *testing.T) (http.Handler, *events.Consumer, *store.Store
 	sseHub := events.NewSSEHub()
 	eng := rules.NewDefaultEngine(rdb, st)
 	cons := events.NewConsumer(st, rdb, eng, nil, sseHub)
-	mgr := stream.NewManager(st, rdb, nil, nil)
+	mgr := stream.NewManager(st, rdb, nil, analyzer)
+	if analyzer != nil {
+		camera, err := st.GetStream(context.Background(), "cam1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.StartStream(context.Background(), *camera); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rep := report.NewGenerator(st, rdb)
 
 	h := NewRouter(cfg, st, rdb, authMgr, mgr, cons, sseHub, rep, nil, nil)
@@ -78,7 +92,7 @@ func simulatedDetection(t *testing.T, rdb *redis.Client, kind string, calVersion
 }
 
 func TestEndToEndRulesCalibrationAndReport(t *testing.T) {
-	h, cons, _, rdb, cleanup := setupTestRouter(t)
+	h, cons, _, rdb, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
 	defer cleanup()
 
 	// 1. Default seeded stream exists

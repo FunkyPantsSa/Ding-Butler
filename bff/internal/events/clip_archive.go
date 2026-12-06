@@ -2,6 +2,8 @@ package events
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -14,6 +16,7 @@ import (
 )
 
 const clipArchiveTimeout = 90 * time.Second
+const recordedSnapshotTimeout = 15 * time.Second
 
 // RunClipArchiver is independent of detection ingestion and notification
 // delivery. SQLite leases retain unfinished jobs across service restarts.
@@ -29,7 +32,7 @@ func (c *Consumer) RunClipArchiver(ctx context.Context) {
 			var claimFailedAt time.Time
 			for ctx.Err() == nil {
 				now := time.Now()
-				job, err := c.st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(clipArchiveTimeout+10*time.Second).UnixMilli())
+				job, err := c.st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(clipArchiveTimeout+recordedSnapshotTimeout+10*time.Second).UnixMilli())
 				if err != nil && ctx.Err() == nil && claimFailedAt.IsZero() {
 					claimFailedAt = time.Now()
 					log.Printf("[events] claim clip archive failed reason=%q", store.ConnectionFailureReason(err))
@@ -56,6 +59,7 @@ func (c *Consumer) archiveClip(ctx context.Context, job *store.ClipJob) {
 	started := time.Now()
 	log.Printf("[events] clip archive started event_id=%q stream_id=%q attempt=%d", job.BusinessEventID, job.StreamID, job.Attempts)
 	var archiveErr error
+	var clip *mediav1.ClipAck
 	stage := "export"
 	if job.Attempts > 5 {
 		archiveErr = fmt.Errorf("archive interrupted on final attempt")
@@ -63,31 +67,31 @@ func (c *Consumer) archiveClip(ctx context.Context, job *store.ClipJob) {
 		exportCtx, cancel := context.WithTimeout(ctx, clipArchiveTimeout)
 		// Detector PTS can be relative to a session. Recordings are indexed by
 		// wall clock, so using occurred_at is required for the correct window.
-		clip, err := c.mediaClient.ExportClip(exportCtx, &mediav1.ExportClipRequest{
+		clip, archiveErr = c.mediaClient.ExportClip(exportCtx, &mediav1.ExportClipRequest{
 			StreamId: job.StreamID, StartPts: job.OccurredAt, EndPts: job.OccurredAt,
 			PreMs: 25000, PostMs: 25000,
 		})
 		cancel()
-		archiveErr = err
-		if err == nil {
-			if clip == nil || clip.Path == "" {
-				archiveErr = fmt.Errorf("media returned an empty clip")
-			} else {
-				stage = "attach_reference"
-				attached, err := c.st.CompleteClipJob(ctx, job, store.MediaRef{
-					RefID: "ref_clip_" + job.BusinessEventID, Path: clip.Path,
-					StartPTS: job.OccurredAt - 25000, EndPTS: job.OccurredAt + 25000,
-					StartWallMS: clip.StartWallMs, EndWallMS: clip.EndWallMs,
-					CreatedAt: time.Now().UnixMilli(),
-				})
-				archiveErr = err
-				if err == nil {
-					if attached {
-						c.broadcastArchivedEvent(ctx, job.BusinessEventID)
-					}
-					log.Printf("[events] clip archive completed event_id=%q stream_id=%q attempt=%d attached=%t elapsed_ms=%d", job.BusinessEventID, job.StreamID, job.Attempts, attached, time.Since(started).Milliseconds())
-					return
+	}
+	c.recoverRecordedSnapshot(ctx, job)
+	if archiveErr == nil {
+		if clip.GetPath() == "" {
+			archiveErr = fmt.Errorf("media returned an empty clip")
+		} else {
+			stage = "attach_reference"
+			attached, err := c.st.CompleteClipJob(ctx, job, store.MediaRef{
+				RefID: "ref_clip_" + job.BusinessEventID, Path: clip.Path,
+				StartPTS: job.OccurredAt - 25000, EndPTS: job.OccurredAt + 25000,
+				StartWallMS: clip.StartWallMs, EndWallMS: clip.EndWallMs,
+				CreatedAt: time.Now().UnixMilli(),
+			})
+			archiveErr = err
+			if err == nil {
+				if attached {
+					c.broadcastArchivedEvent(ctx, job.BusinessEventID)
 				}
+				log.Printf("[events] clip archive completed event_id=%q stream_id=%q attempt=%d attached=%t elapsed_ms=%d", job.BusinessEventID, job.StreamID, job.Attempts, attached, time.Since(started).Milliseconds())
+				return
 			}
 		}
 	}
@@ -114,6 +118,43 @@ func (c *Consumer) archiveClip(ctx context.Context, job *store.ClipJob) {
 	}
 	log.Printf("[events] clip archive failed event_id=%q stream_id=%q stage=%s attempt=%d terminal=%t retry_ms=%d code=%s elapsed_ms=%d", job.BusinessEventID, job.StreamID, stage, job.Attempts, job.Attempts >= 5, retryMS, status.Code(archiveErr), time.Since(started).Milliseconds())
 	if job.Attempts >= 5 {
+		c.broadcastArchivedEvent(ctx, job.BusinessEventID)
+	}
+}
+
+func (c *Consumer) recoverRecordedSnapshot(ctx context.Context, job *store.ClipJob) {
+	if ctx.Err() != nil {
+		return
+	}
+	refID := "ref_snap_" + job.BusinessEventID
+	if _, err := c.st.GetMediaRef(ctx, refID); !errors.Is(err, sql.ErrNoRows) {
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[events] check snapshot reference failed event_id=%q error_type=%T", job.BusinessEventID, err)
+		}
+		return
+	}
+	frameCtx, cancel := context.WithTimeout(ctx, recordedSnapshotTimeout)
+	defer cancel()
+	snap, err := c.mediaClient.GetSnapshot(frameCtx, &mediav1.GetSnapshotRequest{
+		StreamId: job.StreamID, Purpose: mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT,
+		RecordedWallTimeMs: job.OccurredAt,
+	})
+	if err != nil {
+		log.Printf("[events] recorded snapshot unavailable event_id=%q stream_id=%q code=%s", job.BusinessEventID, job.StreamID, status.Code(err))
+		return
+	}
+	if snap.GetPath() == "" || snap.GetWallTimeMs() != job.OccurredAt {
+		log.Printf("[events] recorded snapshot unavailable event_id=%q stream_id=%q reason=invalid_response", job.BusinessEventID, job.StreamID)
+		return
+	}
+	attached, err := c.st.InsertEventSnapshotRef(ctx, store.MediaRef{
+		RefID: refID, BusinessEventID: job.BusinessEventID, StreamID: job.StreamID,
+		Kind: "snapshot", Path: snap.GetPath(), CreatedAt: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		log.Printf("[events] recorded snapshot reference failed event_id=%q error_type=%T", job.BusinessEventID, err)
+	}
+	if attached {
 		c.broadcastArchivedEvent(ctx, job.BusinessEventID)
 	}
 }

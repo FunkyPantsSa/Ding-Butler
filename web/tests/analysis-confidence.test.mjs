@@ -25,16 +25,18 @@ function mount(api) {
 }
 
 test('confidence changes preserve the latest notification settings and confirm the saved value', async () => {
-  let reads = 0, writes = []
-  const latest = { confidence_threshold: 0.5, channels: ['feishu'], enabled_detectors: ['person', 'fire'], retain_days: 30, feishu_webhook: 'https://example.invalid/new' }
-  const page = mount({ getSettings: async () => ++reads === 1 ? { ...latest, channels: ['console'] } : latest,
-    putSettings: async settings => { writes.push(settings); return { ok: true, settings } } })
+  const writes = []
+  let latest = { confidence_threshold: 0.5, channels: ['console'], enabled_detectors: ['person', 'fire'], retain_days: 30 }
+  const page = mount({ getSettings: async () => latest,
+    updateNotificationSettings: async changes => { writes.push(changes); latest = { ...latest, ...changes }; return { ok: true, settings: latest } } })
   await flush()
   assert.equal(page.state.effectiveThreshold.value, 0.5)
   page.state.draftPercent.value = 70
   assert.equal(page.state.dirty.value, true)
+  latest.channels = ['feishu']
   await page.state.saveThreshold()
-  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{ ...latest, confidence_threshold: 0.7 }])
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{ confidence_threshold: 0.7 }])
+  assert.deepEqual(latest.channels, ['feishu'])
   assert.equal(page.state.effectiveThreshold.value, 0.7)
   assert.equal(page.state.draftPercent.value, 70)
   assert.equal(page.state.saved.value, true)
@@ -45,7 +47,7 @@ test('confidence changes preserve the latest notification settings and confirm t
 
 test('confidence save failures keep the draft and previously saved threshold', async () => {
   const page = mount({ getSettings: async () => ({ confidence_threshold: 0.5 }),
-    putSettings: async () => { throw new Error('{"error":"保存失败"}') } })
+    updateNotificationSettings: async () => { throw new Error('{"error":"保存失败"}') } })
   await flush()
   page.state.draftPercent.value = 85
   await page.state.saveThreshold()
@@ -62,7 +64,7 @@ test('confidence save failures keep the draft and previously saved threshold', a
 test('configuration loading can retry independently and invalid drafts never reach the API', async () => {
   let reads = 0, writes = 0
   const page = mount({ getSettings: async () => { if (++reads === 1) throw new Error('网络不可用'); return { confidence_threshold: 0.6 } },
-    putSettings: async () => { writes++; return { ok: true } } })
+    updateNotificationSettings: async () => { writes++; return { ok: true } } })
   await flush()
   assert.equal(page.state.loaded.value, false)
   assert.match(page.state.loadError.value, /网络不可用/)
@@ -79,26 +81,26 @@ test('configuration loading can retry independently and invalid drafts never rea
   page.dispose()
 })
 
-test('pending confidence saves cannot duplicate requests or submit after leaving the page', async () => {
-  const latest = deferred()
-  let reads = 0, writes = 0
-  const page = mount({ getSettings: () => ++reads === 1 ? Promise.resolve({ confidence_threshold: 0.5 }) : latest.promise,
-    putSettings: async settings => { writes++; return { ok: true, settings } } })
+test('pending confidence saves cannot duplicate requests or update the page after leaving', async () => {
+  const response = deferred()
+  let writes = 0
+  const page = mount({ getSettings: async () => ({ confidence_threshold: 0.5 }),
+    updateNotificationSettings: () => { writes++; return response.promise } })
   await flush()
   page.state.draftPercent.value = 80
   const pending = page.state.saveThreshold()
   await page.state.saveThreshold()
-  assert.equal(reads, 2)
+  assert.equal(writes, 1)
   page.dispose()
-  latest.resolve({ confidence_threshold: 0.5, channels: ['console'] })
+  response.resolve({ ok: true, settings: { confidence_threshold: 0.8 } })
   await pending
-  assert.equal(writes, 0)
+  assert.equal(writes, 1)
   assert.equal(page.events.length, 1)
 })
 
 test('an unconfirmed confidence save never reports success', async () => {
   const page = mount({ getSettings: async () => ({ confidence_threshold: 0.5 }),
-    putSettings: async () => ({ ok: false }) })
+    updateNotificationSettings: async () => ({ ok: false }) })
   await flush()
   page.state.draftPercent.value = 75
   await page.state.saveThreshold()

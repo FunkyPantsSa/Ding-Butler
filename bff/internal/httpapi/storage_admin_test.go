@@ -24,6 +24,12 @@ func TestStorageAdminRoutesRequireAuthentication(t *testing.T) {
 		{http.MethodGet, "/api/storage/objects"},
 		{http.MethodPost, "/api/storage/cleanup/preview"},
 		{http.MethodPost, "/api/storage/cleanup"},
+		{http.MethodGet, "/api/storage/retention/policy"},
+		{http.MethodPost, "/api/storage/retention/policy"},
+		{http.MethodPost, "/api/storage/retention/preview"},
+		{http.MethodGet, "/api/storage/retention/jobs"},
+		{http.MethodPost, "/api/storage/retention/jobs"},
+		{http.MethodPost, "/api/storage/retention/jobs/06051492-219c-4099-a90f-d771c2f0de4b/resume"},
 	} {
 		reply := httptest.NewRecorder()
 		router.ServeHTTP(reply, httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(`{}`)))
@@ -174,5 +180,55 @@ func TestStorageAdminProxyDerivesServiceTokenWithoutSendingSigningSecret(t *test
 	router.ServeHTTP(reply, httptest.NewRequest(http.MethodGet, "/api/storage/objects?directory=", nil))
 	if reply.Code != http.StatusOK {
 		t.Fatalf("derived service token proxy=%d %s", reply.Code, reply.Body)
+	}
+}
+
+func TestRetentionProxyForwardsOnlyManagedJobPaths(t *testing.T) {
+	const jobID = "06051492-219c-4099-a90f-d771c2f0de4b"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer test-media-service-secret" {
+			t.Errorf("unexpected cleanup proxy request: %s", r.URL)
+		}
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/storage/retention/policy":
+			if r.Method != http.MethodPost || string(body) != `{"enabled":true,"retain_hours":3}` {
+				t.Errorf("policy payload %q", body)
+			}
+		case "/storage/retention/preview":
+			if r.Method != http.MethodPost || string(body) != `{"retain_hours":3}` {
+				t.Errorf("preview payload %q", body)
+			}
+		case "/storage/retention/jobs/" + jobID + "/resume":
+			if r.Method != http.MethodPost || string(body) != `{"confirm":true}` {
+				t.Errorf("resume payload %q", body)
+			}
+		case "/storage/retention/jobs/" + jobID:
+			if r.Method != http.MethodGet {
+				t.Errorf("job method %s", r.Method)
+			}
+		default:
+			t.Errorf("unknown target %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"before_ms":1796500000000}`))
+	}))
+	defer upstream.Close()
+	router := storageProxyRouter(upstream.URL, true)
+	for _, call := range []struct{ method, path, body string }{
+		{http.MethodPost, "/policy", `{"enabled":true,"retain_hours":3}`},
+		{http.MethodPost, "/preview", `{"retain_hours":3}`},
+		{http.MethodPost, "/jobs/" + jobID + "/resume", `{"confirm":true}`},
+		{http.MethodGet, "/jobs/" + jobID, ""},
+	} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(call.method, "/api/storage/retention"+call.path+"?bucket=unrelated", strings.NewReader(call.body)))
+		if w.Code != http.StatusOK || w.Body.String() != `{"before_ms":1796500000000}` {
+			t.Fatalf("proxy returned %d: %s", w.Code, w.Body)
+		}
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/storage/retention/jobs/invalid-id", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("invalid job ID returned %d", w.Code)
 	}
 }

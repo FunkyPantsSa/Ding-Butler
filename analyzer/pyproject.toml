@@ -24,6 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["grpcio-tools>=1.80.1", "pytest>=8.0.0", "ruff>=0.4.0"]
+intel-gpu = ["openvino==2025.4.1"]
 
 [tool.setuptools.packages.find]
 include = ["analyzer*"]

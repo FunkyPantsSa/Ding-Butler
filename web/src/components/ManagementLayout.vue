@@ -4,7 +4,7 @@
       <h1>{{ title }}</h1>
       <p>{{ description }}</p>
     </header>
-    <nav class="management-tabs" :class="{ 'four-tabs': tabs.length === 4 }" :aria-label="`${title}功能`">
+    <nav class="management-tabs" :class="{ 'three-tabs': tabs.length === 3, 'four-tabs': tabs.length === 4 }" :aria-label="`${title}功能`">
       <RouterLink v-for="tab in tabs" :key="tab.routeName" :to="{ name: tab.routeName }">
         <span aria-hidden="true">{{ tab.icon }}</span>
         {{ tab.label }}
@@ -53,6 +53,10 @@ defineProps<{
 @media (max-width: 640px) {
   .management-layout { gap: 18px; }
   .management-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+  .management-tabs.three-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .management-tabs a { gap: 6px; padding: 8px 6px; font-size: 13px; }
+}
+@media (max-width: 360px) {
+  .management-tabs.three-tabs a { gap: 3px; padding-inline: 3px; font-size: 12px; }
 }
 </style>

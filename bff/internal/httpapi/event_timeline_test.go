@@ -83,12 +83,41 @@ func TestEventTimelineRejectsInvalidPaginationAndTimeRanges(t *testing.T) {
 	for _, query := range []string{
 		"page=", "page=zero", "page=0", "page=-1", "page=1.5", "page=9223372036854775808", "page=9223372036854775807&page_size=100",
 		"page_size=", "page_size=-1", "page_size=0", "page_size=101", "page_size=1.5",
-		"page=1&from=bad", "page=1&to=-1", "page=1&from=200&to=100",
+		"page=1&from=bad", "page=1&to=-1", "page=1&from=200&to=100", "page=1&severity=critical",
 	} {
 		timelineGET(t, h, "/api/events?"+query, http.StatusBadRequest, nil)
 	}
-	for _, query := range []string{"from=", "from=bad", "from=-1", "to=bad", "to=-1", "from=200&to=100"} {
+	for _, query := range []string{"from=", "from=bad", "from=-1", "to=bad", "to=-1", "from=200&to=100", "severity=critical"} {
 		timelineGET(t, h, "/api/events/stats?"+query, http.StatusBadRequest, nil)
+	}
+}
+
+func TestEventTimelineFiltersSeverityBeforePaginationAndAggregation(t *testing.T) {
+	h, _, st, _, cleanup := setupTestRouter(t)
+	defer cleanup()
+	for i := 0; i < 30; i++ {
+		severity := "medium"
+		if i%3 == 0 {
+			severity = "high"
+		}
+		_, err := st.InsertBusinessEvent(context.Background(), store.BusinessEvent{
+			ID: fmt.Sprintf("risk-%02d", i), StreamID: "cam1", EventType: "fall", Severity: severity,
+			DedupKey: fmt.Sprintf("risk-dedup-%02d", i), Status: "open", OccurredAt: int64(100 + i), CreatedAt: int64(100 + i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	filter := "severity=high&stream_id=cam1&type=fall&from=103&to=124"
+	var page store.BusinessEventPage
+	timelineGET(t, h, "/api/events?page=2&page_size=3&"+filter, 200, &page)
+	if page.Severity != "high" || !page.HasMore || len(page.Events) != 3 || page.Events[0].ID != "risk-15" || page.Events[2].ID != "risk-09" {
+		t.Fatalf("unexpected filtered page: %+v", page)
+	}
+	var stats store.BusinessEventStats
+	timelineGET(t, h, "/api/events/stats?"+filter, 200, &stats)
+	if stats != (store.BusinessEventStats{Severity: "high", Total: 8, Pending: 8, High: 8}) {
+		t.Fatalf("unexpected filtered stats: %+v", stats)
 	}
 }
 

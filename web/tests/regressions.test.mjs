@@ -167,6 +167,26 @@ test('database browser rejects older table replies and clears the previous recor
   assert.equal(state.page.value, 1)
 })
 
+test('database administration reads the initial table once and aborts reads when leaving', async () => {
+  const signals = [], tables = []
+  const loaded = component('src/views/DatabaseView.vue', {
+    getDatabase: async signal => {
+      signals.push(signal)
+      return { driver: 'postgres', tables: [{ name: 'business_events' }], retain_days: 7 }
+    },
+    getDatabaseTable: async (name, page, size, signal) => {
+      signals.push(signal)
+      tables.push(name)
+      return { table: name, page, page_size: size, columns: [], rows: [], total: 0 }
+    },
+  }, {})
+  await loaded.hooks.mounted[0]()
+  assert.deepEqual(tables, ['business_events'])
+  assert.equal(loaded.timers.size + loaded.intervals.size, 0)
+  disposeComponent(loaded)
+  assert.ok(signals.every(signal => signal.aborted))
+})
+
 test('database cleanup supports hourly retention and invalidates previews after parameter edits', async () => {
   const reply = deferred()
   const { state } = component('src/views/DatabaseView.vue', { previewDatabaseCleanup: () => reply.promise }, {})
@@ -223,7 +243,7 @@ test('failed database cleanup cannot report success or reuse a possibly expired 
   state.confirmed.value = true
   await state.executeCleanup()
   assert.equal(state.cleanupMessage.value, '')
-  assert.match(state.cleanupError.value, /清理失败/)
+  assert.match(state.cleanupError.value, /结果待核对.*不要重复提交/)
   assert.equal(state.cleanupPreview.value, null)
   assert.equal(state.confirmed.value, false)
   assert.equal(state.cleaning.value, false)
@@ -1060,6 +1080,40 @@ test('playback auto-start preference is persisted and events are shown oldest fi
   assert.equal(preferences.get('ding-butler.playback.auto-start'), 'true')
 })
 
+test('playback export remains locked across camera changes and discards its stale result', async () => {
+  const pending = deferred()
+  const requests = []
+  const { state } = component('src/views/PlaybackView.vue', {
+    exportRecordings: body => { requests.push(plain(body)); return pending.promise },
+  }, { activeStreamId: 'A' })
+  const end = Date.now() - 60_000
+  state.exportFromTime.value = state.toLocalInput(new Date(end - 60_000))
+  state.exportToTime.value = state.toLocalInput(new Date(end))
+  await vue.nextTick()
+
+  const request = state.exportCurrentRange()
+  assert.equal(requests.length, 1)
+  assert.equal(state.exporting.value, true)
+  state.streamId.value = 'B'
+  state.streamId.value = 'A'
+  assert.equal(state.exporting.value, true, 'changing cameras invalidates results but must not unlock an in-flight POST')
+  const exportRange = [state.exportFromTime.value, state.exportToTime.value]
+  state.fromTime.value = state.toLocalInput(new Date(end - 180_000))
+  state.toTime.value = state.toLocalInput(new Date(end - 120_000))
+  state.activeSeg.value = { stream_id: 'A', codec: 'h264', start_wall_ms: end - 20_000, end_wall_ms: end - 10_000 }
+  state.toggleExport()
+  state.toggleExportPicking()
+  assert.equal(state.pickingExportRange.value, false)
+  assert.deepEqual([state.exportFromTime.value, state.exportToTime.value], exportRange, 'opening the export panel must not edit a pending request')
+  await state.exportCurrentRange()
+  assert.equal(requests.length, 1, 'an unresolved server-side export cannot be duplicated')
+
+  pending.resolve({ export_id: 'old-camera', stream_id: 'A', filename: 'joined.mp4', size_bytes: 10, download_url: 'https://rustfs.invalid/export', expires_at: Date.now() + 60_000 })
+  await request
+  assert.equal(state.recordingExport.value, null, 'the result remains discarded after the camera selection changed')
+  assert.equal(state.exporting.value, false, 'the actual request settling releases the in-flight lock')
+})
+
 test('playback exports an independent interval, preserves it across playback filters, and discards changed-back requests', async () => {
   const pending = deferred()
   const requests = []
@@ -1106,34 +1160,21 @@ test('playback exports an independent interval, preserves it across playback fil
   assert.equal(state.exporting.value, false)
 })
 
-test('export shortcuts copy playback filters explicitly and keep segment endpoints inside retained coverage', async () => {
+test('export range suggestions stay inside both the video coverage and the playback window', () => {
   const { state } = component('src/views/PlaybackView.vue', {}, { activeStreamId: 'A' })
   state.fromTime.value = '2026-12-04T10:00:00'
-  state.toTime.value = '2026-12-04T10:05:00'
-  state.usePlaybackRange()
-  assert.equal(state.exportFromTime.value, state.fromTime.value)
-  assert.equal(state.exportToTime.value, state.toTime.value)
-  assert.equal(state.canUseCurrentSegment.value, false)
+  state.toTime.value = '2026-12-04T10:01:15'
   const start = new Date('2026-12-04T10:01:00').getTime()
-  const end = new Date('2026-12-04T10:01:20').getTime()
-  state.activeSeg.value = { segment_id: 'retained', stream_id: 'A', codec: 'h264', start_wall_ms: start + 123, end_wall_ms: end + 987 }
-  assert.equal(state.canUseCurrentSegment.value, true)
-  state.useCurrentSegmentRange()
+  state.segments.value = [
+    { stream_id: 'A', codec: 'h264', start_wall_ms: start + 123, end_wall_ms: start + 20_987 },
+    { stream_id: 'A', codec: 'mjpeg-mock', start_wall_ms: start - 120_000, end_wall_ms: start + 120_000 },
+  ]
+  state.showExport.value = false
+  state.toggleExport()
   assert.equal(new Date(state.exportFromTime.value).getTime(), start + 1000)
-  assert.equal(new Date(state.exportToTime.value).getTime(), end)
-  assert.equal(state.fromTime.value, '2026-12-04T10:00:00', 'export shortcuts must preserve playback filters')
-  const exported = [state.exportFromTime.value, state.exportToTime.value]
-  for (const segment of [
-    { ...state.activeSeg.value, codec: 'mjpeg-mock' },
-    { ...state.activeSeg.value, mime_type: 'image/jpeg' },
-    { ...state.activeSeg.value, codec: 'event-clip' },
-    { ...state.activeSeg.value, end_wall_ms: start + 900 },
-  ]) {
-    state.activeSeg.value = segment
-    assert.equal(state.canUseCurrentSegment.value, false)
-    state.useCurrentSegmentRange()
-    assert.deepEqual([state.exportFromTime.value, state.exportToTime.value], exported)
-  }
+  assert.equal(new Date(state.exportToTime.value).getTime(), start + 15_000)
+  assert.equal(state.fromTime.value, '2026-12-04T10:00:00')
+  assert.equal(state.toTime.value, '2026-12-04T10:01:15')
 })
 
 test('exports reject invalid independent dates locally and discard a reply after switching cameras', async () => {
@@ -1276,6 +1317,24 @@ test('event links load at the event timestamp without briefly auto-playing the r
   assert.equal(state.activeSeg.value.segment_id, 'event')
   assert.equal(state.startAt.value, 15)
   assert.equal(state.playerAutoStart.value, false)
+  for (const unmount of hooks.unmounted) unmount()
+})
+
+test('report playback links explicitly start the saved clip when automatic playback is off', async () => {
+  const event = { id: 'report-event', stream_id: 'B', occurred_at: 1796092230000, clip_url: '/saved-clip' }
+  const { state, hooks } = component('src/views/PlaybackView.vue', {
+    getEventDetail: async () => event,
+    getSegments: async () => ({ segments: [] }),
+    getEvents: async () => ({ events: [] }),
+  }, { activeStreamId: 'A' }, {}, {
+    query: { event_id: event.id, stream_id: 'B', time: String(event.occurred_at), autoplay: '1' },
+    fullPath: '/playback?event_id=report-event&autoplay=1',
+  }, { localStorage: { getItem: () => 'false' } })
+  const played = []
+  state.preview.value = { play: async () => { played.push(state.activeSeg.value.media_url) } }
+  await hooks.mounted[0]()
+  assert.equal(state.autoStart.value, false)
+  assert.deepEqual(played, ['/saved-clip'])
   for (const unmount of hooks.unmounted) unmount()
 })
 

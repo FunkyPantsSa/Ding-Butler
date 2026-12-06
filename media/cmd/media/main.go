@@ -62,6 +62,7 @@ func main() {
 
 	rtcCfgPath := filepath.Join(filepath.Dir(cfg.RecordDir), "go2rtc.yaml")
 	rtc := go2rtc.NewManager(cfg.Go2RTCBin, cfg.Go2RTCAPI, cfg.InternalRTSPAddr, cfg.WebRTCAddr, rtcCfgPath, cfg.MockFallback)
+	rtc.SetWebRTCCandidate(cfg.WebRTCCandidate)
 	databaseStarted := time.Now()
 	mi, err := miaccount.NewDatabaseManager(miaccount.DatabaseOptions{
 		Driver: cfg.DBDriver, Path: cfg.DBPath, DatabaseURL: cfg.DatabaseURL,

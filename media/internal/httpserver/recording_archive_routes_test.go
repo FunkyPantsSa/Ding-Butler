@@ -52,7 +52,7 @@ func archiveRouteRecorderWithFFmpeg(t *testing.T, ffmpeg string) (*recorder.Reco
 func TestRecordingArchiveAndStatusRequireMediaManagementAuthentication(t *testing.T) {
 	for _, secret := range []string{"test-archive-management-secret", ""} {
 		router := New(config.Config{ServiceToken: secret}, nil, nil, nil, nil, nil)
-		for _, endpoint := range []struct{ method, path string }{{http.MethodGet, "/recordings/storage"}, {http.MethodPost, "/recordings/archive"}, {http.MethodPost, "/recordings/exports"}} {
+		for _, endpoint := range []struct{ method, path string }{{http.MethodGet, "/recordings/storage"}, {http.MethodPost, "/recordings/storage/cache"}, {http.MethodPost, "/recordings/archive"}, {http.MethodPost, "/recordings/exports"}} {
 			for _, auth := range []string{"", "Bearer wrong"} {
 				req := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(`{}`))
 				req.Header.Set("Authorization", auth)
@@ -63,6 +63,28 @@ func TestRecordingArchiveAndStatusRequireMediaManagementAuthentication(t *testin
 				}
 			}
 		}
+	}
+}
+
+func TestRecordingCacheSettingsValidateAndUpdateStorageStatus(t *testing.T) {
+	rec, _, _ := archiveRouteRecorder(t)
+	router := New(config.Config{ServiceToken: "test-archive-management-secret"}, nil, nil, nil, rec, nil)
+	path := "/recordings/storage/cache"
+	for _, body := range []string{`{}`, `null`, `{"local_cache_minutes":9}`, `{"local_cache_minutes":525601}`, `{"local_cache_minutes":30.5}`, `{"local_cache_minutes":"30"}`, `{"local_cache_minutes":30,"unknown":0}`} {
+		reply := archiveRouteRequest(router, http.MethodPost, path, body)
+		if reply.Code != http.StatusBadRequest {
+			t.Fatalf("accepted invalid setting %s: %d", body, reply.Code)
+		}
+	}
+	reply := archiveRouteRequest(router, http.MethodPost, path, `{"local_cache_minutes":30}`)
+	var policy recorder.RecordingCachePolicy
+	if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &policy) != nil || policy.LocalCacheMinutes != 30 || policy.ManagedByUnified {
+		t.Fatalf("cache save response %d %s", reply.Code, reply.Body.String())
+	}
+	reply = archiveRouteRequest(router, http.MethodGet, "/recordings/storage", "")
+	var status recorder.RecordingStorageStatus
+	if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &status) != nil || status.LocalCacheMinutes != 30 {
+		t.Fatalf("storage status did not use saved minutes: %d %s", reply.Code, reply.Body.String())
 	}
 }
 

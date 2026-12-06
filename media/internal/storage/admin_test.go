@@ -46,6 +46,20 @@ func TestAdminLocalListsPaginatesAndCleansOnlyUnreferencedExpiredMedia(t *testin
 	if err != nil || overview.ObjectsCount != 8 || overview.ProtectedCount != 5 || overview.ReferencedCount != 1 || overview.Partial {
 		t.Fatalf("overview=%+v err=%v", overview, err)
 	}
+	var objects, protected, referenced int
+	var bytes int64
+	for _, kind := range overview.Kinds {
+		objects += kind.ObjectsCount
+		protected += kind.ProtectedCount
+		referenced += kind.ReferencedCount
+		bytes += kind.SizeBytes
+		if kind.NewestAt <= 0 || (kind.Kind == "snapshot" && (kind.ObjectsCount != 2 || kind.SizeBytes != 10)) {
+			t.Fatalf("unexpected kind stats: %+v", kind)
+		}
+	}
+	if objects != overview.ObjectsCount || protected != overview.ProtectedCount || referenced != overview.ReferencedCount || bytes != overview.SizeBytes {
+		t.Fatalf("kind breakdown does not reconcile: %+v", overview)
+	}
 	keys := make(map[string]bool)
 	cursor := ""
 	for pageIndex := 0; pageIndex < 10; pageIndex++ {
@@ -87,6 +101,16 @@ func TestAdminLocalListsPaginatesAndCleansOnlyUnreferencedExpiredMedia(t *testin
 		if wantDeleted != errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s deletion mismatch: %v", key, err)
 		}
+	}
+}
+
+func TestAdminOverviewSeparatesScanAndReferenceLimits(t *testing.T) {
+	key := "images/snapshots/cam/snap_old.jpg"
+	a := NewAdmin(nil, func(context.Context, string) (bool, error) { return false, errors.New("database unavailable") })
+	a.backend = &fakeAdminBackend{objects: map[string]Object{key: {Key: key, SizeBytes: 2}}}
+	result, err := a.Overview(context.Background())
+	if err != nil || !result.Partial || result.ScanLimited || result.UnverifiedCount != 1 || result.ProtectedCount != 1 {
+		t.Fatalf("reference verification failure should preserve counts: %+v %v", result, err)
 	}
 }
 

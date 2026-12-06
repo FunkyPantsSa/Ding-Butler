@@ -129,10 +129,11 @@ class DetectorPipeline:
             right, bottom = min(1.0, x2 / w), min(1.0, y2 / h)
             if right <= left or bottom <= top:
                 continue
+            species = {CAT: "cat", DOG: "dog"}.get(detection["cls"])
             preview.append(self._make_event(
                 session_id, stream_id, kind, detection["score"],
                 {"x": left, "y": top, "w": right - left, "h": bottom - top},
-                "", pts_ms, int(now * 1000), calibration_version, {},
+                "", pts_ms, int(now * 1000), calibration_version, {"species": species} if species else {},
             ))
 
         tracks = self.tracker.update(raw_dets, now=now)

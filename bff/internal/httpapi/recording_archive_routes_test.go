@@ -12,7 +12,7 @@ import (
 func TestRecordingArchiveAndStatusRoutesAuthenticateAndConstrainForwarding(t *testing.T) {
 	for _, endpoint := range []struct {
 		method, path, body string
-	}{{http.MethodGet, "/recordings/storage", ""}, {http.MethodPost, "/recordings/archive", `{}`}, {http.MethodPost, "/recordings/exports", `{"stream_id":"cam1","start_wall_ms":1,"end_wall_ms":2}`}} {
+	}{{http.MethodGet, "/recordings/storage", ""}, {http.MethodPost, "/recordings/storage/cache", `{"local_cache_minutes":30}`}, {http.MethodPost, "/recordings/archive", `{}`}, {http.MethodPost, "/recordings/exports", `{"stream_id":"cam1","start_wall_ms":1,"end_wall_ms":2}`}} {
 		t.Run(endpoint.path, func(t *testing.T) {
 			var calls atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

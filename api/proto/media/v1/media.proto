@@ -61,12 +61,17 @@ message GetSnapshotRequest {
   string stream_id = 1;
   int64 pts = 2;
   SnapshotPurpose purpose = 3;
+  bool include_detection_boxes = 4;
+  // For event snapshots only. Extract a frame from the indexed recording at
+  // this wall-clock time instead of taking a new frame from the live camera.
+  int64 recorded_wall_time_ms = 5;
 }
 
 message SnapshotAck {
   string path = 1;
   int64 wall_time_ms = 2;
   int64 pts = 3;
+  string annotated_path = 4;
 }
 
 message ExportClipRequest {

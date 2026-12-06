@@ -57,6 +57,13 @@ test('event API detects an outdated backend and safely addresses event details',
   await assert.rejects(old.client.api.getEvents({ page: '1', page_size: '20' }), /后端服务版本尚未更新.*分页/)
   assert.deepEqual(JSON.parse(JSON.stringify(await old.client.api.getEvents())), { events: [] })
 
+  const unfiltered = harness(async () => new Response('{"events":[],"page":1,"page_size":10,"has_more":false}'))
+  await assert.rejects(unfiltered.client.api.getEvents({ page: '1', severity: 'high' }), /重启后端服务后使用风险筛选/)
+  await assert.rejects(unfiltered.client.api.getEventStats({ severity: 'high' }), /重启后端服务后使用风险筛选/)
+
+  const filtered = harness(async () => new Response('{"events":[],"page":1,"page_size":10,"has_more":false,"severity":"high"}'))
+  assert.equal((await filtered.client.api.getEvents({ page: '1', severity: 'high' })).severity, 'high')
+
   const stats = harness(async () => new Response('{"error":"event not found"}', { status: 404, headers: { 'X-Request-ID': 'outdated-request' } }))
   await assert.rejects(stats.client.api.getEventStats(), error => /后端服务版本尚未更新.*统计/.test(error.message) && error.requestId === 'outdated-request')
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	analyzerv1 "github.com/ding-butler/mi-butler/api/gen/go/analyzer/v1"
+	commonv1 "github.com/ding-butler/mi-butler/api/gen/go/common/v1"
 	mediav1 "github.com/ding-butler/mi-butler/api/gen/go/media/v1"
 	"github.com/ding-butler/mi-butler/bff/internal/miniredis"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
@@ -24,6 +25,10 @@ func (m *mediaMock) EnsureStream(_ context.Context, _ *mediav1.EnsureStreamReque
 	return &mediav1.StreamInfo{InternalRtspUrl: "mock://cam1"}, nil
 }
 
+func (m *mediaMock) Health(context.Context, *commonv1.Empty, ...grpc.CallOption) (*commonv1.HealthAck, error) {
+	return &commonv1.HealthAck{}, nil
+}
+
 type analyzerMock struct {
 	analyzerv1.AnalyzerServiceClient
 	opened  int
@@ -36,6 +41,10 @@ func (m *analyzerMock) OpenSession(_ context.Context, req *analyzerv1.OpenSessio
 	m.request = req
 	m.options = opts
 	return &analyzerv1.SessionAck{}, nil
+}
+
+func (m *analyzerMock) Heartbeat(_ context.Context, req *analyzerv1.HeartbeatRequest, _ ...grpc.CallOption) (*analyzerv1.HeartbeatAck, error) {
+	return &analyzerv1.HeartbeatAck{SessionId: req.SessionId, Status: "running"}, nil
 }
 
 func TestExplicitEmptyDetectorSelectionIsPreserved(t *testing.T) {

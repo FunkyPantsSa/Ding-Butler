@@ -132,6 +132,10 @@ func openMediaParent(dataRoot, key string) (*os.Root, string, error) {
 	if !managedTree(key) {
 		return nil, "", ErrObjectChanged
 	}
+	return openRelativeMediaParent(dataRoot, key)
+}
+
+func openRelativeMediaParent(dataRoot, key string) (*os.Root, string, error) {
 	root, err := openDataRoot(dataRoot)
 	if err != nil {
 		return nil, "", err

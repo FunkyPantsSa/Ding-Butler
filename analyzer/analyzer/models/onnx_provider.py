@@ -35,8 +35,16 @@ def execution_providers(
     return ["CPUExecutionProvider"]
 
 
-def create_inference_session(model_path: str, session_options=None):
+def intel_gpu_enabled() -> bool:
+    return os.getenv("ANALYZER_BACKEND") == "openvino-gpu"
+
+
+def create_inference_session(model_path: str, session_options=None, *, input_shape=None):
     """Create an ONNX session using the preferred backend, falling back on init errors."""
+    if intel_gpu_enabled():
+        from analyzer.models.openvino_gpu import OpenVINOSession
+
+        return OpenVINOSession(model_path, input_shape)
     providers = execution_providers()
     try:
         session = ort.InferenceSession(model_path, session_options, providers=providers)

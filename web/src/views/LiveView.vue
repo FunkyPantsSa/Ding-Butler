@@ -160,8 +160,8 @@
         </details>
       </div>
 
-      <div v-if="snapPreview" class="modal-mask" @click.self="snapPreview = ''">
-        <div class="modal-card">
+      <div v-if="snapPreview" class="modal-mask" v-escape-dismiss="() => { snapPreview = '' }" @click.self="snapPreview = ''">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-label="实时抓拍快照">
           <div class="header-row">
             <strong>实时抓拍快照</strong>
             <button class="btn" @click="snapPreview = ''">关闭</button>
@@ -170,8 +170,8 @@
         </div>
       </div>
 
-      <div v-if="formOpen" class="modal-mask" @click.self="formOpen = false">
-        <div class="modal-card">
+      <div v-if="formOpen" class="modal-mask" v-escape-dismiss="() => { formOpen = false }" @click.self="formOpen = false">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-label="摄像头设置">
           <div class="header-row" style="margin-bottom:10px">
             <strong>{{ isEditing ? '编辑摄像头' : '接入新摄像头' }}</strong>
             <button class="btn" @click="formOpen = false">关闭</button>

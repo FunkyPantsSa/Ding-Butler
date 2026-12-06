@@ -65,13 +65,44 @@ func (m *archiveMediaClient) ExportClip(ctx context.Context, req *mediav1.Export
 	return m.export(ctx, req)
 }
 
+func TestQQBoxedSnapshotKeepsOriginalEventPicture(t *testing.T) {
+	c, st, _ := setupDurableConsumer(t)
+	ctx := context.Background()
+	if err := st.PutSetting(ctx, "notifications", `{"channels":["qq"],"qq_bot":{"include_snapshot":true,"include_detection_boxes":true}}`); err != nil {
+		t.Fatal(err)
+	}
+	const rawPath = "images/events/cam1/snap_original.jpg"
+	const annotatedPath = "images/events/cam1/snap_boxed.jpg"
+	c.mediaClient = &archiveMediaClient{snapshot: func(_ context.Context, req *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
+		if !req.GetIncludeDetectionBoxes() {
+			t.Error("QQ annotation setting did not request a boxed snapshot")
+		}
+		return &mediav1.SnapshotAck{Path: rawPath, AnnotatedPath: annotatedPath}, nil
+	}}
+	now := time.Now().UnixMilli()
+	if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "fire", Severity: "high", DedupKey: "qq_boxes"}, "det_boxes", now, now); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ListBusinessEvents(ctx, "cam1", "fire", 0, 0, 1)
+	if err != nil || len(events) != 1 || events[0].SnapshotURL != "/api/media/ref_snap_"+events[0].ID {
+		t.Fatalf("timeline did not keep the original snapshot: %+v %v", events, err)
+	}
+	ref, err := st.GetMediaRef(ctx, "ref_snap_boxed_"+events[0].ID)
+	if err != nil || ref.Kind != "annotated_snapshot" || ref.Path != annotatedPath {
+		t.Fatalf("boxed snapshot was not persisted for delivery: %+v %v", ref, err)
+	}
+}
+
 func TestSlowSnapshotCannotRegressArchivedClipOrDuplicateNotifications(t *testing.T) {
 	c, st, _ := setupDurableConsumer(t)
 	ctx := context.Background()
 	snapshotStarted := make(chan struct{})
 	finishSnapshot := make(chan struct{})
 	c.mediaClient = &archiveMediaClient{
-		snapshot: func(ctx context.Context, _ *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
+		snapshot: func(ctx context.Context, req *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
+			if req.GetRecordedWallTimeMs() > 0 {
+				return nil, status.Error(codes.NotFound, "recording unavailable")
+			}
 			close(snapshotStarted)
 			select {
 			case <-finishSnapshot:
@@ -120,6 +151,44 @@ func TestSlowSnapshotCannotRegressArchivedClipOrDuplicateNotifications(t *testin
 		}
 	}
 	assertAlertCount(t, st, 1)
+}
+
+func TestClipWorkerRecoversMissingSnapshotEvenWhenClipExportFails(t *testing.T) {
+	c, st, _ := setupDurableConsumer(t)
+	ctx := context.Background()
+	eventTime := time.Now().Add(-time.Minute).UnixMilli()
+	const framePath = "images/events/cam1/recorded.jpg"
+	c.mediaClient = &archiveMediaClient{
+		snapshot: func(_ context.Context, req *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
+			if req.GetRecordedWallTimeMs() == 0 {
+				return nil, status.Error(codes.DeadlineExceeded, "live snapshot timed out")
+			}
+			if req.GetStreamId() != "cam1" || req.GetRecordedWallTimeMs() != eventTime {
+				t.Fatalf("snapshot must use the original event time and camera: %+v", req)
+			}
+			return &mediav1.SnapshotAck{Path: framePath, WallTimeMs: eventTime}, nil
+		},
+		export: func(context.Context, *mediav1.ExportClipRequest) (*mediav1.ClipAck, error) {
+			return nil, status.Error(codes.FailedPrecondition, "post-event recordings are missing")
+		},
+	}
+	if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "cat_zone", Severity: "low", DedupKey: "snapshot_recovery"}, "det_recovery", 123, eventTime); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	job, err := st.ClaimClipJob(ctx, now.UnixMilli(), now.Add(time.Minute).UnixMilli())
+	if err != nil || job == nil {
+		t.Fatalf("claim job: %v, %v", job, err)
+	}
+	c.archiveClip(ctx, job)
+	ref, err := st.GetMediaRef(ctx, "ref_snap_"+job.BusinessEventID)
+	if err != nil || ref.Path != framePath {
+		t.Fatalf("missing recorded snapshot: %+v, %v", ref, err)
+	}
+	event, err := st.GetBusinessEvent(ctx, job.BusinessEventID)
+	if err != nil || event.SnapshotURL == "" || event.ClipStatus != "failed" {
+		t.Fatalf("incorrect event media state: %+v, %v", event, err)
+	}
 }
 
 func TestClipArchiveIsDurableIndependentOfDetectionRequestAndUsesWallTime(t *testing.T) {

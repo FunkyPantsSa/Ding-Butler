@@ -1,71 +1,92 @@
 <template>
-  <div class="database-view">
-    <header class="top-bar">
-      <div><h2>数据库与数据清理</h2><p class="muted">查看记录分布，按保留时间清理历史数据。</p></div>
-      <button class="btn" :disabled="overviewLoading || cleaning" @click="refresh">{{ overviewLoading ? '刷新中…' : '刷新数据' }}</button>
+  <div class="database-view admin-dashboard">
+    <header class="card admin-hero">
+      <div><h2>{{ overview ? driverLabel : '数据库管理' }}</h2><p class="muted">数据库状态、表占用与记录浏览</p></div>
+      <div class="admin-refresh">
+        <time v-if="loadedAt" :datetime="new Date(loadedAt).toISOString()">上次更新 {{ formatTime(loadedAt) }}</time>
+        <button class="btn" :disabled="overviewLoading || tableLoading || cleaning" @click="refresh">{{ overviewLoading || tableLoading ? '刷新中…' : '刷新数据' }}</button>
+      </div>
     </header>
     <p v-if="overviewError" class="error" role="alert">{{ overviewError }}</p>
 
     <template v-if="overview">
-      <div class="metrics">
-        <div class="card"><span class="muted">当前数据库</span><strong>{{ driverLabel }}</strong></div>
-        <div class="card"><span class="muted">数据库占用</span><strong>{{ formatBytes(overview.size_bytes) }}</strong><small class="muted">{{ overview.size_kind === 'database' ? '数据库整体大小' : '数据库文件与索引' }}，不含媒体文件</small></div>
-        <div class="card"><span class="muted">当前记录总数</span><strong>{{ formatCount(totalRows) }}</strong><small class="muted">{{ overview.tables.length }} 张业务表</small></div>
-      </div>
+      <dl class="admin-metrics" aria-label="数据库概览">
+        <div><dt>数据库大小</dt><dd>{{ formatBytes(overview.size_bytes) }}</dd><small>{{ overview.size_kind === 'database' ? '当前库的全部数据与索引' : 'SQLite 已分配空间' }}</small></div>
+        <div><dt>业务记录</dt><dd>{{ formatCount(totalRows) }}</dd><small>{{ overview.tables.length }} 张可浏览表</small></div>
+        <div v-if="isPostgres"><dt>当前库连接数</dt><dd>{{ overview.postgres ? formatCount(overview.postgres.connections) : '—' }}</dd><small>含空闲连接</small></div>
+        <div v-else><dt>可复用页空间</dt><dd>{{ overview.sqlite ? formatBytes(overview.sqlite.free_bytes) : '—' }}</dd><small>SQLite 空闲页</small></div>
+        <div><dt>原始检测保留期</dt><dd>{{ formatCount(overview.retain_days) }} 天</dd><small>数据库自动清理</small></div>
+      </dl>
 
-      <section class="card explanation">
-        <h3>数据为什么会增长？</h3>
-        <p>分析器会持续写入原始检测结果，同一摄像头每秒可能产生多条记录；告警、通知投递记录、抓拍与录像索引也会逐步累积。图片和视频存放在媒体目录或对象存储中。</p>
-        <p class="muted">自动清理使用设置中的 {{ overview.retain_days }} 天保留期。下方手动清理只删除数据库记录，不删除图片、视频或对象存储文件。删除告警媒体引用后，相关历史媒体将无法从页面访问。</p>
-        <p class="muted">回收 RustFS / S3 或本地媒体空间：先清理下方“原始检测与已完成历史”，再前往 <RouterLink to="/storage">对象存储与媒体清理</RouterLink> 预览并删除已解除引用的过期文件。<RouterLink to="/playback">录像分段清理</RouterLink> 在录像回放页单独操作。</p>
-        <ul v-if="overview.notes?.length" class="muted"><li v-for="note in overview.notes" :key="note">{{ note }}</li></ul>
-        <details>
-          <summary>切换 SQLite / PostgreSQL</summary>
-          <p>在服务端环境配置中选择数据库，重启 BFF 和 media 后生效。两个服务需连接同一个数据库；切换后不会自动迁移旧数据。</p>
-          <pre>SQLite：BFF_DB_DRIVER=sqlite / MEDIA_DB_DRIVER=sqlite
-PostgreSQL：BFF_DB_DRIVER=postgres / MEDIA_DB_DRIVER=postgres
-连接地址：BFF_DATABASE_URL / MEDIA_DATABASE_URL</pre>
-          <p class="muted">连接地址和密码仅在服务端配置，不在浏览器中保存。</p>
-        </details>
+      <section v-if="isPostgres || overview.sqlite" class="card" aria-labelledby="database-runtime">
+        <div class="top-bar"><div><h3 id="database-runtime">{{ isPostgres ? 'PostgreSQL 运行指标' : 'SQLite 页统计' }}</h3><p v-if="overview.postgres" class="muted">累计指标以 PostgreSQL 统计为准<span v-if="overview.postgres.stats_reset_at"> · 重置于 {{ formatTime(overview.postgres.stats_reset_at) }}</span></p></div></div>
+        <dl v-if="overview.postgres" class="admin-facts">
+          <div><dt>服务版本</dt><dd>{{ overview.postgres.version }}</dd></div>
+          <div><dt>缓冲命中率</dt><dd>{{ blockHitRate }}</dd></div>
+          <div><dt>缓冲命中 / 读取块</dt><dd>{{ formatCount(overview.postgres.blocks_hit) }} / {{ formatCount(overview.postgres.blocks_read) }}</dd></div>
+          <div><dt>提交 / 回滚</dt><dd>{{ formatCount(overview.postgres.committed) }} / {{ formatCount(overview.postgres.rolled_back) }}</dd></div>
+          <div><dt>临时文件累计写入</dt><dd>{{ formatBytes(overview.postgres.temp_bytes) }}</dd></div>
+          <div><dt>死锁次数</dt><dd>{{ formatCount(overview.postgres.deadlocks) }}</dd></div>
+        </dl>
+        <dl v-else-if="overview.sqlite" class="admin-facts">
+          <div><dt>页面大小</dt><dd>{{ formatBytes(overview.sqlite.page_size) }}</dd></div>
+          <div><dt>已分配页面</dt><dd>{{ formatCount(overview.sqlite.page_count) }}</dd></div>
+          <div><dt>可复用页空间</dt><dd>{{ formatBytes(overview.sqlite.free_bytes) }}</dd></div>
+        </dl>
+        <p v-else class="muted">当前连接未返回运行指标。</p>
       </section>
 
       <section class="card">
-        <h3>数据分布</h3>
+        <div class="top-bar">
+          <div><h3>业务表分布</h3><p class="muted">{{ isPostgres ? '占用包含表数据与索引，死元组为 PostgreSQL 估计值。' : '按业务表查看记录数量与时间范围。' }}</p></div>
+          <div class="admin-table-tools">
+            <label>筛选表<input v-model="tableSearch" class="input" type="search" placeholder="表名或用途" /></label>
+            <label>排序<select v-model="tableSort" class="input"><option value="rows">记录数</option><option v-if="isPostgres" value="size">占用</option><option value="recent">最新记录</option></select></label>
+          </div>
+        </div>
         <div class="table-scroll" tabindex="0" aria-label="各数据表记录分布">
           <table class="distribution-table">
-            <thead><tr><th>数据表 / 用途</th><th>记录数</th><th>最早记录</th><th>最新记录</th><th><span class="sr-only">操作</span></th></tr></thead>
-            <tbody><tr v-for="table in overview.tables" :key="table.name">
+            <thead><tr><th>数据表 / 用途</th><th>记录数</th><th v-if="isPostgres">总占用</th><th v-if="isPostgres">表数据 / 索引</th><th v-if="isPostgres">死元组估计值</th><th>记录时间范围（北京时间）</th><th aria-label="操作"></th></tr></thead>
+            <tbody><tr v-for="table in visibleTables" :key="table.name">
               <td><strong>{{ table.label }}</strong><code>{{ table.name }}</code><small class="muted">{{ table.description }}</small></td>
               <td class="number-cell"><strong>{{ formatCount(table.row_count) }}</strong><div class="count-track"><span :style="{ width: `${table.row_count / largestTable * 100}%` }"></span></div></td>
-              <td class="time-cell">{{ formatTime(table.oldest_at) }}</td><td class="time-cell">{{ formatTime(table.newest_at) }}</td>
+              <td v-if="isPostgres" class="number-cell">{{ table.storage ? formatBytes(table.storage.total_bytes) : '—' }}</td>
+              <td v-if="isPostgres" class="number-cell">{{ table.storage ? `${formatBytes(table.storage.table_bytes)} / ${formatBytes(table.storage.index_bytes)}` : '—' }}</td>
+              <td v-if="isPostgres" class="number-cell">{{ table.storage ? formatCount(table.storage.dead_rows_estimate) : '—' }}<small v-if="table.storage?.last_autovacuum_at" class="muted">自动 VACUUM {{ formatTime(table.storage.last_autovacuum_at, false) }}</small></td>
+              <td class="time-cell"><template v-if="table.oldest_at !== null"><span>{{ formatTime(table.oldest_at, false) }}</span><small>至 {{ formatTime(table.newest_at, false) }}</small></template><span v-else>—</span></td>
               <td><button class="btn" :disabled="cleaning" @click="selectTable(table.name)">查看数据</button></td>
             </tr></tbody>
           </table>
         </div>
+        <p v-if="!visibleTables.length" class="empty">没有匹配的数据表。</p>
       </section>
     </template>
     <div v-else-if="overviewLoading" class="card muted">正在读取数据库统计…</div>
 
     <section v-if="overview" id="database-records" class="card records">
       <div class="top-bar">
-        <div><h3>浏览数据</h3><p class="muted">只读查看，敏感字段由服务端隐藏。</p></div>
+        <div><h3>浏览数据</h3><p class="muted">敏感字段由服务端隐藏。</p></div>
         <label class="table-selector">数据表 <select v-model="selectedTable" class="input" :disabled="cleaning"><option v-for="table in overview.tables" :key="table.name" :value="table.name">{{ table.label }} · {{ table.name }}</option></select></label>
       </div>
       <p v-if="tableError" class="error" role="alert">{{ tableError }} <button class="btn" @click="loadTable(page)">重试</button></p>
+      <template v-if="selectedTable === 'rule_match_failures'">
+        <p v-if="ruleRetryError" class="error" role="alert">{{ ruleRetryError }}</p>
+        <p v-if="ruleRetryMessage" class="success" role="status">{{ ruleRetryMessage }}</p>
+      </template>
       <p v-if="tableLoading" class="muted" role="status">正在加载记录…</p>
       <template v-else-if="tableData">
         <p v-if="!tableData.rows.length" class="empty">此页暂无记录。</p>
         <div v-else class="table-scroll" tabindex="0" aria-label="数据库表记录">
           <table class="records-table"><thead><tr><th v-for="column in tableData.columns" :key="column">{{ column }}</th><th>详情</th></tr></thead>
-            <tbody><tr v-for="(row, index) in tableData.rows" :key="index"><td v-for="column in tableData.columns" :key="column"><span class="cell-value">{{ formatCell(row[column]) }}</span></td><td><button class="btn" @click="detailRow = row">展开</button></td></tr></tbody>
+            <tbody><tr v-for="(row, index) in tableData.rows" :key="index"><td v-for="column in tableData.columns" :key="column"><span class="cell-value">{{ formatRecordCell(row, column) }}</span></td><td><button class="btn" @click="detailRow = row">展开</button><button v-if="selectedTable === 'rule_match_failures'" class="btn" :disabled="!!retryingRuleMatch" @click="retryRuleMatch(String(row.match_id))">重试交付</button></td></tr></tbody>
           </table>
         </div>
         <div class="pagination"><span class="muted">共 {{ formatCount(tableData.total) }} 条 · 第 {{ tableData.page }} / {{ Math.max(1, Math.ceil(tableData.total / tableData.page_size)) }} 页 · 每页 {{ tableData.page_size }} 条</span><div class="button-row"><button class="btn" :disabled="page <= 1 || tableLoading || cleaning" @click="loadTable(page - 1)">上一页</button><button class="btn" :disabled="page * tableData.page_size >= tableData.total || tableLoading || cleaning" @click="loadTable(page + 1)">下一页</button></div></div>
       </template>
     </section>
 
-    <section v-if="overview" class="card cleanup">
-      <h3>清理历史数据</h3>
+    <details v-if="overview" id="database-cleanup" class="card cleanup">
+      <summary class="admin-summary-trigger">清理历史数据</summary>
       <p class="muted">先预览影响范围，再确认删除。摄像头配置、区域标定、预置位和系统设置会保留。</p>
       <p class="muted">保留小时按当前时间向前计算；最小支持 1 小时。只匹配所选范围、截止时间之前且允许清理的记录。</p>
       <fieldset :disabled="cleaning"><legend>选择清理范围</legend>
@@ -84,10 +105,10 @@ PostgreSQL：BFF_DB_DRIVER=postgres / MEDIA_DB_DRIVER=postgres
         <label class="confirm-label"><input v-model="confirmed" type="checkbox" :disabled="cleaning" /><span>我已确认清理范围，了解删除无法撤销；媒体文件需另行管理。</span></label>
         <button class="btn btn-danger" :disabled="!confirmed || cleaning || previewTotal === 0" @click="executeCleanup">{{ cleaning ? '正在清理…' : '确认删除上述历史记录' }}</button>
       </div>
-    </section>
+    </details>
 
-    <div v-if="detailRow" class="modal-mask" @click.self="detailRow = null" @keydown.esc="detailRow = null">
-      <section class="modal-card card" role="dialog" aria-modal="true" aria-label="记录详情"><div class="top-bar"><strong>记录详情 · {{ selectedTable }}</strong><button class="btn" @click="detailRow = null">关闭</button></div><pre>{{ JSON.stringify(detailRow, null, 2) }}</pre></section>
+    <div v-if="detailRow" class="modal-mask" v-escape-dismiss="() => { detailRow = null }" @click.self="detailRow = null">
+      <section class="modal-card card" role="dialog" aria-modal="true" aria-label="记录详情"><div class="top-bar"><strong>记录详情 · {{ selectedTable }}</strong><button class="btn" @click="detailRow = null">关闭</button></div><dl class="admin-facts"><div v-for="(value, name) in detailRow" :key="name"><dt><code>{{ name }}</code></dt><dd>{{ formatCell(value) }}</dd></div></dl></section>
     </div>
   </div>
 </template>
@@ -99,11 +120,17 @@ import { api, type DatabaseCleanupPreview, type DatabaseCleanupScope, type Datab
 const overview = ref<DatabaseOverview | null>(null)
 const overviewLoading = ref(false)
 const overviewError = ref('')
+const loadedAt = ref(0)
+const tableSearch = ref('')
+const tableSort = ref<'rows' | 'size' | 'recent'>('rows')
 const selectedTable = ref('detection_events')
 const page = ref(1)
 const tableData = ref<DatabaseTablePage | null>(null)
 const tableLoading = ref(false)
 const tableError = ref('')
+const retryingRuleMatch = ref('')
+const ruleRetryError = ref('')
+const ruleRetryMessage = ref('')
 const detailRow = ref<Record<string, unknown> | null>(null)
 const cleanupScope = ref<DatabaseCleanupScope>('detections')
 const retainHours = ref(168)
@@ -118,12 +145,29 @@ let overviewSequence = 0
 let tableSequence = 0
 let previewSequence = 0
 let initializedRetention = false
+const pageRead = new AbortController()
 const signature = computed(() => `${cleanupScope.value}:${retainHours.value}`)
 const validRetention = computed(() => Number.isInteger(retainHours.value) && retainHours.value >= 1 && retainHours.value <= 87600)
 const totalRows = computed(() => overview.value?.tables.reduce((sum, table) => sum + table.row_count, 0) || 0)
 const largestTable = computed(() => Math.max(1, ...(overview.value?.tables.map((table) => table.row_count) || [])))
 const previewTotal = computed(() => Object.values(cleanupPreview.value?.counts || {}).reduce((sum, count) => sum + count, 0))
-const driverLabel = computed(() => ['postgres', 'postgresql', 'pgsql'].includes(overview.value?.driver || '') ? 'PostgreSQL' : 'SQLite')
+const isPostgres = computed(() => ['postgres', 'postgresql', 'pgsql'].includes(overview.value?.driver || ''))
+const driverLabel = computed(() => isPostgres.value ? 'PostgreSQL' : 'SQLite')
+const visibleTables = computed(() => {
+  const query = tableSearch.value.trim().toLocaleLowerCase()
+  const matches = (overview.value?.tables || []).filter(table => [table.name, table.label, table.description].some(value => value.toLocaleLowerCase().includes(query)))
+  const metric = (table: DatabaseOverview['tables'][number]) => {
+    if (tableSort.value === 'size') return table.storage?.total_bytes ?? -1
+    if (tableSort.value === 'recent') return table.newest_at ?? -1
+    return table.row_count
+  }
+  return matches.sort((a, b) => metric(b) - metric(a))
+})
+const blockHitRate = computed(() => {
+  const stats = overview.value?.postgres
+  if (!stats || stats.blocks_hit + stats.blocks_read === 0) return '—'
+  return `${(stats.blocks_hit / (stats.blocks_hit + stats.blocks_read) * 100).toFixed(1)}%`
+})
 
 function formatCount(count: number) { return count.toLocaleString('zh-CN') }
 function formatBytes(bytes: number) {
@@ -132,8 +176,31 @@ function formatBytes(bytes: number) {
   const exponent = Math.min(4, Math.floor(Math.log(bytes) / Math.log(1024)))
   return `${(bytes / 1024 ** exponent).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][exponent]}`
 }
-function formatTime(ms: number | null) { return ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）' : '—' }
+function formatTime(ms: number | null, showZone = true) { return ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + (showZone ? '（北京时间）' : '') : '—' }
 function formatCell(value: unknown) { return value === null || value === undefined ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value) }
+function formatRecordCell(row: Record<string, unknown>, column: string) {
+  if (selectedTable.value === 'rule_match_failures') {
+    if (column === 'reason') return row.reason === 'invalid_candidate' ? '告警数据无效，已隔离' : '交付失败，等待重试'
+    if (column === 'updated_at' || column === 'next_attempt_at' || column === 'failed_at') return formatTime(Number(row[column]))
+  }
+  return formatCell(row[column])
+}
+async function retryRuleMatch(id: string) {
+  if (retryingRuleMatch.value) return
+  retryingRuleMatch.value = id
+  ruleRetryError.value = ''
+  ruleRetryMessage.value = ''
+  try {
+    await api.retryRuleMatch(id)
+    if (!active) return
+    ruleRetryMessage.value = '已安排重试，后台将重新尝试交付。'
+    if (selectedTable.value === 'rule_match_failures') await loadTable(1)
+  } catch (error) {
+    if (active) ruleRetryError.value = errorText(error, '重试告警交付失败')
+  } finally {
+    retryingRuleMatch.value = ''
+  }
+}
 function tableLabel(name: string) { return overview.value?.tables.find((table) => table.name === name)?.label || name }
 function errorText(error: unknown, fallback: string) { return error instanceof Error ? `${fallback}：${error.message}` : fallback }
 
@@ -142,9 +209,10 @@ async function loadOverview() {
   overviewLoading.value = true
   overviewError.value = ''
   try {
-    const data = await api.getDatabase()
+    const data = await api.getDatabase(pageRead.signal)
     if (!active || sequence !== overviewSequence) return
     overview.value = data
+    loadedAt.value = Date.now()
     if (!initializedRetention) {
       retainHours.value = data.retain_days * 24
       initializedRetention = true
@@ -167,7 +235,7 @@ async function loadTable(nextPage = 1) {
   tableLoading.value = !!table
   if (!table) return
   try {
-    const data = await api.getDatabaseTable(table, nextPage, 25)
+    const data = await api.getDatabaseTable(table, nextPage, 25, pageRead.signal)
     if (!active || sequence !== tableSequence || selectedTable.value !== table) return
     tableData.value = data
     page.value = data.page
@@ -184,9 +252,10 @@ function selectTable(table: string) {
   document.getElementById('database-records')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 async function refresh() {
-  if (cleaning.value) return
+  if (!active || cleaning.value || overviewLoading.value) return
+  const selection = selectedTable.value
   await loadOverview()
-  if (active && overview.value) await loadTable(page.value)
+  if (active && overview.value && selection === selectedTable.value) await loadTable(page.value)
 }
 
 function invalidatePreview() {
@@ -204,7 +273,7 @@ async function previewCleanup() {
   const currentSignature = signature.value
   previewLoading.value = true
   try {
-    const data = await api.previewDatabaseCleanup({ scope: cleanupScope.value, retain_hours: retainHours.value })
+    const data = await api.previewDatabaseCleanup({ scope: cleanupScope.value, retain_hours: retainHours.value }, pageRead.signal)
     if (!active || sequence !== previewSequence || currentSignature !== signature.value) return
     cleanupPreview.value = data
   } catch (error) {
@@ -232,7 +301,7 @@ async function executeCleanup() {
     if (active) {
       cleanupPreview.value = null
       confirmed.value = false
-      cleanupError.value = errorText(error, '清理失败，请重新预览后重试')
+      cleanupError.value = errorText(error, '清理结果待核对，请刷新记录并重新预览；不要重复提交原请求')
     }
   } finally {
     if (active) cleaning.value = false
@@ -242,11 +311,12 @@ async function executeCleanup() {
 watch(signature, invalidatePreview, { flush: 'sync' })
 watch(selectedTable, () => { void loadTable(1) }, { flush: 'sync' })
 onMounted(refresh)
-onUnmounted(() => { active = false; ++overviewSequence; ++tableSequence; ++previewSequence })
+onUnmounted(() => { active = false; pageRead.abort() })
 </script>
 
+<style scoped src="../styles/admin-dashboard.css"></style>
 <style scoped>
-.database-view { display: grid; gap: 20px; }
+.database-view { --admin-accent: #60a5fa; }
 h2, h3, p { margin: 0; }
 h3 { margin-bottom: 12px; font-size: 17px; }
 p + p { margin-top: 10px; }
@@ -254,24 +324,16 @@ p + p { margin-top: 10px; }
 .top-bar, .pagination, .button-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .top-bar h2 + p { margin-top: 6px; }
 .top-bar h3 { margin-bottom: 4px; }
-.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.metrics .card { display: flex; flex-direction: column; gap: 6px; }
-.metrics strong { font-size: 27px; font-variant-numeric: tabular-nums; }
-.metrics small { font-size: 12px; }
-.explanation p { font-size: 13px; line-height: 1.8; }
-details { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; }
-summary { cursor: pointer; color: var(--accent); font-size: 13px; }
-details p, details pre { margin-top: 10px; }
-pre { overflow: auto; font-size: 12px; background: var(--bg); padding: 14px; border-radius: 8px; max-width: 100%; }
-.table-scroll { overflow: auto; max-width: 100%; margin-top: 14px; }
+.table-scroll { overflow: auto; min-width: 0; max-width: 100%; margin-top: 14px; border: 1px solid var(--border); border-radius: 9px; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; text-align: left; }
 th { color: var(--muted); font-weight: 500; background: var(--panel-alt); white-space: nowrap; }
 th, td { padding: 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .distribution-table td:first-child { min-width: 230px; }
 .distribution-table code, .distribution-table small { display: block; }
 .distribution-table code { color: var(--accent); font-size: 11px; margin: 3px 0; }
+.distribution-table .btn { white-space: nowrap; }
 .number-cell { min-width: 100px; font-variant-numeric: tabular-nums; }
-.time-cell { min-width: 165px; font-size: 12px; color: var(--muted); }
+.time-cell { min-width: 151px; font-size: 12px; color: var(--muted); }
 .count-track { margin-top: 5px; background: var(--panel-alt); height: 4px; border-radius: 4px; overflow: hidden; }
 .count-track span { display: block; height: 100%; background: var(--accent); }
 .table-selector { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; flex-wrap: wrap; }
@@ -300,7 +362,5 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--accent); margi
 .btn:disabled { opacity: .5; cursor: default; }
 .modal-mask { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.7); z-index: 100; padding: 20px; }
 .modal-card { width: min(850px, 100%); max-height: 85dvh; overflow: auto; }
-.modal-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-@media (max-width: 700px) { .metrics { grid-template-columns: minmax(0, 1fr); gap: 10px; } .metrics .card { padding: 14px; } .metrics strong { font-size: 23px; } .table-selector { width: 100%; } .table-selector select { width: 100%; } .modal-mask { padding: 12px; } }
+@media (max-width: 700px) { .table-selector { width: 100%; } .table-selector select { width: 100%; } .modal-mask { padding: 12px; } }
 </style>

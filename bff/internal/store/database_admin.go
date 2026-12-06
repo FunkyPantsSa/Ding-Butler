@@ -12,6 +12,7 @@ import (
 
 var ErrDatabaseTable = errors.New("unknown database table")
 var ErrCleanupRequest = errors.New("invalid cleanup request")
+var ErrRetentionPolicy = errors.New("invalid retention policy")
 
 // databaseTables is intentionally explicit: a database browser must never turn
 // a URL parameter into an arbitrary SQL identifier or expose connection secrets.
@@ -25,6 +26,7 @@ var databaseTables = []databaseTable{
 	{"alert_rule_revisions", "规则修订", "保留规则变更审计与历史版本；定义内容通过规则接口管理，历史受到清理保护。", "changed_at", "changed_at DESC, rule_id ASC, revision DESC", []string{"rule_id", "revision", "changed_at", "change_source"}},
 	{"rule_runtime_state", "规则临时状态", "区域访问、确认、窗口与冷却的临时进度；过期状态由后台清理。内容隐藏。", "expires_at", "expires_at ASC, state_key ASC", []string{"expires_at"}},
 	{"rule_matches", "待物化告警", "与状态变化在同一事务保存的确认结果；待处理结果受到清理保护，完成记录保留七天。", "created_at", "created_at DESC, id ASC", []string{"id", "rule_id", "stream_id", "detection_event_id", "occurred_at", "created_at", "completed_at"}},
+	{"rule_match_failures", "告警交付故障", "正在退避重试或已隔离的告警。原始告警内容已隐藏。", "updated_at", "updated_at DESC, match_id ASC", []string{"match_id", "attempts", "reason", "updated_at", "next_attempt_at", "failed_at"}},
 	{"detection_events", "原始检测", "每个检测结果均会写入，用于检测框和历史回放；高频采样会持续增加记录。原始 payload 已隐藏。", "wall_time_ms", "wall_time_ms DESC, event_id DESC", []string{"event_id", "session_id", "stream_id", "type", "confidence", "bbox_json", "track_id", "pts", "wall_time_ms", "calibration_version", "model_version", "created_at"}},
 	{"business_events", "业务告警", "由检测结果触发的告警与处理状态；自动清理保留这些记录。", "occurred_at", "occurred_at DESC, id DESC", []string{"id", "stream_id", "event_type", "severity", "status", "occurred_at", "created_at"}},
 	{"notification_outbox", "通知队列", "通知投递状态、重试次数；通知正文和错误内容已隐藏。", "created_at", "created_at DESC, id DESC", []string{"id", "business_event_id", "channel", "status", "attempts", "next_attempt_at", "created_at"}},
@@ -40,21 +42,24 @@ var databaseTables = []databaseTable{
 }
 
 type DatabaseTableInfo struct {
-	Name        string `json:"name"`
-	Label       string `json:"label"`
-	Description string `json:"description"`
-	RowCount    int64  `json:"row_count"`
-	OldestAt    *int64 `json:"oldest_at"`
-	NewestAt    *int64 `json:"newest_at"`
+	Name        string                `json:"name"`
+	Label       string                `json:"label"`
+	Description string                `json:"description"`
+	RowCount    int64                 `json:"row_count"`
+	OldestAt    *int64                `json:"oldest_at"`
+	NewestAt    *int64                `json:"newest_at"`
+	Storage     *DatabaseTableStorage `json:"storage,omitempty"`
 }
 
 type DatabaseOverview struct {
-	Driver     string              `json:"driver"`
-	SizeBytes  int64               `json:"size_bytes"`
-	SizeKind   string              `json:"size_kind"`
-	Tables     []DatabaseTableInfo `json:"tables"`
-	RetainDays int                 `json:"retain_days"`
-	Notes      []string            `json:"notes"`
+	Driver     string                 `json:"driver"`
+	SizeBytes  int64                  `json:"size_bytes"`
+	SizeKind   string                 `json:"size_kind"`
+	Tables     []DatabaseTableInfo    `json:"tables"`
+	RetainDays int                    `json:"retain_days"`
+	Notes      []string               `json:"notes"`
+	Postgres   *PostgresDatabaseStats `json:"postgres,omitempty"`
+	SQLite     *SQLiteDatabaseStats   `json:"sqlite,omitempty"`
 }
 
 func (s *Store) RetentionDays(ctx context.Context) int {
@@ -66,6 +71,27 @@ func (s *Store) RetentionDays(ctx context.Context) int {
 		return cfg.RetainDays
 	}
 	return 7
+}
+
+// RetentionDaysStrict is the automatic deletion policy. Only an absent setting
+// uses the default; an unreadable or invalid policy must never shorten retention.
+func (s *Store) RetentionDaysStrict(ctx context.Context) (int, error) {
+	raw, err := s.GetSetting(ctx, "notifications")
+	if errors.Is(err, sql.ErrNoRows) {
+		return 7, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read retention policy: %w", err)
+	}
+	var cfg struct {
+		RetainDays int `json:"retain_days"`
+	}
+	if json.Unmarshal([]byte(raw), &cfg) != nil || cfg.RetainDays < 1 || cfg.RetainDays > 3650 {
+		// Do not include the JSON or decoder error: notification settings may
+		// also contain webhook credentials and other private values.
+		return 0, ErrRetentionPolicy
+	}
+	return cfg.RetainDays, nil
 }
 
 func (s *Store) DatabaseOverview(ctx context.Context) (*DatabaseOverview, error) {
@@ -94,6 +120,10 @@ func (s *Store) DatabaseOverview(ctx context.Context) (*DatabaseOverview, error)
 			return nil, err
 		}
 		result.SizeBytes = pages * pageSize
+		var freelist int64
+		if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelist); err == nil {
+			result.SQLite = &SQLiteDatabaseStats{PageSize: pageSize, PageCount: pages, FreeBytes: freelist * pageSize}
+		}
 	}
 	for _, table := range databaseTables {
 		info := DatabaseTableInfo{Name: table.name, Label: table.label, Description: table.description}
@@ -109,6 +139,9 @@ func (s *Store) DatabaseOverview(ctx context.Context) (*DatabaseOverview, error)
 			info.NewestAt = &newest.Int64
 		}
 		result.Tables = append(result.Tables, info)
+	}
+	if s.Driver() == "postgres" {
+		s.addPostgresDatabaseStats(ctx, result)
 	}
 	return result, nil
 }
@@ -272,6 +305,10 @@ func (s *Store) runCleanupOperations(ctx context.Context, operations []cleanupOp
 		return nil, err
 	}
 	defer tx.Rollback()
+	return deleteCleanupRows(ctx, tx, operations)
+}
+
+func deleteCleanupRows(ctx context.Context, tx *Transaction, operations []cleanupOperation) (map[string]int64, error) {
 	deleted := make(map[string]int64, len(operations))
 	for _, op := range operations {
 		result, err := tx.ExecContext(ctx, "DELETE FROM "+op.table+" WHERE "+op.where, op.args...)
@@ -293,9 +330,47 @@ func (s *Store) PurgeRetentionData(ctx context.Context, beforeMS int64) (map[str
 	if beforeMS <= 0 || beforeMS >= time.Now().UnixMilli() {
 		return nil, fmt.Errorf("%w: cutoff must be in the past", ErrCleanupRequest)
 	}
-	return s.runCleanupOperations(ctx, []cleanupOperation{
+	tx, err := s.beginLegacyRetention(ctx)
+	if err != nil || tx == nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return deleteCleanupRows(ctx, tx, []cleanupOperation{
 		{"detection_events", "wall_time_ms < ?", []any{beforeMS}},
 		{"notification_outbox", "created_at < ? AND status = 'sent'", []any{beforeMS}},
 		{"media_refs", expiredTemporaryMediaReferences(), []any{beforeMS, time.Now().UnixMilli()}},
 	})
+}
+
+// The policy table belongs to media. A BFF-only installation can keep its
+// existing policy. Once the table exists, read it while holding the same
+// transaction lock media takes when saving an automatic retention policy.
+func (s *Store) beginLegacyRetention(ctx context.Context) (*Transaction, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	lock := `UPDATE settings SET key=key WHERE 1=0`
+	policyExists := `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_cleanup_policy')`
+	if s.Driver() == "postgres" {
+		lock = `SELECT pg_advisory_xact_lock(196322552)`
+		policyExists = `SELECT to_regclass('retention_cleanup_policy') IS NOT NULL`
+	}
+	if _, err := tx.ExecContext(ctx, lock); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, policyExists).Scan(&exists); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	if exists {
+		var enabled int
+		if err := tx.QueryRowContext(ctx, `SELECT enabled FROM retention_cleanup_policy WHERE id=1`).Scan(&enabled); err != nil || enabled != 0 {
+			tx.Rollback()
+			return nil, err
+		}
+	}
+	return tx, nil
 }

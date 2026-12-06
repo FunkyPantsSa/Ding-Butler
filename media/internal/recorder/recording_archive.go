@@ -29,12 +29,12 @@ type segmentArchive struct {
 type RecordingStorageStatus struct {
 	StorageMode          string `json:"storage_mode"`
 	ArchiveRetentionDays int    `json:"archive_retention_days"`
-	LocalCacheMinutes    int    `json:"local_cache_minutes"`
-	ArchivedCount        int64  `json:"archived_count"`
-	PendingCount         int64  `json:"pending_count"`
-	UnavailableCount     int64  `json:"unavailable_count"`
-	ArchivedBytes        int64  `json:"archived_bytes"`
-	LastUploadError      string `json:"last_upload_error,omitempty"`
+	RecordingCachePolicy
+	ArchivedCount    int64  `json:"archived_count"`
+	PendingCount     int64  `json:"pending_count"`
+	UnavailableCount int64  `json:"unavailable_count"`
+	ArchivedBytes    int64  `json:"archived_bytes"`
+	LastUploadError  string `json:"last_upload_error,omitempty"`
 }
 
 type RecordingArchiveResult struct {
@@ -66,13 +66,22 @@ func (r *Recorder) RecordingStorageStatus(ctx context.Context) (RecordingStorage
 	r.mu.Lock()
 	days := r.archiveRetainDays
 	r.mu.Unlock()
-	result := RecordingStorageStatus{StorageMode: "local", ArchiveRetentionDays: days, LocalCacheMinutes: r.retainMinutes}
+	result := RecordingStorageStatus{StorageMode: "local", ArchiveRetentionDays: days}
+	minutes, err := r.recordingCacheMinutes(ctx, r.db)
+	if err != nil {
+		return result, err
+	}
+	policy, err := r.RetentionPolicy(ctx)
+	if err != nil {
+		return result, err
+	}
+	result.RecordingCachePolicy = RecordingCachePolicy{LocalCacheMinutes: minutes, ManagedByUnified: policy.Enabled}
 	identity := ""
 	if st, ok := r.Storage().(storage.RecordingStorage); ok {
 		result.StorageMode = "s3"
 		identity = st.RecordingStorageID()
 	}
-	err := r.db.QueryRowContext(ctx, r.bind(`SELECT
+	err = r.db.QueryRowContext(ctx, r.bind(`SELECT
  COALESCE(SUM(CASE WHEN a.storage_id = ? THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN a.segment_id IS NULL THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN a.segment_id IS NOT NULL AND a.storage_id <> ? THEN 1 ELSE 0 END),0),
@@ -122,11 +131,19 @@ func (r *Recorder) StartRecordingArchiver(ctx context.Context) {
 		defer log.Printf("[recorder] archiver stopped")
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
+		var lastRecovery time.Time
 		for {
 			// Keep fresh short segments playable, then consolidate closed groups
 			// before uploading. Stream-copying never adds a second video encoder.
 			batchCtx, cancel := context.WithTimeout(r.shutdownCtx, 55*time.Second)
 			stop := context.AfterFunc(ctx, cancel)
+			now := time.Now()
+			if now.Sub(lastRecovery) >= 15*time.Second {
+				lastRecovery = now
+				if err := r.recoverRecordingManifests(batchCtx); err != nil && batchCtx.Err() == nil {
+					log.Printf("[recorder] recording index recovery failed reason=%s", observability.ErrorKind(err))
+				}
+			}
 			if _, err := r.compactRecordingBatch(batchCtx, time.Now()); err != nil && batchCtx.Err() == nil {
 				log.Printf("[recorder] recording consolidation failed reason=%s", observability.ErrorKind(err))
 			}
@@ -361,15 +378,39 @@ func (r *Recorder) evictArchivedRecordingCache(ctx context.Context, cutoff int64
 			lastErr = fmt.Errorf("recording archive could not be verified; local cache retained")
 			continue
 		}
-		if err = root.Remove(seg.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		allowed, err := r.evictVerifiedCache(ctx, root, seg)
+		if err != nil {
 			lastErr = err
-			continue
-		}
-		if _, err = r.db.ExecContext(ctx, r.bind(`UPDATE segment_archives SET cache_evicted_at=? WHERE segment_id=?`), time.Now().UnixMilli(), seg.SegmentID); err != nil {
-			lastErr = err
+		} else if !allowed {
+			return lastErr
 		}
 	}
 	return lastErr
+}
+
+// Take the policy lock after the remote check, and keep it through the local
+// removal so enabling unified retention cannot race a shorter cache TTL.
+func (r *Recorder) evictVerifiedCache(ctx context.Context, root *os.Root, seg Segment) (bool, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	allowed, err := r.legacyRetentionAllowed(ctx, tx)
+	if err != nil || !allowed {
+		return allowed, err
+	}
+	minutes, err := r.recordingCacheMinutes(ctx, tx)
+	if err != nil || seg.EndWallMS >= cacheCutoff(time.Now(), minutes) {
+		return true, err
+	}
+	if err := root.Remove(seg.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, err
+	}
+	if _, err := tx.ExecContext(ctx, r.bind(`UPDATE segment_archives SET cache_evicted_at=? WHERE segment_id=?`), time.Now().UnixMilli(), seg.SegmentID); err != nil {
+		return true, err
+	}
+	return true, tx.Commit()
 }
 
 // RecordingURL prevents unuploaded spool files from receiving broken S3 URLs,

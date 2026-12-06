@@ -124,5 +124,8 @@ func TestDisabledDetectorAndOldSessionDoNotSeedRuleState(t *testing.T) {
 	}
 	send("current-baseline", "current", true, 600)
 	send("current-inside", "current", true, 700)
+	if err := c.ProcessPendingRuleMatches(ctx); err != nil {
+		t.Fatal(err)
+	}
 	assertAlertCount(t, st, 0)
 }

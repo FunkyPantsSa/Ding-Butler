@@ -87,7 +87,7 @@ func TestClipJobAndAlertRollbackTogether(t *testing.T) {
 }
 
 func TestDeletedEventsAndCamerasCannotRegainInFlightMedia(t *testing.T) {
-	for _, action := range []string{"clear", "delete_stream"} {
+	for _, action := range []string{"history_cleanup", "delete_stream"} {
 		t.Run(action, func(t *testing.T) {
 			s := openTestStore(t, ":memory:")
 			be := seedClipJob(t, s)
@@ -96,9 +96,23 @@ func TestDeletedEventsAndCamerasCannotRegainInFlightMedia(t *testing.T) {
 			if err != nil || job == nil {
 				t.Fatal(err)
 			}
-			if action == "clear" {
-				if _, err := s.ClearEventsData(ctx); err != nil {
+			if action == "history_cleanup" {
+				// A late response must not restore an alert after its work became
+				// terminal and protected history cleanup removed the alert.
+				if err := s.FailClipJob(ctx, job, "test terminal work"); err != nil {
 					t.Fatal(err)
+				}
+				if err := s.UpdateBusinessEventStatus(ctx, be.ID, "acked"); err != nil {
+					t.Fatal(err)
+				}
+				request := CleanupRequest{Scope: "history", RetainHours: 1}
+				preview, err := s.PreviewDatabaseCleanup(ctx, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.BeforeMS, request.Confirm = preview.BeforeMS, true
+				if deleted, err := s.CleanupDatabase(ctx, request); err != nil || deleted["business_events"] != 1 {
+					t.Fatalf("history cleanup: deleted=%v err=%v", deleted, err)
 				}
 			} else if err := s.DeleteStream(ctx, "cam1"); err != nil {
 				t.Fatal(err)

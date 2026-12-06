@@ -67,7 +67,7 @@ func seedCompactionSession(t *testing.T, r *Recorder, session string, start time
 			t.Fatal(err)
 		}
 		entry := []string{filename, fmt.Sprintf("%d.000000", i*5), fmt.Sprintf("%d.000000", (i+1)*5)}
-		if err := r.indexFFmpegSegment("cam1", streamDir, start, entry); err != nil {
+		if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry); err != nil {
 			t.Fatal(err)
 		}
 		segments[i] = Segment{SegmentID: "cam1_" + filename, StreamID: "cam1", Path: "segments/cam1/" + filename, StartPTS: start.UnixMilli() + int64(i*5000), EndPTS: start.UnixMilli() + int64((i+1)*5000), StartWallMS: start.UnixMilli() + int64(i*5000), EndWallMS: start.UnixMilli() + int64((i+1)*5000), Codec: "h264"}
@@ -344,7 +344,7 @@ func TestFFmpegIntegrationCompactionPreservesPlayableAudioVideoTail(t *testing.T
 		t.Fatal(err)
 	}
 	r.ffmpegBin, r.hasFFmpeg = bin, true
-	if err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir); err != nil {
+	if _, err := r.recordFFmpegSegments(context.Background(), "cam1", input, streamDir, false); err != nil {
 		t.Fatal(err)
 	}
 	before, err := r.QuerySegments("cam1", 0, 0)

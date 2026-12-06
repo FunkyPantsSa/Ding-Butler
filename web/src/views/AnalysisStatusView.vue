@@ -149,7 +149,7 @@
           </dl>
         </article>
         <article class="card environment-card">
-          <div class="section-heading"><h3>当前分析配置</h3><RouterLink to="/settings" class="text-link">检测器与帧率设置 →</RouterLink></div>
+          <div class="section-heading"><h3>当前分析配置</h3><RouterLink to="#analysis-runtime" class="text-link">检测器与帧率设置 ↓</RouterLink></div>
           <dl class="detail-grid compact-grid">
             <div><dt>目标分析帧率</dt><dd>{{ configuredFps }} fps</dd></div>
             <div><dt>全局置信度阈值</dt><dd>{{ Math.round(confidenceThreshold * 100) }}%</dd></div>
@@ -160,22 +160,67 @@
       <p class="muted footnote">“解码后端”指 OpenCV 实际协商的输入后端，不代表硬件解码状态。源分辨率、编码和帧率取决于摄像头是否提供有效元数据；显示“未提供”时不影响实际帧处理。</p>
     </template>
 
+    <section id="analysis-runtime" class="card runtime-card" aria-labelledby="analysis-runtime-title">
+      <div class="section-heading">
+        <div>
+          <h3 id="analysis-runtime-title">检测器与默认帧率</h3>
+          <p class="muted">摄像头可以在设备管理中覆盖默认帧率。保存后会请求重载分析会话。</p>
+        </div>
+        <RouterLink to="/models" class="text-link">管理模型 →</RouterLink>
+      </div>
+      <form v-if="runtimeLoaded" class="runtime-form" @submit.prevent="saveRuntime">
+        <fieldset :disabled="runtimeSaving">
+          <legend>启用的检测器</legend>
+          <div class="runtime-options">
+            <label v-for="detector in defaultDetectors" :key="detector">
+              <input v-model="draftDetectors" type="checkbox" :value="detector" @change="runtimeSaved = false" />
+              {{ detectorLabel(detector) }}
+            </label>
+          </div>
+          <label class="runtime-fps" for="analysis-fps">
+            默认分析帧率
+            <input id="analysis-fps" v-model.number="draftFps" class="input" type="number" min="1" max="15" step="1" required @input="runtimeSaved = false" />
+            fps
+          </label>
+        </fieldset>
+        <div class="runtime-actions">
+          <button class="btn btn-primary" type="submit" :disabled="runtimeSaving || !runtimeDirty || !validRuntimeFps">{{ runtimeSaving ? '保存中…' : '保存分析设置' }}</button>
+          <span v-if="runtimeSaved" class="badge badge-ok" role="status">分析设置已保存</span>
+        </div>
+      </form>
+      <p v-else class="muted runtime-notice" role="status">{{ runtimeLoadError ? '暂时无法读取分析设置，页面会继续尝试。' : '正在读取分析设置…' }}</p>
+      <p v-if="runtimeSaveError" class="message error" role="alert">{{ runtimeSaveError }}</p>
+    </section>
+
     <AnalysisConfidenceSettings @updated="confidenceThreshold = $event" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 import AnalysisConfidenceSettings from '../components/AnalysisConfidenceSettings.vue'
-import { api, type AnalyzerRuntimeStatus, type AnalyzerSessionStatus, type StreamItem } from '../api/client'
+import { api, type AnalyzerRuntimeStatus, type AnalyzerSessionStatus, type NotificationSettings, type StreamItem } from '../api/client'
 
+const route = useRoute()
 const status = ref<AnalyzerRuntimeStatus | null>(null)
 const streams = ref<StreamItem[]>([])
 const providers = ref<string[]>([])
 const configuredFps = ref(5)
 const confidenceThreshold = ref(0.5)
 const configuredDetectors = ref<string[]>([])
+const defaultDetectors = ['person', 'pet', 'pose', 'fire', 'smoke', 'audio', 'stgcn']
+const draftDetectors = ref<string[]>([])
+const draftFps = ref<number | string>(5)
+const runtimeLoaded = ref(false)
+const runtimeLoadError = ref(false)
+const runtimeSaving = ref(false)
+const runtimeSaved = ref(false)
+const runtimeSaveError = ref('')
+const validRuntimeFps = computed(() => typeof draftFps.value === 'number' && Number.isInteger(draftFps.value) && draftFps.value >= 1 && draftFps.value <= 15)
+const detectorDraftChanged = computed(() => draftDetectors.value.length !== configuredDetectors.value.length
+  || draftDetectors.value.some(detector => !configuredDetectors.value.includes(detector)))
+const runtimeDirty = computed(() => runtimeLoaded.value && (draftFps.value !== configuredFps.value || detectorDraftChanged.value))
 const loading = ref(false)
 const error = ref('')
 const lastUpdated = ref(0)
@@ -246,6 +291,40 @@ function messageOf(cause: unknown, fallback: string) {
 }
 function schedulePoll() { clearTimeout(pollTimer); if (!disposed) pollTimer = setTimeout(() => load(false, true), 2500) }
 
+function applyRuntimeSettings(settings: NotificationSettings, resetDraft = false) {
+  const syncFpsDraft = resetDraft || !runtimeLoaded.value || draftFps.value === configuredFps.value
+  const syncDetectorDraft = resetDraft || !runtimeLoaded.value || !detectorDraftChanged.value
+  const fps = Number(settings.analysis_fps)
+  configuredFps.value = Number.isFinite(fps) && fps > 0 ? Math.min(15, Math.max(1, Math.trunc(fps))) : 5
+  configuredDetectors.value = Array.isArray(settings.enabled_detectors) ? [...settings.enabled_detectors] : [...defaultDetectors]
+  if (syncFpsDraft) draftFps.value = configuredFps.value
+  if (syncDetectorDraft) draftDetectors.value = [...configuredDetectors.value]
+  runtimeLoaded.value = true
+  runtimeLoadError.value = false
+}
+
+async function saveRuntime() {
+  if (!runtimeDirty.value || !validRuntimeFps.value || runtimeSaving.value) return
+  runtimeSaving.value = true
+  runtimeSaved.value = false
+  runtimeSaveError.value = ''
+  try {
+    const response = await api.updateNotificationSettings({
+      ...(draftFps.value !== configuredFps.value ? { analysis_fps: Number(draftFps.value) } : {}),
+      ...(detectorDraftChanged.value ? { enabled_detectors: draftDetectors.value } : {}),
+    })
+    if (disposed) return
+    if (!response.ok || !response.settings) throw new Error('服务未确认保存结果，请重试。')
+    applyRuntimeSettings(response.settings, true)
+    runtimeSaved.value = true
+    void load(false, true)
+  } catch (cause) {
+    if (!disposed) runtimeSaveError.value = messageOf(cause, '分析设置保存失败，请重试。')
+  } finally {
+    runtimeSaving.value = false
+  }
+}
+
 async function load(showBusy = true, silent = false) {
   if (disposed) return
   clearTimeout(pollTimer)
@@ -273,11 +352,11 @@ async function load(showBusy = true, silent = false) {
     if (responses[1].status === 'fulfilled') streams.value = responses[1].value.streams || []
     if (responses[2].status === 'fulfilled') {
       const settings = responses[2].value
-      const fps = Number(settings?.analysis_fps)
-      const threshold = Number(settings?.confidence_threshold)
-      configuredFps.value = Number.isFinite(fps) && fps > 0 ? fps : 5
+      const threshold = Number(settings.confidence_threshold)
       confidenceThreshold.value = Number.isFinite(threshold) && threshold >= 0 && threshold <= 1 ? threshold : 0.5
-      configuredDetectors.value = Array.isArray(settings?.enabled_detectors) ? settings.enabled_detectors : []
+      if (!runtimeSaving.value) applyRuntimeSettings(settings)
+    } else {
+      runtimeLoadError.value = true
     }
   } catch (cause) {
     if (!disposed && currentSequence === sequence && !currentController.signal.aborted) error.value = messageOf(cause, '读取分析状态失败。')
@@ -289,18 +368,34 @@ async function load(showBusy = true, silent = false) {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   disposed = false
-  void load()
   api.getAnalyzerModels('auto').then(response => {
     if (!disposed) providers.value = response.environment.providers || []
   }).catch(() => { /* optional environment detail */ })
+  const linkedToRuntime = route.hash === '#analysis-runtime'
+  await load()
+  if (linkedToRuntime && !disposed && route.hash === '#analysis-runtime') {
+    await nextTick()
+    document.getElementById('analysis-runtime')?.scrollIntoView()
+  }
 })
 onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort() })
 </script>
 
 <style scoped>
 .analysis-page { display: grid; gap: 20px; min-width: 0; }
+.runtime-card { scroll-margin-top: 18px; padding: 20px; }
+.runtime-card h3 { margin: 0; font-size: 17px; }
+.runtime-card .section-heading p { margin: 4px 0 0; font-size: 13px; }
+.runtime-form { display: grid; gap: 14px; margin-top: 16px; font-size: 13px; }
+.runtime-form fieldset { display: grid; gap: 14px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.runtime-form legend { margin-bottom: 8px; padding: 0; font-weight: 600; }
+.runtime-options, .runtime-fps, .runtime-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.runtime-options label { display: inline-flex; min-height: 38px; align-items: center; gap: 6px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.runtime-options input { margin: 0; accent-color: var(--accent); }
+.runtime-fps input { width: 76px; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg); }
+.runtime-notice { margin-bottom: 0; font-size: 13px; }
 .analysis-page > *, .page-heading > *, .section-heading > *, .session-header > *, .model-heading > *, .service-meta > * { min-width: 0; }
 .page-heading, .heading-actions, .section-heading, .service-banner, .service-meta, .session-header, .stream-title, .model-heading { display: flex; align-items: center; }
 .page-heading, .section-heading, .session-header, .model-heading { justify-content: space-between; gap: 16px; }

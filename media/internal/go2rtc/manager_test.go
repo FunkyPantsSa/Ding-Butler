@@ -47,6 +47,31 @@ func TestPreferTCPForXiaomiUnlessTransportWasSet(t *testing.T) {
 			want:   "tcp",
 		},
 		{
+			name:   "029a02 keeps the device default transport",
+			source: "xiaomi://test-user:test-pass@camera?did=1&model=chuangmi.camera.029a02&subtype=hd&channel=1&subdid=2&extra=keep%2Bme#fragment",
+			want:   "",
+		},
+		{
+			name:   "029a02 empty transport keeps device negotiation",
+			source: "xiaomi://test-user:test-pass@camera?did=1&model=chuangmi.camera.029a02&transport=",
+			want:   "",
+		},
+		{
+			name:   "029a02 explicit TCP is preserved",
+			source: "xiaomi://test-user:test-pass@camera?did=1&model=chuangmi.camera.029a02&transport=tcp",
+			want:   "tcp",
+		},
+		{
+			name:   "029a02 explicit UDP is preserved",
+			source: "xiaomi://test-user:test-pass@camera?did=1&model=chuangmi.camera.029a02&transport=udp",
+			want:   "udp",
+		},
+		{
+			name:   "039a01 still defaults to TCP",
+			source: "xiaomi://test-user:test-pass@camera?did=1&model=chuangmi.camera.039a01",
+			want:   "tcp",
+		},
+		{
 			name:   "explicit UDP is preserved",
 			source: "xiaomi://test-user:test-pass@camera?vendor=cs2&transport=udp",
 			want:   "udp",
@@ -74,6 +99,41 @@ func TestPreferTCPForXiaomiUnlessTransportWasSet(t *testing.T) {
 				t.Fatalf("transport=%q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUpsert029a02ReplacesPreviouslyForcedTCP(t *testing.T) {
+	const source = "xiaomi://test-user:cn@192.0.2.1?did=1&model=chuangmi.camera.029a02&subtype=hd"
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method)
+		switch r.Method {
+		case http.MethodDelete:
+			if r.URL.Query().Get("src") != "cam1" {
+				t.Error("removed the wrong stream")
+			}
+		case http.MethodPut:
+			if r.URL.Query().Get("name") != "cam1" || r.URL.Query().Get("src") != source {
+				t.Error("replacement did not preserve the device-default source")
+			}
+		default:
+			t.Errorf("unexpected method: %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	m := NewManager("", strings.TrimPrefix(server.URL, "http://"), ":8554", ":8555", filepath.Join(t.TempDir(), "go2rtc.yaml"), true)
+	m.onvifBin = ""
+	m.streams["cam1"] = StreamSpec{StreamID: "cam1", Source: source + "&transport=tcp"}
+	m.running = true
+	spec, err := m.UpsertStream("cam1", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !spec.SourceChanged || spec.Source != source || m.streams["cam1"].Source != source {
+		t.Fatal("previously forced TCP source was not replaced with the device default")
+	}
+	if strings.Join(methods, ",") != "DELETE,PUT" {
+		t.Fatalf("replacement methods=%v, want DELETE,PUT", methods)
 	}
 }
 

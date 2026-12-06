@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 const (
@@ -39,6 +40,27 @@ func (h *Handler) registerStorageAdminRoutes(priv chi.Router) {
 	priv.Get("/storage/objects", forward("/storage/objects"))
 	priv.Post("/storage/cleanup/preview", forward("/storage/cleanup/preview"))
 	priv.Post("/storage/cleanup", forward("/storage/cleanup"))
+	priv.Get("/storage/retention/policy", forward("/storage/retention/policy"))
+	priv.Post("/storage/retention/policy", forward("/storage/retention/policy"))
+	priv.Post("/storage/retention/preview", forward("/storage/retention/preview"))
+	priv.Get("/storage/retention/jobs", forward("/storage/retention/jobs"))
+	priv.Post("/storage/retention/jobs", forward("/storage/retention/jobs"))
+	priv.Get("/storage/retention/jobs/{job_id}", h.proxyRetentionJob)
+	priv.Post("/storage/retention/jobs/{job_id}/resume", h.proxyRetentionJob)
+}
+
+func (h *Handler) proxyRetentionJob(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "job_id")
+	parsed, err := uuid.Parse(id)
+	if err != nil || parsed.String() != id {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "cleanup job not found"})
+		return
+	}
+	path := "/storage/retention/jobs/" + id
+	if r.Method == http.MethodPost {
+		path += "/resume"
+	}
+	h.proxyStorageAdmin(w, r, path)
 }
 
 // Only the configured media service receives the internal credential. Browser

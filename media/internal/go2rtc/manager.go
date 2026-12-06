@@ -34,6 +34,7 @@ type Manager struct {
 	apiAddr           string
 	rtspAddr          string
 	webrtcAddr        string
+	webrtcCandidate   string
 	configPath        string
 	streams           map[string]StreamSpec
 	probeSources      map[string]struct{}
@@ -85,6 +86,12 @@ func NewManager(binPath, apiAddr, rtspAddr, webrtcAddr, configPath string, mockF
 		xiaomiCreds:  make(map[string]string),
 		mockFallback: mockFallback,
 	}
+}
+
+func (m *Manager) SetWebRTCCandidate(candidate string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.webrtcCandidate = candidate
 }
 
 func (m *Manager) SetXiaomiAuth(userID, passToken string) error {
@@ -187,8 +194,10 @@ func (m *Manager) UpsertStream(streamID, source string) (StreamSpec, error) {
 
 // Xiaomi MISS/CS2 streams can negotiate UDP or TCP. Prefer TCP for live video
 // so packet loss is retransmitted instead of becoming missing HEVC references
-// and visibly corrupted decoded frames. Legacy Xiaomi streams ignore this
-// parameter, and an explicit transport remains an intentional override.
+// and visibly corrupted decoded frames. Forced TCP connections can time out on
+// some chuangmi.camera.029a02 firmware, so retain default negotiation for that
+// model. Legacy Xiaomi streams ignore this parameter; an explicit
+// transport always remains an intentional override.
 func preferTCPForXiaomi(source string) string {
 	if !strings.HasPrefix(source, "xiaomi://") {
 		return source
@@ -198,7 +207,7 @@ func preferTCPForXiaomi(source string) string {
 		return source
 	}
 	query := u.Query()
-	if query.Get("transport") != "" {
+	if query.Get("transport") != "" || query.Get("model") == "chuangmi.camera.029a02" {
 		return source
 	}
 	query.Set("transport", "tcp")
@@ -404,10 +413,14 @@ func (m *Manager) writeConfigLocked() error {
 			streamMap[id] = []string{spec.Source}
 		}
 	}
+	webrtc := map[string]any{"listen": m.webrtcAddr}
+	if m.webrtcCandidate != "" {
+		webrtc["candidates"] = []string{m.webrtcCandidate}
+	}
 	doc := map[string]any{
 		"api":    map[string]any{"listen": m.apiAddr},
 		"rtsp":   map[string]any{"listen": m.rtspAddr},
-		"webrtc": map[string]any{"listen": m.webrtcAddr},
+		"webrtc": webrtc,
 	}
 	// go2rtc 1.10.0 cannot insert the first stream into a flow-style empty
 	// mapping (`streams: {}`): its PUT handler registers the source but then

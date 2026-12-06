@@ -459,6 +459,10 @@ func TestRedisAdminOverviewAvoidsPerKeyRoundTrips(t *testing.T) {
 	if overview["scan_complete"] != true || len(overview["categories"].([]any)) != 1 {
 		t.Fatalf("overview categories: %+v", overview)
 	}
+	runtime, ok := overview["runtime"].(map[string]any)
+	if !ok || runtime["redis_version"] != "7.0.0-embedded" || runtime["ping_ms"] == nil || runtime["used_memory"] != nil {
+		t.Fatalf("embedded runtime must expose only available fields: %+v", runtime)
+	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
 	seenScan := false
@@ -473,6 +477,13 @@ func TestRedisAdminOverviewAvoidsPerKeyRoundTrips(t *testing.T) {
 	}
 	if !seenScan {
 		t.Fatal("overview did not inspect key namespaces")
+	}
+}
+
+func TestRedisRuntimeFieldsAllowlist(t *testing.T) {
+	got := redisRuntimeFields("# Server\r\nredis_version:7.2.1\r\nconfig_file:/private/redis.conf\r\nmaster_host:private-host\r\nused_memory:1048576\r\nmaxmemory:0\r\nkeyspace_misses:-1\r\nmaxmemory_policy:allkeys-lru\r\n")
+	if len(got) != 4 || got["redis_version"] != "7.2.1" || got["used_memory"] != uint64(1048576) || got["maxmemory_policy"] != "allkeys-lru" || got["maxmemory"] != uint64(0) {
+		t.Fatalf("unexpected runtime fields: %+v", got)
 	}
 }
 

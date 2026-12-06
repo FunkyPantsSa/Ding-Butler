@@ -79,9 +79,16 @@ func NewWithContext(ctx context.Context, cfg config.Config, rtc *go2rtc.Manager,
 	mux.HandleFunc("/storage/objects", s.handleStorageObjects)
 	mux.HandleFunc("/storage/cleanup/preview", s.handleStorageCleanupPreview)
 	mux.HandleFunc("/storage/cleanup", s.handleStorageCleanup)
+	mux.HandleFunc("/storage/retention/policy", s.handleRetentionPolicy)
+	mux.HandleFunc("/storage/retention/preview", s.handleRetentionPreview)
+	mux.HandleFunc("/storage/retention/jobs", s.handleRetentionJobs)
+	mux.HandleFunc("/storage/retention/jobs/", s.handleRetentionJob)
 	mux.HandleFunc("/recordings/cleanup/preview", s.handleRecordingCleanupPreview)
 	mux.HandleFunc("/recordings/cleanup", s.handleRecordingCleanup)
+	mux.HandleFunc("/recordings/cleanup/jobs", s.handleRecordingCleanupJobs)
+	mux.HandleFunc("/recordings/cleanup/jobs/", s.handleRecordingCleanupJob)
 	mux.HandleFunc("/recordings/storage", s.handleRecordingStorage)
+	mux.HandleFunc("/recordings/storage/cache", s.handleRecordingCachePolicy)
 	mux.HandleFunc("/recordings/archive", s.handleRecordingArchive)
 	mux.HandleFunc("/recordings/exports", s.handleRecordingExport)
 	mux.HandleFunc("/streams/diagnostics", s.handleStreamDiagnostics)
@@ -167,6 +174,9 @@ func (s *Server) livePreviewFrame(ctx context.Context, streamID string) ([]byte,
 		if frame, ok := s.rec.FetchAnalyzerSnapshot(ctx, streamID); ok {
 			return frame, true
 		}
+		if frame, ok := s.rec.FetchRelaySnapshot(ctx, streamID); ok {
+			return frame, true
+		}
 	}
 	if ctx.Err() != nil || !s.cfg.MockFallback || s.rtc == nil {
 		return nil, false
@@ -185,8 +195,8 @@ func (s *Server) livePreviewFrame(ctx context.Context, streamID string) ([]byte,
 	return nil, false
 }
 
-// handleLiveFrame returns a single JPEG frame (a real analyzer snapshot, or an
-// explicit mock preview). Unlike the long-lived MJPEG stream, this is a short request, so
+// handleLiveFrame returns a single camera JPEG or an explicit mock preview.
+// Unlike the long-lived MJPEG stream, this is a short request, so
 // browsers never leak accumulated connections when switching cameras.
 func (s *Server) handleLiveFrame(w http.ResponseWriter, r *http.Request) {
 	streamID := r.URL.Query().Get("stream_id")

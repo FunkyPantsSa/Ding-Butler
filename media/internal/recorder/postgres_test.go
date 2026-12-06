@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -38,6 +39,12 @@ func TestPostgresSegmentIndexAndRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close() })
+	if policy, err := r.SetRecordingCacheMinutes(context.Background(), 30); err != nil || policy.LocalCacheMinutes != 30 {
+		t.Fatalf("save PostgreSQL cache policy: %+v %v", policy, err)
+	}
+	if status, err := r.RecordingStorageStatus(context.Background()); err != nil || status.LocalCacheMinutes != 30 {
+		t.Fatalf("read PostgreSQL cache policy: %+v %v", status, err)
+	}
 	streamDir := filepath.Join(root, "segments", "cam1")
 	if err := os.MkdirAll(streamDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -48,17 +55,17 @@ func TestPostgresSegmentIndexAndRetention(t *testing.T) {
 	}
 	start := time.Now().Add(-time.Minute)
 	entry := []string{"test.mp4", "0", "5"}
-	if err := r.indexFFmpegSegment("cam1", streamDir, start, entry); err != nil {
+	if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.indexFFmpegSegment("cam1", streamDir, start, entry); err != nil {
+	if err := r.indexFFmpegSegment(context.Background(), "cam1", streamDir, start, entry); err != nil {
 		t.Fatalf("duplicate index: %v", err)
 	}
 	rows, err := r.QuerySegments("cam1", start.UnixMilli(), time.Now().UnixMilli())
 	if err != nil || len(rows) != 1 || rows[0].StartWallMS != start.UnixMilli() {
 		t.Fatalf("segments: %+v %v", rows, err)
 	}
-	if _, err := r.exec(`UPDATE segments SET end_wall_ms = ?`, time.Now().Add(-11*time.Minute).UnixMilli()); err != nil {
+	if _, err := r.exec(`UPDATE segments SET end_wall_ms = ?`, time.Now().Add(-31*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	r.cleanOldSegments()

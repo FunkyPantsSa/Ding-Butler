@@ -1,9 +1,16 @@
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm AS base
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libglib2.0-0 libgl1 && rm -rf /var/lib/apt/lists/*
 COPY analyzer/pyproject.toml ./
 COPY analyzer/analyzer ./analyzer
-RUN pip install --no-cache-dir .
 ENV PYTHONPATH=/app
 EXPOSE 8092 9092
 CMD ["python", "-m", "analyzer.server"]
+
+FROM base AS intel-gpu
+RUN apt-get update && apt-get install -y --no-install-recommends intel-opencl-icd ocl-icd-libopencl1 \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/root/.cache/pip pip install '.[intel-gpu]'
+
+FROM base AS standard
+RUN --mount=type=cache,target=/root/.cache/pip pip install .

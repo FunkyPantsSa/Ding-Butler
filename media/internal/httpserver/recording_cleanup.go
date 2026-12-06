@@ -15,8 +15,11 @@ func recordingCleanupError(w http.ResponseWriter, err error) {
 	if errors.Is(err, recorder.ErrRecordingCleanupRequest) {
 		status = http.StatusBadRequest
 	}
-	if errors.Is(err, recorder.ErrRecordingCleanupPreview) {
+	if errors.Is(err, recorder.ErrRecordingCleanupPreview) || errors.Is(err, recorder.ErrRecordingCleanupConflict) {
 		status = http.StatusConflict
+	}
+	if errors.Is(err, recorder.ErrRecordingCleanupJob) {
+		status = http.StatusNotFound
 	}
 	message := "recording cleanup unavailable; check media storage and shared database"
 	if status != http.StatusServiceUnavailable {

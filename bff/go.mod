@@ -3,6 +3,7 @@ module github.com/ding-butler/mi-butler/bff
 go 1.24.0
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/ding-butler/mi-butler/api/gen/go v0.0.0
 	github.com/go-chi/chi/v5 v5.2.1
 	github.com/lib/pq v1.10.9

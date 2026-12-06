@@ -1,6 +1,6 @@
 # 可配置告警规则开发设计
 
-> 状态：一期已落地，实施范围、代码拆分与待现场验收项见 [实施记录](custom-alert-rules-implementation.md)；本文保留设计与后续路线。\
+> 状态：一期已落地。当前告警交付方案见 §8，实施范围与待现场验收项见 [实施记录](custom-alert-rules-implementation.md)。第 2 节保留改造前的基线。\
 > 适用范围：Ding-Butler 的 Analyzer 检测事件、BFF 告警研判、区域标定、事件与通知链路、Web 告警配置界面\
 > 目标读者：产品、前后端开发、测试与运维
 
@@ -53,7 +53,7 @@ Analyzer 检测事件当前包含 `event_id`、`session_id`、`stream_id`、`typ
 
 不同检测器是否可用取决于模型文件、服务配置、音轨、ffmpeg 和会话是否实际加载成功。规则编辑页不能仅根据“代码支持某类型”就显示为已运行，必须读取运行时能力状态。
 
-**契约核对项：** 当前检测流水线会产生 `POSE`，但 `api/schema/detection_event.json` 的 `type` 枚举应核对并补齐该值；迁移时以实际 Analyzer/BFF 事件类型为准，统一 Protobuf、JSON Schema、OpenAPI、前后端类型和测试夹具。
+检测流水线产生 `POSE`，`api/schema/detection_event.json` 的 `type` 枚举已包含该值。扩展检测能力时应同步核对 Analyzer/BFF、Protobuf、JSON Schema、OpenAPI、前后端类型和测试夹具。
 
 ### 2.3 当前区域及规则限制
 
@@ -102,7 +102,7 @@ Analyzer 检测事件当前包含 `event_id`、`session_id`、`stream_id`、`typ
 
 ### 4.1 猫进入、离开并计时
 
-设置：对象类别“宠物”，物种“猫”，区域“阳台”；进入确认 2 次，离开确认 2 次，短暂遮挡宽限 2 秒。
+设置：对象类别“宠物”，物种“猫”，区域“阳台”；进入确认 2 次，离开确认 2 次，短暂遮挡宽限 1.5 秒。
 
 预期行为：
 
@@ -110,8 +110,8 @@ Analyzer 检测事件当前包含 `event_id`、`session_id`、`stream_id`、`typ
 2. 随后的确认观测仍在阳台内，确定一次区域进入；生成“猫咪进入阳台”业务事件。
 3. 进入时间记为该组连续确认观测的第一帧时间，防止确认延迟人为增加入区时间。
 4. 若设置了驻留超时，达到阈值后该次区域访问最多触发一次超时告警；如果配置了重复提醒，按规则间隔重复。
-5. 目标在遮挡宽限内重新被检测且仍在区内，则延续同一次访问；不重新触发进入。
-6. 连续确认目标位于区域外时，确定一次离开；生成离开事件，附本次观测停留时长。
+5. 同一条跟踪轨迹在遮挡宽限内恢复且仍在区内时，延续同一次访问。
+6. 连续确认目标位于区域外时，生成一次离开事件，附从首个确认组内的区内观测到首个确认组内的区外观测所估算的停留时长。
 7. 目标直接消失或摄像头断流时，不冒充“已观察到离开”；按丢失策略标记访问不完整，并避免发送错误的离开提醒。
 
 ### 4.2 其他可组合场景
@@ -209,7 +209,8 @@ Analyzer 检测事件当前包含 `event_id`、`session_id`、`stream_id`、`typ
     "confirmation": {
       "inside_hits": 2,
       "outside_hits": 2,
-      "lost_grace_ms": 2000
+      "lost_grace_ms": 1500,
+      "max_observation_gap_ms": 1500
     }
   },
   "then": {
@@ -298,18 +299,18 @@ stateDiagram-v2
 
 - 进入确认：连续 `inside_hits` 次有效观测在区内，观测间隔不得超过 `max_observation_gap_ms`。进入时间记为这组有效区内观测的第一条 `wall_time_ms`。
 - 离开确认：连续 `outside_hits` 次有效观测在区外。离开边界只在有实际区外观测时成立；track 超时不等同于区外。
-- 区域停留：记录进入确认组的第一条观测时间。离开时将 `observed_duration_ms` 计算为离开确认时间减进入时间，并同时保存起止观测信息以说明采样误差。
-- 驻留触发：在实体仍被确认位于区域内且最近观测未超过 gap/grace 限制时触发。Analyzer 持续提供跟踪事件时按观测检查阈值；如要严格按阈值时刻发出，应增加受控的定时扫描器。
+- 区域停留：`observed_duration_ms` 从进入确认组的首条区内观测算到离开确认组的首条区外观测。`exit_first_wall_ms` 和 `exit_confirmed_wall_ms` 分别保留首次区外观测和最终确认的时间。以首帧区内初始化时，以该帧作为估算起点。
+- 驻留触发：在实体仍被确认位于区内时按有效观测检查阈值。达到阈值但处于冷却期间时，保留驻留进度，冷却结束后的首条有效区内观测重新评估。进出事件是单次边沿，冷却结束后不会补发。按阈值时刻主动触发留待后续评估。
 - 时间以 `wall_time_ms` 作为可读 UTC Unix 毫秒时间，PTS 只用于录像定位。不得以消费/处理时间代替观测时间计算停留。
 - 事件应使用“检测确认的进入/离开”与“估算停留时间”等准确措辞。采样并不能证明物体在两帧之间的精确轨迹。
 
 ### 7.4 遮挡、缺帧、丢失和重置
 
-- 小于 `lost_grace_ms` 的观测空档：保持访问状态，目标恢复且仍在区内时延续当前 visit；时间计算是否包含这段空档须固定为一种定义，并显示在规则帮助文本中。建议一期将不超过宽限的短空档计入估算时长。
+- 不超过 `lost_grace_ms` 的观测空档：同一会话、同一 track 恢复且仍在区内时，延续当前 visit，空档计入估算时长。当前 Analyzer 跟踪器默认在 1.5 秒后淘汰未观测轨迹，新规则的宽限和确认最大间隔均默认 1.5 秒。跟踪提前中断时，新 track 建立自己的基线。
 - 超过宽限仍未看到目标：状态转 `UNKNOWN`，记录 `end_reason=track_lost`，不产生“离开区域”告警，不继续累计停留。重新出现时只建立基线，避免把失联期间当作仍在区内。
 - Analyzer 会话重建、摄像头断流后新 session、标定版本变动、PTZ 导致标定 stale：当前区域状态转为失效/unknown。恢复分析后建立新基线，不跨无观测区间续算。
 - 收到较旧或重复的观测不能回退状态。以 `event_id` 幂等并对时间顺序做防护；同一帧/同一毫秒事件应定义稳定排序，避免重复计数。
-- 如果 Redis 状态存储不可用，stateful 规则不能伪装正常运行。应标记暂不可用或降级；无状态规则仍可运行。恢复后初始化基线而非补发不可信的进入/离开。
+- SQL 状态存储不可用时，自定义规则无法推进状态；检测消息按现有机制保留待重试。Redis 输入中断时，已写入 SQL 的待交付结果仍可由后台处理。
 
 ### 7.5 识别框与边界
 
@@ -333,23 +334,18 @@ stateDiagram-v2
 
 ### 8.2 状态存储选择
 
-规则定义、规则修订、业务告警和触发证据是持久业务数据，应保存在当前 SQLite/PostgreSQL 数据库中。高频的短时目标-区域运行状态可保存在 Redis，并设置合理 TTL；key 至少按摄像头、session、track、zone 分区。Redis 管理页需将新 key 标记为 `rule_state` 类别，受控清理仅清理符合本项目命名空间的过期状态，永不允许任意 key 清理或 FLUSH。
-
-TTL 至少覆盖遮挡宽限和合理的 session 状态维护窗口，但不能让旧 track 状态污染新 session。session 改变、标定变更和规则更新应显式使相关状态失效。驻留超时如需离线可靠触发，必须定义是否需要在 Redis TTL 外保存任务索引；不能只靠一个不可靠的本地 timer。
+一期将规则定义、修订、告警证据和运行状态保存在当前 SQLite/PostgreSQL 数据库。`rule_runtime_state` 保存确认、访问、窗口和冷却进度，短期状态默认在 24 小时后过期。区域状态按规则修订、摄像头、会话、track、zone 和标定版本隔离。`rule_matches` 保存待交付结果，完成后按保留策略清理。
 
 ### 8.3 状态变化与告警的可靠交付
 
 现有 Redis Stream 消费会重试未 ack 的检测消息，规则引擎之后再写入数据库。新增状态机不能在内存里先改变状态、随后数据库写失败，从而造成重试时状态已前进但告警丢失。
 
-建议为确认后的 RuleMatch 设计持久、幂等的交接点：
+1. 对观测做幂等和顺序校验。在同一 SQL 事务中检查共享冷却、推进规则状态并写入 `rule_matches`。驻留提醒只有命中通过冷却检查后才记录为已触发。
+2. 自定义规则结果持久化、内置告警处理完成后，消费者才 ACK 原始 Redis 检测消息。待交付结果由独立后台任务处理。
+3. 后台按稳定 ID 写入 BusinessEvent、通知 Outbox 和事件剪辑任务，成功后标记 match 完成。失败时保留 pending；重复处理依靠数据库唯一约束去重。
+4. 历史试运行用相同方式评估冷却及驻留，状态从查询区间内的观测建立。
 
-1. 以检测 `event_id` 保证同一观测只推进一次状态。
-2. 状态迁移和确认的进入/离开/驻留结果，在同一原子步骤中写入 Redis 状态并追加 `rule.matches`（或等价的持久交接流）。可使用 Redis Lua/事务实现“去重 + 状态更新 + XADD”。
-3. 独立 matcher/materializer Consumer 消费该流，按稳定 transition/match ID 调用数据库事务写 BusinessEvent、通知 Outbox、事件剪辑任务；数据库已有唯一 dedup key/ID 约束可复用。
-4. 只有交接流条目已持久之后，才 ack 原始 detection 消息。match Consumer 在事务成功后 ack；失败保留 pending 消息重试。
-5. stateless 规则可直接产出同一格式的 RuleMatch，使后续物化逻辑统一。
-
-这是建议的可靠性方案，实施前需核对目标 Redis（内嵌与 Redis 7）支持的 Lua/Stream 能力和部署配置。若选择 SQL 状态事务替代 Redis，应先评估每帧观测的写放大与锁争用，并证明状态与 BusinessEvent/Outbox 在事务中具有相同幂等保障。
+发布容量需通过目标部署的摄像头数、采样率、并发目标数和规则数验证。压测记录 SQL 写入/锁等待、检测消息积压和告警交付延迟。
 
 ### 8.4 幂等与去重策略
 
@@ -378,7 +374,7 @@ TTL 至少覆盖遮挡宽限和合理的 session 状态维护窗口，但不能�
 | `alert_rule_revisions` | `rule_id`、`revision`、`definition_json`、`changed_at`、`change_source` | 保存规则变更历史，复现告警时读取对应版本 |
 | `business_events` 可选列 | `rule_id`、`rule_version`、`trigger_evidence_json` | 让业务事件可解释并可追溯；历史行允许为空 |
 
-具体索引、外键和唯一约束应同时适配 SQLite 与 PostgreSQL。规则列不保存渠道密钥/URL；通知渠道引用现有全局配置。规则状态暂存在 Redis 的方案需更新 Redis 分类/受控清理与运行手册。
+索引和唯一约束同时适配 SQLite 与 PostgreSQL。规则列不保存渠道密钥/URL；通知渠道引用现有全局配置。运行状态和持久交付表按 §8 管理。
 
 ### 9.2 API 草案
 
@@ -531,7 +527,7 @@ TTL 至少覆盖遮挡宽限和合理的 session 状态维护窗口，但不能�
 - 确认阈值、窗口命中、track state 和 dedup 集合均须有 TTL/容量上限；明确清理规则及每种状态的最长保留期。
 - 规则/条件数量需设置经过压测确认的上限，API 拒绝超限定义；不采用未经测量的无限表达式/嵌套。
 - 不把每一帧的完整 unmatched 解释写数据库。生产告警保存最小证据；调试模拟有速率限制和最大时间范围。
-- 对 Redis 状态查写、规则匹配耗时、匹配/抑制/不可用计数、交接流积压量增加低基数指标。指标标签不包含 rule name、track ID 或用户数据等高基数值。
+- 持续观察 SQL 状态读写和锁等待、规则匹配耗时、待交付结果积压。新增指标使用低基数标签，避免使用规则名、track ID 或用户数据。
 
 ### 12.3 安全与隐私
 
@@ -543,9 +539,9 @@ TTL 至少覆盖遮挡宽限和合理的 session 状态维护窗口，但不能�
 
 ### 12.4 可观测性
 
-建议提供：规则加载数量/错误、不可用规则数量及原因、evaluation 总量和耗时分布、每类 trigger match/抑制数、区域状态数/过期数、Redis 交接流 pending/lag、materializer 重试数、Outbox 延迟。告警用户可见事件需要说明规则版本；服务日志用于排障但不记录不必要的原始影像数据。
+现有指标包括 `alert_rules_enabled`、`rule_runtime_states` 和 `rule_matches_pending`。后续可补充评估耗时、按触发类型统计的命中/抑制数、交付重试次数和 Outbox 延迟。告警用户可见事件需要说明规则版本；服务日志用于排障但不记录不必要的原始影像数据。
 
-Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确认/窗口 key 和 `rule.matches` stream 的类别、保护状态、TTL、清理影响、外部 Redis 7 所需权限。清理短期状态会重置驻留/确认进度，界面和文档必须说明后果，且不得删除待处理 transition match。
+数据库管理展示规则状态和待交付结果。保留策略保护 pending 结果。Redis 缓存清理与 SQL 区域访问状态独立，外部 Redis 沿用现有检测流和缓存所需权限。
 
 ## 13. 测试与验收计划
 
@@ -565,7 +561,7 @@ Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确�
 - 从空库、旧 `alert_rules` 部分配置、旧区域多边形、重复迁移和回滚升级验证配置无损。
 - 检测消息重复、处理进程在状态迁移后/数据库物化后崩溃、pending recovery、match stream 重试，均不丢失已确认事件、不重复通知。
 - BusinessEvent + Outbox + event clip job 的幂等/事务语义与现有管道保持一致。
-- Redis Embedded 和 Redis 7 的 Lua/Stream/TTL 行为；Redis 暂不可用时状态型规则进入明确降级状态。
+- SQLite/PostgreSQL 上共享冷却、状态更新和持久交付的原子性；Redis 输入中断时，SQL 中已提交的结果仍能交付。
 - Calibration stale、PTZ reset、session close/reopen 不产生伪入区、伪离区或跨 session 停留时间。
 
 ### 13.3 API / 前端 / 端到端测试
@@ -590,7 +586,7 @@ Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确�
 4. 短遮挡处理符合已公开宽限语义；跟踪超时/重启不会伪造离开或继续累加未知时段。
 5. 规则对应的 BusinessEvent、Outbox、SSE、快照/剪辑遵守现有可靠链路且可追溯规则版本。
 6. 旧安装规则与历史事件继续可用，SQLite 与 PostgreSQL 迁移通过。
-7. 模型缺失、标定失效、Redis 状态不可用时，界面明确说明规则没有正常执行。
+7. 模型缺失、标定失效、SQL 规则状态不可用时，界面明确说明规则没有正常执行。
 
 ## 14. 分阶段实施路线
 
@@ -616,8 +612,8 @@ Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确�
 
 - 校验/迁移旧标定格式，后端生成稳定 zone ID；将自定义类型从浏览器本地配置转为服务端配置。
 - 建立区域解析、session-scoped 状态机、防抖、遮挡宽限、track lost 与校准重置。
-- 用 Redis 原子状态 + durable match handoff（或经证明安全的替代方案）产出 `zone.entered` / `zone.exited` / `zone.dwell_threshold`。
-- 扩展事件证据和去重范围；更新 Redis Admin/runbook。
+- 在 SQL 事务中推进状态并写入 `zone.entered` / `zone.exited` / `zone.dwell_threshold` 的待交付结果。
+- 扩展事件证据和去重范围，更新数据库管理与运行手册。
 
 **交付验收：** 猫进/出/驻留端到端序列、重复消费/进程恢复、PTZ/重启/断流测试通过。
 
@@ -639,7 +635,9 @@ Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确�
 
 高级功能必须建立在一期事件语义、可靠性、证据和能力目录稳定之后，不应在第一版引入任意规则脚本。
 
-## 15. 实施任务清单
+## 15. 初始实施任务清单
+
+完成状态及待验收项见 [实施记录](custom-alert-rules-implementation.md)。
 
 ### 后端与契约
 
@@ -651,7 +649,7 @@ Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确�
 - [ ] 实现区域状态机、幂等处理、TTL、标定/session/track reset。
 - [ ] 实现可靠 match handoff 和物化 Consumer，复用 BusinessEvent/Outbox/media/SSE 管道。
 - [ ] 为事件记录 `rule_id`、revision 和最小化 evidence。
-- [ ] 更新 API、Schema、OpenAPI、Redis 管理、指标、runbook 和通知 payload。
+- [ ] 更新 API、Schema、OpenAPI、数据库管理、指标、runbook 和通知 payload。
 
 ### 前端
 
@@ -666,7 +664,7 @@ Redis 管理和 runbook 同步更新：新增 `rule_state:*`、去重键、确�
 ### 测试与交付
 
 - [ ] 更新 Go/Python/TypeScript 类型和契约 fixtures。
-- [ ] 新增状态机、SQLite/PostgreSQL、Redis Lua/Streams、Outbox 幂等测试。
+- [ ] 新增状态机、SQLite/PostgreSQL 原子交付与 Outbox 幂等测试。
 - [ ] 新增规则 API 权限、越权 zone 引用和失效能力测试。
 - [ ] 新增告警 UI 交互/无障碍/build 测试。
 - [ ] 完成真实视频人工验证与默认防抖参数记录。

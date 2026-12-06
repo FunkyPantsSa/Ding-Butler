@@ -85,7 +85,7 @@ func (h *Handler) requestSecurity(next http.Handler) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request denied"})
 				return
 			}
-			w.Header().Set("Allow", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

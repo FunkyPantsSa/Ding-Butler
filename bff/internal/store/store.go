@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -494,12 +496,21 @@ func (s *Store) UpdateStreamMode(ctx context.Context, id, mode string) error {
 }
 
 func (s *Store) GetLatestCalibration(ctx context.Context, streamID string) (*Calibration, error) {
+	return latestCalibration(ctx, s.db, streamID)
+}
+
+func latestCalibration(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, streamID string) (*Calibration, error) {
+	return scanCalibration(db.QueryRowContext(ctx, selectCalibration+` WHERE stream_id = ? ORDER BY version DESC LIMIT 1`, streamID))
+}
+
+const selectCalibration = `SELECT id, stream_id, version, COALESCE(preset_id,0), resolution_w, resolution_h,
+	polygons_json, COALESCE(snapshot_ref,''), created_at FROM calibrations`
+
+func scanCalibration(row interface{ Scan(...any) error }) (*Calibration, error) {
 	var c Calibration
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, stream_id, version, COALESCE(preset_id,0), resolution_w, resolution_h, polygons_json, COALESCE(snapshot_ref,''), created_at
-		 FROM calibrations WHERE stream_id = ? ORDER BY version DESC LIMIT 1`, streamID).
-		Scan(&c.ID, &c.StreamID, &c.Version, &c.PresetID, &c.ResolutionW, &c.ResolutionH, &c.PolygonsJSON, &c.SnapshotRef, &c.CreatedAt)
-	if err != nil {
+	if err := row.Scan(&c.ID, &c.StreamID, &c.Version, &c.PresetID, &c.ResolutionW, &c.ResolutionH, &c.PolygonsJSON, &c.SnapshotRef, &c.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(c.PolygonsJSON), &c.Polygons); err != nil {
@@ -514,33 +525,62 @@ func (s *Store) GetLatestCalibration(ctx context.Context, streamID string) (*Cal
 
 // ListCalibrations returns all calibration versions for a stream, newest first.
 func (s *Store) ListCalibrations(ctx context.Context, streamID string) ([]Calibration, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, stream_id, version, COALESCE(preset_id,0), resolution_w, resolution_h, polygons_json, COALESCE(snapshot_ref,''), created_at
-		 FROM calibrations WHERE stream_id = ? ORDER BY version DESC`, streamID)
+	rows, err := s.db.QueryContext(ctx, selectCalibration+` WHERE stream_id = ? ORDER BY version DESC`, streamID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Calibration
 	for rows.Next() {
-		var c Calibration
-		if err := rows.Scan(&c.ID, &c.StreamID, &c.Version, &c.PresetID, &c.ResolutionW, &c.ResolutionH, &c.PolygonsJSON, &c.SnapshotRef, &c.CreatedAt); err != nil {
+		c, err := scanCalibration(rows)
+		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(c.PolygonsJSON), &c.Polygons); err != nil {
-			return nil, fmt.Errorf("invalid stored calibration geometry")
-		}
-		if c.Polygons == nil {
-			c.Polygons = map[string]any{}
-		}
-		normalizeLegacyZones(&c)
-		out = append(out, c)
+		out = append(out, *c)
 	}
 	return out, rows.Err()
 }
 
+// CalibrationPendingKey identifies durable analyzer work, committed with the
+// configuration so a crash cannot leave a saved version without a retry.
+func CalibrationPendingKey(streamID string) string { return "stream:calibration:pending:" + streamID }
+
+func (s *Store) CalibrationPending(ctx context.Context, streamID string) (bool, error) {
+	value, err := s.GetSetting(ctx, CalibrationPendingKey(streamID))
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return value != "", err
+}
+
+// MarkLatestCalibrationPending is used when a delayed session open used an old
+// version. The conditional upsert cannot overwrite newer work from another BFF.
+func (s *Store) MarkLatestCalibrationPending(ctx context.Context, streamID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value_json, updated_at)
+		 SELECT ?, CAST(MAX(version) AS TEXT), ? FROM calibrations WHERE stream_id = ? HAVING MAX(version) IS NOT NULL
+		 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+		 WHERE CASE WHEN settings.value_json = 'pending' THEN 0 ELSE CAST(settings.value_json AS BIGINT) END <= CAST(excluded.value_json AS BIGINT)`,
+		CalibrationPendingKey(streamID), time.Now().UnixMilli(), streamID)
+	return err
+}
+
 func (s *Store) SaveCalibration(ctx context.Context, streamID string, presetID, resW, resH int, polygons map[string]any, snapshotRef string) (*Calibration, error) {
-	previous, err := s.GetLatestCalibration(ctx, streamID)
+	return s.saveCalibration(ctx, streamID, presetID, resW, resH, polygons, snapshotRef, false)
+}
+
+// SaveCalibrationForApply atomically saves both configuration and pending work.
+func (s *Store) SaveCalibrationForApply(ctx context.Context, streamID string, presetID, resW, resH int, polygons map[string]any, snapshotRef string) (*Calibration, error) {
+	return s.saveCalibration(ctx, streamID, presetID, resW, resH, polygons, snapshotRef, true)
+}
+
+func (s *Store) saveCalibration(ctx context.Context, streamID string, presetID, resW, resH int, polygons map[string]any, snapshotRef string, pending bool) (*Calibration, error) {
+	tx, err := s.beginCalibrationWrite(ctx, streamID)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	previous, err := latestCalibration(ctx, tx, streamID)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -552,50 +592,39 @@ func (s *Store) SaveCalibration(ctx context.Context, streamID string, presetID, 
 	if err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(polygons)
+	return insertCalibration(ctx, tx, Calibration{
+		StreamID: streamID, Version: version, PresetID: presetID, ResolutionW: resW, ResolutionH: resH,
+		Polygons: polygons, SnapshotRef: snapshotRef,
+	}, pending)
+}
+
+func insertCalibration(ctx context.Context, tx *Transaction, cal Calibration, pending bool) (*Calibration, error) {
+	raw, err := json.Marshal(cal.Polygons)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UnixMilli()
-	var id int64
-	var nextVer int
-	var queryDB interface {
-		QueryRowContext(context.Context, string, ...any) *sql.Row
-	} = s.db
-	var tx *Transaction
-	if s.Driver() == "postgres" {
-		tx, err = s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer tx.Rollback()
-		// PostgreSQL doesn't serialize aggregate INSERTs like SQLite does.
-		// A per-camera lock keeps calibration versions monotonic on both.
-		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`, streamID); err != nil {
-			return nil, err
-		}
-		queryDB = tx
-	}
-	err = queryDB.QueryRowContext(ctx,
+	cal.PolygonsJSON = string(raw)
+	cal.CreatedAt = time.Now().UnixMilli()
+	err = tx.QueryRowContext(ctx,
 		`INSERT INTO calibrations (stream_id, version, preset_id, resolution_w, resolution_h, polygons_json, snapshot_ref, created_at)
-		 SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ? FROM calibrations WHERE stream_id = ?
-		 RETURNING id, version`,
-		streamID, presetID, resW, resH, string(raw), snapshotRef, now, streamID,
-	).Scan(&id, &nextVer)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		cal.StreamID, cal.Version, cal.PresetID, cal.ResolutionW, cal.ResolutionH, cal.PolygonsJSON, cal.SnapshotRef, cal.CreatedAt,
+	).Scan(&cal.ID)
 	if err != nil {
 		return nil, err
 	}
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if pending {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`,
+			CalibrationPendingKey(cal.StreamID), strconv.Itoa(cal.Version), cal.CreatedAt); err != nil {
 			return nil, err
 		}
 	}
-	if polygons == nil {
-		polygons = map[string]any{}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
-	return &Calibration{ID: id, StreamID: streamID, Version: nextVer, PresetID: presetID,
-		ResolutionW: resW, ResolutionH: resH, PolygonsJSON: string(raw), Polygons: polygons,
-		SnapshotRef: snapshotRef, CreatedAt: now}, nil
+	return &cal, nil
 }
 
 func (s *Store) InsertDetectionEvent(ctx context.Context, d DetectionEventRow) error {
@@ -701,7 +730,8 @@ func (s *Store) ListBusinessEvents(ctx context.Context, streamID, eventType stri
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	list, err := s.queryBusinessEvents(ctx, streamID, eventType, fromMS, toMS, limit, 0)
+	filter := BusinessEventFilter{StreamID: streamID, EventType: eventType, FromMS: fromMS, ToMS: toMS}
+	list, err := s.queryBusinessEvents(ctx, filter, limit, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -790,25 +820,15 @@ func (s *Store) PurgeOldDetections(ctx context.Context, beforeMS int64) (int64, 
 	return res.RowsAffected()
 }
 
-// ClearEventsData deletes all rows from the event-timeline related tables and
-// reports how many rows were removed per table.
+var ErrEventClearDeprecated = errors.New("event clearing is no longer supported; use database cleanup preview and confirmation")
+
+// ClearEventsData no longer performs an unconditional deletion that could remove
+// calibration references or pending alert work.
+//
+// Deprecated: use PreviewDatabaseCleanup and CleanupDatabase to apply the
+// protected retention policy with an explicit scope and cutoff.
 func (s *Store) ClearEventsData(ctx context.Context) (map[string]int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	out := map[string]int64{}
-	for _, t := range []string{"business_events", "detection_events", "media_refs", "notification_outbox", "false_positive_feedback", "event_clip_jobs"} {
-		res, err := tx.ExecContext(ctx, "DELETE FROM "+t)
-		if err != nil {
-			return nil, err
-		}
-		if n, err := res.RowsAffected(); err == nil {
-			out[t] = n
-		}
-	}
-	return out, tx.Commit()
+	return nil, ErrEventClearDeprecated
 }
 
 type StreamPreset struct {
@@ -921,9 +941,9 @@ func (s *Store) attachDetectionBBox(ctx context.Context, be *BusinessEvent) {
 	if bboxRaw == "" {
 		return
 	}
-	var bb BBox
-	if json.Unmarshal([]byte(bboxRaw), &bb) == nil {
-		be.BBox = &bb
+	var bb *BBox
+	if json.Unmarshal([]byte(bboxRaw), &bb) == nil && bb != nil {
+		be.BBox = bb
 		be.BBoxType = detType
 	}
 }
@@ -958,7 +978,7 @@ func (s *Store) FetchDueOutbox(ctx context.Context, nowMS int64, limit int) ([]O
 }
 
 func (s *Store) MarkOutboxSent(ctx context.Context, id, businessEventID string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE notification_outbox SET status = 'sent', attempts = attempts + 1 WHERE id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `UPDATE notification_outbox SET status = 'sent', attempts = attempts + 1, next_attempt_at = 0, last_error = '' WHERE id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `UPDATE business_events SET status = 'notified' WHERE id = ? AND status = 'open'`, businessEventID)
 }
 
@@ -986,6 +1006,17 @@ func (s *Store) PutSetting(ctx context.Context, key, valJSON string) error {
 		key, valJSON, time.Now().UnixMilli(),
 	)
 	return err
+}
+
+// DeleteSettingIfValue removes a setting only while it still contains the
+// expected value, preventing a delayed cleanup from deleting a newer marker.
+func (s *Store) DeleteSettingIfValue(ctx context.Context, key, expected string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key = ? AND value_json = ?`, key, expected)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) ListDetectionsBetween(ctx context.Context, fromMS, toMS int64) ([]DetectionEventRow, error) {

@@ -39,7 +39,7 @@ func TestBusinessEventPagesUseStableOrderAndEnrichRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, want := range [][]string{{"e", "d"}, {"c", "b"}, {"a"}, {}} {
-		page, err := s.ListBusinessEventPage(ctx, "cam1", "fall", 100, 100, i+1, 2)
+		page, err := s.ListBusinessEventPage(ctx, BusinessEventFilter{StreamID: "cam1", EventType: "fall", FromMS: 100, ToMS: 100}, i+1, 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +58,7 @@ func TestBusinessEventPagesUseStableOrderAndEnrichRequestedRows(t *testing.T) {
 		}
 	}
 	for _, args := range [][2]int{{0, 20}, {-1, 20}, {1, 0}, {1, 101}, {int(^uint(0) >> 1), 100}} {
-		if _, err := s.ListBusinessEventPage(ctx, "", "", 0, 0, args[0], args[1]); !errors.Is(err, ErrEventPagination) {
+		if _, err := s.ListBusinessEventPage(ctx, BusinessEventFilter{}, args[0], args[1]); !errors.Is(err, ErrEventPagination) {
 			t.Fatalf("invalid pagination accepted: %v: %v", args, err)
 		}
 	}
@@ -85,7 +85,7 @@ func TestEventStatisticsCoverAllMatchingRowsWithoutMediaQueries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	stats, err := s.BusinessEventStatistics(ctx, "cam1", "fall", 100, 349)
+	stats, err := s.BusinessEventStatistics(ctx, BusinessEventFilter{StreamID: "cam1", EventType: "fall", FromMS: 100, ToMS: 349})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestEventStatisticsCoverAllMatchingRowsWithoutMediaQueries(t *testing.T) {
 	if *stats != want {
 		t.Fatalf("stats = %+v, want %+v", stats, want)
 	}
-	empty, err := s.BusinessEventStatistics(ctx, "missing", "", 0, 0)
+	empty, err := s.BusinessEventStatistics(ctx, BusinessEventFilter{StreamID: "missing"})
 	if err != nil || *empty != (BusinessEventStats{}) {
 		t.Fatalf("empty stats = %+v, %v", empty, err)
 	}

@@ -10,6 +10,7 @@ import * as vue from 'vue'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../', import.meta.url))
+const previewProps = { canRestore: true, zoneLabel: key => key === 'entry_zones' ? '大门' : key, zoneColor: () => '#38bdf8' }
 const deferred = () => {
   let resolve
   const promise = new Promise((done) => { resolve = done })
@@ -38,9 +39,10 @@ function historyComponent(api, hooks, inlineTemplate = false) {
 
 function createHistory(api, streamId = 'cam-a') {
   const hooks = { unmounted: [] }
-  const props = vue.reactive({ streamId, refreshKey: 0 })
-  const state = historyComponent(api, hooks).setup(props, { expose() {} })
-  return { state, hooks, props }
+  const props = vue.reactive({ ...previewProps, streamId, refreshKey: 0 })
+  const events = []
+  const state = historyComponent(api, hooks).setup(props, { expose() {}, emit: (...event) => events.push(event) })
+  return { state, hooks, props, events }
 }
 
 function element(type, text = '') { return { type, text, props: {}, style: {}, children: [], parent: null } }
@@ -72,11 +74,10 @@ test('calibration history displays each saved version from newest to oldest', as
   } })
   await new Promise(setImmediate)
   assert.deepEqual(Array.from(state.items.value, item => item.version), [2, 1])
-  assert.equal(state.zoneLabel('entry_zones'), '大门')
+  assert.equal(state.selected.value.version, 2)
   assert.equal(state.points([[0, 0], [1, 1]]), '0,0 1,1')
-  assert.equal(state.zoneColor('danger_zones', 0.5), 'rgba(239, 68, 68, 0.5)')
   const view = readFileSync(`${root}src/views/CalibrationView.vue`, 'utf8')
-  assert.match(view, /<CalibrationHistory :stream-id="streamId" :refresh-key="historyRevision"\s*\/>/)
+  assert.match(view, /<CalibrationHistory :stream-id="streamId" :refresh-key="historyRevision"/)
 })
 
 test('camera changes and unmounts discard late calibration history replies', async () => {
@@ -149,21 +150,59 @@ test('saving a new calibration reloads history without changing the selected cam
   assert.deepEqual(Array.from(state.items.value, item => item.version), [2])
 })
 
-test('history renders saved snapshots and zone polygons with read-only controls', async () => {
+test('history previews saved zones and exposes actions only for older versions', async () => {
   const tree = element('root')
   const app = renderer.createApp(historyComponent({ getStreamCalibrations: async () => ({ items: [
     { id: 2, version: 2, preset_id: 4, resolution_w: 1920, resolution_h: 1080, created_at: 2000, snapshot_url: '/api/media/saved', polygons: { entry_zones: [{ name: '大门右侧', points: [[0, 0], [1, 0], [1, 1]] }] } },
     { id: 1, version: 1, preset_id: 0, resolution_w: 640, resolution_h: 360, created_at: 1000, snapshot_url: null, polygons: {} },
-  ] }) }, null, true), { streamId: 'cam-a' })
+  ] }) }, null, true), { streamId: 'cam-a', ...previewProps })
   app.mount(tree)
   await new Promise(setImmediate)
   await vue.nextTick()
   assert.match(textOf(tree), /标定版本历史/)
   assert.match(textOf(tree), /版本 v2.*预置位 #4.*1920 × 1080.*大门右侧/)
-  assert.match(textOf(tree), /此版本没有保存底图/)
+  assert.match(textOf(tree), /当前配置/)
   assert.deepEqual(all(tree, node => node.type === 'img').map(node => node.props.src), ['/api/media/saved'])
   assert.deepEqual(all(tree, node => node.type === 'polygon').map(node => node.props.points), ['0,0 1,0 1,1'])
-  assert.equal(all(tree, node => ['input', 'select', 'textarea'].includes(node.type)).length, 0)
-  assert.deepEqual(all(tree, node => node.type === 'button').map(textOf), ['刷新历史'])
+  const button = label => all(tree, node => node.type === 'button' && textOf(node).includes(label))[0]
+  assert.equal(button('删除版本'), undefined)
+  button('v1').props.onClick()
+  await vue.nextTick()
+  assert.match(textOf(tree), /此版本没有保存底图/)
+  assert.ok(button('使用此版本'))
+  button('与当前对比').props.onClick()
+  await vue.nextTick()
+  assert.match(textOf(tree), /历史版本 v1.*当前配置 v2/)
+  assert.equal(all(tree, node => node.type === 'figure').length, 2)
   app.unmount()
+})
+
+test('cleanup uses the previewed cutoff with gaps and delete requires confirmation', async () => {
+  let versions = [12, 10, 7, 3, 1].map(version => ({ version }))
+  const calls = []
+  const { state } = createHistory({
+    getStreamCalibrations: async () => ({ items: versions }),
+    async deleteCalibrationVersion(id, version) {
+      calls.push([id, version])
+      versions = versions.filter(item => item.version !== version)
+    },
+    async cleanupCalibrationVersions(id, cutoff) {
+      calls.push([id, cutoff])
+      versions = versions.filter(item => item.version >= cutoff)
+      return { deleted_count: 1 }
+    },
+  })
+  await new Promise(setImmediate)
+  state.openConfirmation('delete', {}, state.current.value)
+  assert.equal(state.confirmation.value, null)
+  state.openConfirmation('delete', {}, versions[3])
+  assert.deepEqual(calls, [])
+  await state.confirmAction()
+  assert.deepEqual(calls, [['cam-a', 3]])
+  state.openConfirmation('cleanup', {})
+  assert.equal(state.keepCount.value, 3)
+  assert.deepEqual(Array.from(state.cleanupItems.value, item => item.version), [1])
+  await state.confirmAction()
+  assert.deepEqual(calls, [['cam-a', 3], ['cam-a', 7]])
+  assert.deepEqual(Array.from(state.items.value, item => item.version), [12, 10, 7])
 })

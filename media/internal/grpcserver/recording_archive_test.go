@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -172,6 +174,53 @@ func TestRecordingSignURLUsesLocalPendingThenDatedArchiveAfterCacheRemoval(t *te
 		t.Fatal(err)
 	}
 	assertArchiveURL("uploaded, local cache removed")
+}
+
+func TestSignMediaURLFallsBackWhenAnS3MirrorIsMissing(t *testing.T) {
+	s, rec, _, _, _, recordingPath := newSigningArchiveFixture(t)
+	root := filepath.Dir(filepath.Dir(filepath.Dir(recordingPath)))
+	const snapshot = "images/events/cam1/event.jpg"
+	const clip = "videos/clips/cam1/event.mp4"
+	for _, key := range []string{snapshot, clip} {
+		filename := filepath.Join(root, filepath.FromSlash(key))
+		if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filename, []byte("local media"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected S3 request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.URL.Path == "/bucket/"+snapshot {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", "11")
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+	}))
+	defer objectServer.Close()
+	objectStore, err := storage.NewS3(storage.S3Config{
+		Endpoint: objectServer.URL, Bucket: "bucket", AccessKey: "test-key", SecretKey: "test-secret", Region: "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetStorage(objectStore)
+	snapshotAck, err := s.SignMediaURL(context.Background(), &mediav1.SignMediaURLRequest{Path: snapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotURL, err := url.Parse(snapshotAck.GetUrl())
+	if err != nil || snapshotURL.Path != "/files/"+snapshot || !s.sig.VerifyPath(snapshot, snapshotURL.Query().Get("expires"), snapshotURL.Query().Get("sig")) {
+		t.Fatalf("snapshot should use a valid local signed URL: %v, %v", snapshotAck, err)
+	}
+	clipAck, err := s.SignMediaURL(context.Background(), &mediav1.SignMediaURLRequest{Path: clip})
+	if err != nil || !strings.Contains(clipAck.GetUrl(), "X-Amz-Signature") {
+		t.Fatalf("an existing S3 mirror should keep its S3 URL: %v, %v", clipAck, err)
+	}
 }
 
 func TestRecordingSignURLRejectsChangedStorageAndCorruptArchiveLedger(t *testing.T) {

@@ -14,7 +14,9 @@ globalThis.Document ||= class Document {}
 globalThis.ShadowRoot ||= class ShadowRoot {}
 
 function element(type, text = '') {
-  return vue.markRaw({ kind: type, type, tagName: type.toUpperCase(), text, props: {}, children: [], parent: null, listeners: new Map(),
+  return vue.markRaw({ kind: type, type, tagName: type.toUpperCase(), text, props: {}, style: {}, children: [], parent: null, listeners: new Map(),
+    querySelector() { return null },
+    scrollIntoView() {},
     getRootNode() { return this.parent?.getRootNode() || this },
     addEventListener(name, fn) { const handlers = this.listeners.get(name) || []; handlers.push(fn); this.listeners.set(name, handlers) },
     removeEventListener(name, fn) { this.listeners.set(name, (this.listeners.get(name) || []).filter(handler => handler !== fn)) },
@@ -45,22 +47,24 @@ const all = (node, predicate) => [...(predicate(node) ? [node] : []), ...node.ch
 const button = (tree, label) => all(tree, node => node.kind === 'button' && textOf(node) === label)[0]
 const input = (tree, label) => all(tree, node => node.kind === 'input' && node.props['aria-label'] === label)[0]
 const panel = tree => all(tree, node => node.kind === 'section' && node.props['aria-label'] === '拼接录像并下载')[0]
-const rangeMessage = tree => all(panel(tree), node => node.props.class === 'export-range-message')[0]
-function fill(node, value) { node.value = value; node.dispatchEvent({ type: 'input' }) }
+const form = tree => all(panel(tree), node => node.kind === 'form')[0]
 function click(node) {
   assert.ok(node, 'the rendered button exists')
   assert.equal(Boolean(node.props.disabled), false, 'the rendered button is enabled')
   node.props.onClick({ type: 'click', target: node, currentTarget: node })
 }
-function mount() {
+function mount(apiOverrides = {}) {
   const store = vue.reactive({ activeStreamId: 'A', streams: [{ id: 'A', name: '客厅' }, { id: 'B', name: '玄关' }], events: [] })
-  const requests = { exports: [], playback: [] }
-  const start = new Date('2026-12-04T10:01:00').getTime()
-  const segment = { segment_id: 'saved', stream_id: 'A', start_wall_ms: start + 123, end_wall_ms: start + 20_987, codec: 'h264', media_url: '/saved.mp4' }
+  const requests = { exports: [], playback: [], play: 0 }
+  const start = Math.floor(Date.now() / 1000) * 1000 - 5 * 60_000
+  const segment = (id, from, to) => ({ segment_id: id, stream_id: 'A', start_wall_ms: start + from, end_wall_ms: start + to, codec: 'h264', media_url: `/${id}.mp4` })
+  const recordings = [segment('first', 123, 20_000), segment('second', 20_400, 40_987), segment('isolated', 60_000, 80_000)]
+  const alert = { id: 'event-1', stream_id: 'A', occurred_at: start + 12_000, event_type: '检测告警', rule_name: '人员进入危险区', severity: 'medium' }
   const api = {
-    getSegments: async (...args) => { requests.playback.push(args); return { segments: [segment] } },
-    getEvents: async () => ({ events: [] }),
+    getSegments: async (...args) => { requests.playback.push(args); return { segments: recordings } },
+    getEvents: async () => ({ events: [alert], has_more: false }),
     exportRecordings: async body => { requests.exports.push(body); return { filename: 'joined.mp4', size_bytes: 100, start_wall_ms: body.start_wall_ms, end_wall_ms: body.end_wall_ms, download_url: 'https://example.invalid/joined.mp4', expires_at: Date.now() + 60_000 } },
+    ...apiOverrides,
   }
   const source = readFileSync(new URL('../src/views/PlaybackView.vue', import.meta.url), 'utf8')
   const presetSource = readFileSync(new URL('../src/components/TimeRangePreset.vue', import.meta.url), 'utf8')
@@ -75,12 +79,26 @@ function mount() {
   const code = transformSync(script, { loader: 'ts', format: 'cjs' }).code
   const module = { exports: {} }
   vm.runInNewContext(code, { module, exports: module.exports, console, URL, setTimeout, clearTimeout,
-    window: { setTimeout, clearTimeout, localStorage: { getItem: () => 'false' } }, require(id) {
+    AbortController, window: { setTimeout, clearTimeout, localStorage: { getItem: () => 'false' } }, require(id) {
       if (id === 'vue') return vue
       if (id === 'vue-router') return { useRoute: () => vue.reactive({ query: {}, fullPath: '/playback' }) }
       if (id === '../api/client') return { api }
       if (id === '../stores/butler') return { useButlerStore: () => store }
       if (id === '../components/TimeRangePreset.vue') return presetModule.exports
+      if (id === '../components/PlaybackTimeline.vue') return { default: vue.defineComponent({
+        setup(_, { attrs }) { return () => vue.h('div', { id: 'ruler' }, [
+          vue.h('button', { onClick: () => attrs.onSeek(start + 12_000) }, '测试起点'),
+          vue.h('button', { onClick: () => attrs.onSeek(start + 34_000) }, '测试终点'),
+          vue.h('button', { onClick: () => attrs.onSeek(start + 65_000) }, '测试跨间隔终点'),
+          vue.h('button', { onClick: () => attrs.onSelectEvent(alert) }, '测试告警标记'),
+        ]) },
+      }), __esModule: true }
+      if (id === '../components/MediaPreview.vue') return { default: vue.defineComponent({
+        setup(_, { expose, attrs }) {
+          expose({ pause() {}, play() { requests.play++ } })
+          return () => vue.h('div', { id: 'media', src: attrs.src, startAt: attrs['start-at'], autoStart: attrs['auto-start'] })
+        },
+      }), __esModule: true }
       if (id.endsWith('.vue')) return { default: vue.defineComponent({ setup: () => () => null }), __esModule: true }
       return require(id)
     },
@@ -88,132 +106,145 @@ function mount() {
   const tree = element('root')
   const app = renderer.createApp(module.exports.default)
   app.mount(tree)
-  return { tree, store, requests, dispose: () => app.unmount() }
+  return { tree, requests, start, dispose: () => app.unmount() }
 }
 
-test('recent range presets fill playback and export date fields with local timestamps', async () => {
+test('a playback preset reloads both sources using a second-precision local range', async () => {
   const page = mount()
   try {
     await flush()
-    const playbackRequests = page.requests.playback.length
-    const picker = label => all(page.tree, node => node.kind === 'select' && node.props['aria-label'] === label)[0]
-    const choose = (label, minutes) => {
-      const select = picker(label)
-      assert.ok(select, `${label} is rendered`)
-      assert.ok(select.options.some(option => option.value === String(minutes)), `${minutes} minute preset is available`)
-      select.value = String(minutes)
-      select.props.onChange({ type: 'change', target: select, currentTarget: select })
-      return select
-    }
-    const checkRange = (from, to, minutes) => {
-      const start = new Date(from).getTime(), end = new Date(to).getTime()
-      assert.equal(end - start, minutes * 60_000)
-      assert.ok(Math.abs(Date.now() - end) < 2_000, 'the selected range ends at the current local time')
-      assert.equal(new Date(end).getMilliseconds(), 0)
-    }
-
-    const playbackPicker = choose('回放快捷时间范围', 60)
+    const select = all(page.tree, node => node.kind === 'select' && node.props['aria-label'] === '回放时间')[0]
+    select.value = '60'
+    select.props.onChange({ type: 'change', target: select, currentTarget: select })
     await flush()
-    const playback = page.requests.playback.at(-1)
-    const playbackFrom = input(page.tree, '开始时间').value
-    const playbackTo = input(page.tree, '结束时间').value
-    checkRange(playbackFrom, playbackTo, 60)
-    assert.equal(playback[1], new Date(playbackFrom).getTime())
-    assert.equal(playback[2], new Date(playbackTo).getTime())
-    assert.ok(page.requests.playback.length > playbackRequests, 'choosing a playback preset reloads recordings')
-    assert.equal(playbackPicker.value, '', 'the picker returns to its neutral prompt after selection')
-
-    const exportPicker = choose('拼接快捷时间范围', 15)
-    await flush()
-    checkRange(input(page.tree, '拼接开始时间').value, input(page.tree, '拼接结束时间').value, 15)
-    assert.equal(exportPicker.value, '', 'the export picker returns to its neutral prompt after selection')
-    assert.equal(page.requests.exports.length, 0, 'choosing an export range never starts an export')
+    const [, from, to] = page.requests.playback.at(-1)
+    assert.equal(to - from, 60 * 60_000)
+    assert.ok(Math.abs(Date.now() - to) < 2_000)
+    assert.equal(to % 1000, 0)
+    assert.equal(new Date(input(page.tree, '开始时间').value).getTime(), from)
+    assert.equal(new Date(input(page.tree, '结束时间').value).getTime(), to)
+    assert.equal(select.value, '')
+    assert.equal(page.requests.playback.length, 2)
   } finally { page.dispose() }
 })
 
-test('the rendered playback-range shortcut copies filter inputs without exporting or reloading playback', async () => {
+test('opening the export form suggests available footage and preparing a range does not submit', async () => {
   const page = mount()
   try {
     await flush()
-    const originalRequests = page.requests.playback.length
-    fill(input(page.tree, '开始时间'), '2026-12-04T10:00:00')
-    fill(input(page.tree, '结束时间'), '2026-12-04T10:05:00')
-    fill(input(page.tree, '拼接开始时间'), '2026-12-04T09:00:00')
-    fill(input(page.tree, '拼接结束时间'), '2026-12-04T09:05:00')
+    assert.equal(form(page.tree).style.display, 'none')
+    click(button(page.tree, '拼接录像'))
     await flush()
-    click(button(page.tree, '使用回放筛选时间'))
-    await flush()
-    assert.equal(input(page.tree, '拼接开始时间').value, '2026-12-04T10:00:00')
-    assert.equal(input(page.tree, '拼接结束时间').value, '2026-12-04T10:05:00')
-    assert.match(textOf(rangeMessage(page.tree)), /已填入回放筛选时间.*10:00:00.*10:05:00/)
-    assert.match(textOf(rangeMessage(page.tree)), /点击「拼接并保存到 RustFS」/)
-    assert.equal(page.requests.exports.length, 0)
-    assert.equal(page.requests.playback.length, originalRequests)
+    assert.equal(new Date(input(page.tree, '拼接开始时间').value).getTime(), page.start + 60_000)
+    assert.equal(new Date(input(page.tree, '拼接结束时间').value).getTime(), page.start + 80_000)
+    assert.match(textOf(form(page.tree)), /时长 20 秒/)
+    assert.deepEqual(page.requests.exports, [])
   } finally { page.dispose() }
 })
 
-
-test('clicking the already-selected playback range shows a live confirmation while initialization stays quiet', async () => {
+test('choosing two timeline points joins adjacent segments and offers the resulting download', async () => {
   const page = mount()
   try {
     await flush()
-    assert.equal(rangeMessage(page.tree), undefined, 'automatic initialization must not look like a user action')
-    const initial = [input(page.tree, '拼接开始时间').value, input(page.tree, '拼接结束时间').value]
-    for (let clickCount = 0; clickCount < 2; clickCount++) {
-      click(button(page.tree, '使用回放筛选时间'))
-      await flush()
-      const message = rangeMessage(page.tree)
-      assert.ok(message, 'a same-value click must produce visible feedback')
-      assert.equal(message.props.role, 'status')
-      assert.equal(message.props['aria-live'], 'polite')
-      assert.match(textOf(message), /当前拼接时间已与回放筛选一致/)
-      assert.match(textOf(message), /点击「拼接并保存到 RustFS」开始拼接/)
-      assert.deepEqual([input(page.tree, '拼接开始时间').value, input(page.tree, '拼接结束时间').value], initial)
-    }
-    assert.equal(page.requests.exports.length, 0, 'a fill shortcut never starts an export')
-    assert.equal(page.requests.playback.length, 1, 'a fill shortcut does not query recordings again')
+    click(button(page.tree, '拼接录像'))
+    await flush()
+    click(button(page.tree, '在时间轴选取'))
+    await flush()
+    assert.ok(button(page.tree, '生成 MP4').props.disabled)
+    assert.match(textOf(form(page.tree)), /点击起点/)
+    click(button(page.tree, '测试终点'))
+    await flush()
+    assert.match(textOf(form(page.tree)), /点击终点/)
+    click(button(page.tree, '测试起点'))
+    await flush()
+    assert.match(textOf(form(page.tree)), /时长 22 秒/)
+    assert.deepEqual(page.requests.exports, [])
+    await form(page.tree).props.onSubmit({ preventDefault() {} })
+    await flush()
+    assert.deepEqual(JSON.parse(JSON.stringify(page.requests.exports)), [{ stream_id: 'A', start_wall_ms: page.start + 12_000, end_wall_ms: page.start + 34_000 }])
+    const download = all(page.tree, node => node.kind === 'a' && textOf(node) === '下载 MP4')[0]
+    assert.equal(download.props.href, 'https://example.invalid/joined.mp4')
+    assert.equal(page.requests.playback.length, 1)
   } finally { page.dispose() }
 })
 
-test('changing native input or camera controls clears stale range confirmations', async () => {
+test('an export across a known recording gap shows the problem before submitting', async () => {
   const page = mount()
   try {
     await flush()
-    for (const label of ['拼接开始时间', '拼接结束时间', '开始时间', '结束时间']) {
-      click(button(page.tree, '使用回放筛选时间'))
-      await flush()
-      assert.ok(rangeMessage(page.tree))
-      const field = input(page.tree, label)
-      const previous = new Date(field.value).getTime()
-      const next = new Date(previous - 1000)
-      const pad = value => String(value).padStart(2, '0')
-      fill(field, `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}:${pad(next.getSeconds())}`)
-      await flush()
-      assert.equal(rangeMessage(page.tree), undefined, `${label} must invalidate the old confirmation`)
-    }
-    click(button(page.tree, '使用回放筛选时间'))
+    click(button(page.tree, '拼接录像'))
+    await flush()
+    click(button(page.tree, '在时间轴选取'))
+    click(button(page.tree, '测试起点'))
+    click(button(page.tree, '测试跨间隔终点'))
+    await flush()
+    assert.match(textOf(form(page.tree)), /缺少连续录像/)
+    assert.ok(button(page.tree, '生成 MP4').props.disabled)
+    await form(page.tree).props.onSubmit({ preventDefault() {} })
+    assert.deepEqual(page.requests.exports, [])
+  } finally { page.dispose() }
+})
+
+test('the camera control stays disabled until an in-flight export settles', async () => {
+  let finishExport
+  let submitted
+  const pending = new Promise(resolve => { finishExport = resolve })
+  const page = mount({ exportRecordings: body => { submitted = body; return pending } })
+  try {
+    await flush()
+    click(button(page.tree, '拼接录像'))
+    await flush()
+    const request = form(page.tree).props.onSubmit({ preventDefault() {} })
     await flush()
     const camera = all(page.tree, node => node.kind === 'select' && node.props['aria-label'] === '摄像头')[0]
-    camera.options.forEach(option => { option.selected = option.value === 'B' })
-    camera.dispatchEvent({ type: 'change' })
+    assert.equal(camera.props.disabled, true)
+    assert.equal(submitted.stream_id, 'A')
+    finishExport({ filename: 'joined.mp4', size_bytes: 100, download_url: 'https://example.invalid/joined.mp4', expires_at: Date.now() + 60_000 })
+    await request
     await flush()
-    assert.equal(rangeMessage(page.tree), undefined)
-    assert.match(textOf(panel(page.tree)), /摄像头：玄关/)
-    assert.equal(page.requests.exports.length, 0)
+    assert.equal(camera.props.disabled, false)
   } finally { page.dispose() }
 })
 
-test('the rendered current-segment shortcut fills covered times and reports what to do next', async () => {
+test('both the alert list and ruler start the recording at the event with autoplay turned off', async () => {
   const page = mount()
   try {
     await flush()
-    click(button(page.tree, '使用当前录像段'))
+    const row = all(page.tree, node => node.props.class === 'alert-row')[0]
+    click(row)
     await flush()
-    assert.equal(input(page.tree, '拼接开始时间').value, '2026-12-04T10:01:01')
-    assert.equal(input(page.tree, '拼接结束时间').value, '2026-12-04T10:01:20')
-    assert.match(textOf(rangeMessage(page.tree)), /已填入当前录像段时间.*10:01:01.*10:01:20/)
-    assert.match(textOf(rangeMessage(page.tree)), /点击「拼接并保存到 RustFS」/)
-    assert.equal(page.requests.exports.length, 0)
+    assert.equal(row.props['aria-pressed'], true)
+    const media = all(page.tree, node => node.props.id === 'media')[0]
+    assert.equal(media.props.src, '/first.mp4')
+    assert.equal(media.props.startAt, 11.877)
+    assert.equal(media.props.autoStart, false)
+    assert.equal(page.requests.play, 1)
+    click(button(page.tree, '测试告警标记'))
+    await flush()
+    assert.equal(page.requests.play, 2)
+  } finally { page.dispose() }
+})
+
+test('loading older alerts extends the matching time range without reloading the recording', async () => {
+  const pages = []
+  const page = mount({
+    getEvents: async params => {
+      pages.push(params)
+      return { has_more: params.page === '1', events: [
+        { id: params.page, stream_id: 'A', occurred_at: Date.now() - Number(params.page) * 60_000, event_type: '告警', severity: 'low' },
+      ] }
+    },
+  })
+  try {
+    await flush()
+    click(button(page.tree, '加载更早告警'))
+    await flush()
+    assert.deepEqual(pages.map(params => params.page), ['1', '2'])
+    assert.equal(pages[0].stream_id, 'A')
+    assert.equal(pages[1].from, pages[0].from)
+    assert.equal(pages[1].to, pages[0].to)
+    assert.equal(all(page.tree, node => node.props.class === 'alert-row').length, 2)
     assert.equal(page.requests.playback.length, 1)
+    assert.equal(button(page.tree, '加载更早告警'), undefined)
   } finally { page.dispose() }
 })

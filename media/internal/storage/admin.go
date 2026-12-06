@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -59,12 +60,24 @@ type ObjectPage struct {
 
 type Overview struct {
 	StorageInfo
-	ObjectsCount    int   `json:"objects_count"`
-	SizeBytes       int64 `json:"size_bytes"`
-	ProtectedCount  int   `json:"protected_count"`
-	ReferencedCount int   `json:"referenced_count"`
-	ScannedCount    int   `json:"scanned_count"`
-	Partial         bool  `json:"partial"`
+	ObjectsCount    int                  `json:"objects_count"`
+	SizeBytes       int64                `json:"size_bytes"`
+	ProtectedCount  int                  `json:"protected_count"`
+	ReferencedCount int                  `json:"referenced_count"`
+	ScannedCount    int                  `json:"scanned_count"`
+	Partial         bool                 `json:"partial"`
+	ScanLimited     bool                 `json:"scan_limited"`
+	UnverifiedCount int                  `json:"unverified_count"`
+	Kinds           []ObjectKindOverview `json:"kinds"`
+}
+
+type ObjectKindOverview struct {
+	Kind            string `json:"kind"`
+	ObjectsCount    int    `json:"objects_count"`
+	SizeBytes       int64  `json:"size_bytes"`
+	ProtectedCount  int    `json:"protected_count"`
+	ReferencedCount int    `json:"referenced_count"`
+	NewestAt        int64  `json:"newest_at"`
 }
 
 type CleanupPreview struct {
@@ -197,19 +210,44 @@ func (a *Admin) Overview(ctx context.Context) (Overview, error) {
 	if err != nil {
 		return Overview{}, ErrAdminUnavailable
 	}
-	result := Overview{StorageInfo: info, ScannedCount: len(objects), Partial: partial || next != ""}
+	limited := partial || next != ""
+	result := Overview{StorageInfo: info, ScannedCount: len(objects), Partial: limited, ScanLimited: limited}
+	kinds := make(map[string]*ObjectKindOverview)
 	for _, object := range objects {
 		object, unavailable := a.decorate(ctx, object)
-		result.Partial = result.Partial || unavailable
+		if unavailable {
+			result.Partial = true
+			result.UnverifiedCount++
+		}
+		kind := kinds[object.Kind]
+		if kind == nil {
+			kind = &ObjectKindOverview{Kind: object.Kind}
+			kinds[object.Kind] = kind
+		}
 		result.ObjectsCount++
 		result.SizeBytes += object.SizeBytes
+		kind.ObjectsCount++
+		kind.SizeBytes += object.SizeBytes
+		kind.NewestAt = max(kind.NewestAt, object.LastModified)
 		if object.Protected {
 			result.ProtectedCount++
+			kind.ProtectedCount++
 		}
 		if object.Referenced {
 			result.ReferencedCount++
+			kind.ReferencedCount++
 		}
 	}
+	result.Kinds = make([]ObjectKindOverview, 0, len(kinds))
+	for _, kind := range kinds {
+		result.Kinds = append(result.Kinds, *kind)
+	}
+	sort.Slice(result.Kinds, func(i, j int) bool {
+		if result.Kinds[i].SizeBytes == result.Kinds[j].SizeBytes {
+			return result.Kinds[i].Kind < result.Kinds[j].Kind
+		}
+		return result.Kinds[i].SizeBytes > result.Kinds[j].SizeBytes
+	})
 	return result, nil
 }
 

@@ -13,8 +13,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.media
     restart: unless-stopped
+    stop_grace_period: 20s
     env_file:
-      - ../.env
+      - ${BUTLER_ENV_FILE:-../.env}
     environment:
       MEDIA_HTTP_ADDR: 0.0.0.0:8091
       MEDIA_GRPC_ADDR: 0.0.0.0:9091
@@ -41,7 +42,7 @@ services:
       - "${BUTLER_BIND_HOST:-127.0.0.1}:8555:8555/tcp"
       - "${BUTLER_BIND_HOST:-127.0.0.1}:8555:8555/udp"
     volumes:
-      - butler_data:/data
+      - ${BUTLER_MEDIA_VOLUME:-butler_data}:/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8091/healthz"]
       interval: 10s
@@ -54,7 +55,7 @@ services:
       dockerfile: deploy/Dockerfile.analyzer
     restart: unless-stopped
     env_file:
-      - ../.env
+      - ${BUTLER_ENV_FILE:-../.env}
     environment:
       ANALYZER_HTTP_ADDR: 0.0.0.0:8092
       ANALYZER_GRPC_ADDR: 0.0.0.0:9092
@@ -66,7 +67,7 @@ services:
       redis:
         condition: service_healthy
     volumes:
-      - ../models:/models
+      - ${BUTLER_MODELS_DIR:-../models}:/models
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8092/healthz')"]
       interval: 10s
@@ -79,7 +80,7 @@ services:
       dockerfile: deploy/Dockerfile.bff
     restart: unless-stopped
     env_file:
-      - ../.env
+      - ${BUTLER_ENV_FILE:-../.env}
     environment:
       BFF_HTTP_ADDR: 0.0.0.0:8080
       BFF_DB_DRIVER: ${BFF_DB_DRIVER:-sqlite}
@@ -104,10 +105,11 @@ services:
         condition: service_healthy
       media:
         condition: service_healthy
+        restart: true
       analyzer:
         condition: service_healthy
     volumes:
-      - butler_data:/data
+      - ${BUTLER_MEDIA_VOLUME:-butler_data}:/data
     ports:
       - "${BUTLER_BIND_HOST:-127.0.0.1}:8080:8080"
     healthcheck:
@@ -124,8 +126,9 @@ services:
     depends_on:
       bff:
         condition: service_healthy
+        restart: true
     ports:
-      - "${BUTLER_BIND_HOST:-127.0.0.1}:80:80"
+      - "${BUTLER_BIND_HOST:-127.0.0.1}:${BUTLER_WEB_PORT:-80}:80"
 
 volumes:
   butler_data:

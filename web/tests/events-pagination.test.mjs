@@ -52,22 +52,32 @@ function mount(overrides = {}, initialStore = {}) {
   })
   const scope = vue.effectScope()
   const state = scope.run(() => module.exports.default.setup({}, { expose() {} }))
-  return { state, store, calls, mounted, timers, dispose() { unmounted.forEach(fn => fn()); scope.stop() } }
+  return {
+    state, store, calls, mounted, timers,
+    async flushTimers() {
+      for (const [id, run] of [...timers]) {
+        timers.delete(id)
+        run()
+      }
+      await new Promise(setImmediate)
+    },
+    dispose() { unmounted.forEach(fn => fn()); scope.stop() },
+  }
 }
 
 test('event timeline loads bounded pages and gets full-filter statistics only once while paging', async () => {
   const view = mount()
   await view.mounted[0]()
-  assert.deepEqual(view.calls.pages[0].params, { page: '1', page_size: '20' })
+  assert.deepEqual(view.calls.pages[0].params, { page: '1', page_size: '10' })
   assert.deepEqual(view.calls.stats[0].params, {})
   assert.equal(view.state.stats.value.total, 41)
-  assert.equal(view.state.totalPages.value, 3)
+  assert.equal(view.state.totalPages.value, 5)
   await view.state.changePage(2)
   assert.equal(view.state.page.value, 2)
   assert.deepEqual(plain(view.state.events.value).map(ev => ev.id), ['page-2'])
   assert.equal(view.calls.stats.length, 1)
-  await view.state.changePage(3)
-  await view.state.changePage(4)
+  await view.state.changePage(5)
+  await view.state.changePage(6)
   assert.equal(view.calls.pages.length, 3, 'no request past the last page')
   await view.state.changePage(2)
   assert.equal(view.state.page.value, 2)
@@ -84,7 +94,7 @@ test('filters reset to page one, include the whole time range in statistics, and
   view.state.typeFilter.value = 'fire'
   await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-02T11:00' })
   const filters = { stream_id: 'cam2', type: 'fire', from: String(new Date('2026-12-01T10:00').getTime()), to: String(new Date('2026-12-02T11:00').getTime()) }
-  assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '20' })
+  assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '10' })
   assert.deepEqual(view.calls.stats.at(-1).params, filters)
   assert.equal(view.state.page.value, 1)
   view.state.pageSize.value = 50
@@ -92,6 +102,66 @@ test('filters reset to page one, include the whole time range in statistics, and
   assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '50' })
   assert.equal(view.calls.stats.length, 2)
   assert.equal(view.state.totalPages.value, 1)
+  view.dispose()
+})
+
+test('custom time edits apply together and an invalid draft keeps the current event results', async () => {
+  const view = mount()
+  await view.state.reload()
+  await view.state.changePage(2)
+  view.state.toggleCustomRange()
+  view.state.draftFromTime.value = '2026-12-04T10:00:14'
+  view.state.draftToTime.value = '2026-12-04T09:00:37'
+  await view.state.submitCustomRange()
+  assert.match(view.state.rangeError.value, /开始时间不能晚于结束时间/)
+  assert.equal(view.state.showCustomRange.value, true)
+  assert.equal(view.state.page.value, 2)
+  assert.equal(view.calls.pages.length, 2)
+
+  view.state.draftToTime.value = '2026-12-04T11:00:37'
+  await view.state.submitCustomRange()
+  const range = {
+    from: String(new Date('2026-12-04T10:00:14').getTime()),
+    to: String(new Date('2026-12-04T11:00:37').getTime()),
+  }
+  assert.deepEqual(view.calls.pages.at(-1).params, { ...range, page: '1', page_size: '10' })
+  assert.deepEqual(view.calls.stats.at(-1).params, range)
+  assert.equal(view.state.showCustomRange.value, false)
+  view.state.toggleCustomRange()
+  assert.equal(view.state.draftToTime.value, '2026-12-04T11:00:37')
+  await view.state.applyTimeRange({ from: '', to: '' })
+  assert.deepEqual(view.calls.stats.at(-1).params, {})
+  view.dispose()
+})
+
+test('high-risk filtering keeps the other filters and ignores medium-risk live arrivals', async () => {
+  const view = mount()
+  view.state.streamFilter.value = 'cam2'
+  view.state.typeFilter.value = 'fire'
+  const from = '2026-12-06T12:00:00'
+  const occurred = new Date('2026-12-06T12:01:00').getTime()
+  await view.state.applyTimeRange({ from, to: '' })
+  await view.state.changePage(2)
+  await view.state.toggleHighRisk()
+  const filters = { stream_id: 'cam2', type: 'fire', from: String(new Date(from).getTime()) }
+  assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, severity: 'high', page: '1', page_size: '10' })
+  assert.deepEqual(view.calls.stats.at(-1).params, { ...filters, severity: 'high' })
+
+  view.store.events = [event('medium', { stream_id: 'cam2', event_type: 'fire', severity: 'medium', occurred_at: occurred })]
+  await vue.nextTick()
+  assert.equal(view.state.hasUpdates.value, false)
+  assert.equal(view.timers.size, 0)
+  view.store.events = [event('high', { stream_id: 'cam2', event_type: 'fire', occurred_at: occurred }), ...view.store.events]
+  await vue.nextTick()
+  assert.equal(view.state.hasUpdates.value, true)
+  await view.flushTimers()
+  assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, severity: 'high', page: '1', page_size: '10' })
+  assert.deepEqual(view.calls.stats.at(-1).params, { ...filters, severity: 'high' })
+  assert.equal(view.state.hasUpdates.value, false)
+
+  await view.state.toggleHighRisk()
+  assert.equal(view.state.highRiskOnly.value, false)
+  assert.deepEqual(view.calls.stats.at(-1).params, filters)
   view.dispose()
 })
 
@@ -141,25 +211,15 @@ test('invalid ranges send no requests and statistics errors do not hide a succes
   view.dispose()
 })
 
-test('acknowledging preserves the current page and clear resets the list and all counts', async () => {
-  let cleared = false
-  const view = mount({
-    clearEvents: async () => { cleared = true },
-    getEventStats: async () => counts(cleared ? { total: 0, pending: 0, acked: 0, false_positive: 0, high: 0 } : {}),
-    getEvents: async params => ({ events: cleared ? [] : [event(`page-${params.page}`)], has_more: !cleared }),
-  })
+test('acknowledging preserves the current page and refreshes full-filter counts', async () => {
+  const view = mount()
   await view.state.reload()
   await view.state.changePage(2)
   await view.state.mark('page-2', 'acked')
   assert.deepEqual(view.calls.marks, [{ id: 'page-2', status: 'acked' }])
   assert.equal(view.state.page.value, 2)
   assert.equal(view.calls.stats.length, 2)
-  await view.state.doClear()
-  assert.equal(view.state.page.value, 1)
-  assert.deepEqual(plain(view.state.events.value), [])
-  assert.equal(view.state.stats.value.total, 0)
-  assert.equal(view.state.totalPages.value, 1)
-  assert.equal(view.state.hasMore.value, false)
+  assert.equal(view.calls.clears, 0)
   view.dispose()
 })
 
@@ -173,6 +233,7 @@ test('SSE updates matching visible clips while history pages stay fixed and old 
   assert.equal(view.state.events.value.length, 1)
   assert.equal(view.state.events.value[0].status, 'acked', 'an unchanged stale cache record cannot overwrite fresh API status')
   assert.equal(view.state.hasUpdates.value, true)
+  assert.equal(view.timers.size, 0)
   view.state.hasUpdates.value = false
   view.store.events = view.store.events.map(ev => ev.id === 'visible' ? { id: ev.id, clip_status: 'ready', clip_url: '/ready.mp4' } : ev)
   await vue.nextTick()
@@ -182,6 +243,60 @@ test('SSE updates matching visible clips while history pages stay fixed and old 
   assert.equal(view.state.page.value, 2)
   assert.equal(view.state.hasUpdates.value, false)
   view.dispose()
+})
+
+test('SSE batches new events on page one and refreshes rows and totals without clearing the current view', async () => {
+  const refresh = deferred(), refreshStats = deferred()
+  const old = event('old'), first = event('new-first'), second = event('new-second', { clip_status: 'ready' })
+  let refreshing = false
+  const view = mount({
+    getEvents: async () => refreshing ? refresh.promise : { events: [old], has_more: false },
+    getEventStats: async () => refreshing ? refreshStats.promise : counts({ total: 1 }),
+  })
+  await view.mounted[0]()
+  refreshing = true
+  view.store.events = [first]
+  await vue.nextTick()
+  view.store.events = [second, first]
+  await vue.nextTick()
+  assert.equal(view.timers.size, 1)
+  await view.flushTimers()
+  assert.equal(view.calls.pages.length, 2)
+  assert.equal(view.calls.stats.length, 2)
+  assert.equal(view.state.events.value[0].id, 'old')
+  assert.equal(view.state.stats.value.total, 1)
+
+  refresh.resolve({ events: [second, first, old], has_more: false })
+  refreshStats.resolve(counts({ total: 3 }))
+  await new Promise(setImmediate)
+  assert.deepEqual(plain(view.state.events.value).map(ev => ev.id), ['new-second', 'new-first', 'old'])
+  assert.equal(view.state.stats.value.total, 3)
+  assert.equal(view.timers.size, 0)
+  view.dispose()
+})
+
+test('new events received during a list request schedule a follow-up refresh', async () => {
+  const pending = deferred()
+  const incoming = event('incoming')
+  let requestCount = 0
+  const view = mount({ getEvents: async () => ++requestCount === 1 ? pending.promise : { events: [incoming] } })
+  const request = view.state.reload()
+  view.store.events = [incoming]
+  await vue.nextTick()
+  assert.equal(view.timers.size, 0)
+  pending.resolve({ events: [] })
+  await request
+  await vue.nextTick()
+  assert.equal(view.timers.size, 1)
+  await view.flushTimers()
+  assert.equal(view.state.events.value[0].id, 'incoming')
+
+  view.store.events = [event('after'), incoming]
+  await vue.nextTick()
+  assert.equal(view.timers.size, 1)
+  view.dispose()
+  assert.equal(view.timers.size, 0)
+  assert.equal(view.calls.pages.length, 2)
 })
 
 test('a clip becoming ready during a page request survives an older HTTP response', async () => {
@@ -202,7 +317,7 @@ test('deleting enough events while refreshing a later page clamps to the remaini
   const view = mount({ getEventStats: async () => counts({ total }) })
   await view.state.reload()
   await view.state.changePage(3)
-  total = 21
+  total = 11
   await view.state.mark('page-3', 'false_positive')
   assert.equal(view.state.page.value, 2)
   assert.equal(view.calls.pages.at(-1).params.page, '2')
@@ -211,7 +326,10 @@ test('deleting enough events while refreshing a later page clamps to the remaini
 })
 
 test('fresh page has_more allows advancing past cached statistics after new events arrive', async () => {
-  const view = mount({ getEventStats: async () => counts({ total: 40 }) })
+  const view = mount({
+    getEventStats: async () => counts({ total: 20 }),
+    getEvents: async ({ page }) => ({ events: [event(`page-${page}`)], has_more: Number(page) < 3 }),
+  })
   await view.state.reload()
   assert.equal(view.state.totalPages.value, 2)
   await view.state.changePage(2)
@@ -288,28 +406,14 @@ test('failed actions keep a successfully loaded timeline and separate action err
   view.dispose()
 })
 
-test('clear invalidates pending page/detail requests, clears shared events and releases confirmation timers', async () => {
-  const oldPage = deferred(), detail = deferred()
-  let cleared = false
-  const view = mount({
-    getEvents: () => cleared ? Promise.resolve({ events: [], has_more: false }) : oldPage.promise,
-    getEventDetail: () => detail.promise,
-    clearEvents: async () => { cleared = true },
-  }, { events: [event('ghost')], toasts: [event('ghost')] })
-  const load = view.state.reload()
-  const inspect = view.state.inspectEvent(event('ghost'))
-  await view.state.doClear()
-  oldPage.resolve({ events: [event('ghost')], has_more: true })
-  detail.resolve(event('ghost'))
-  await Promise.all([load, inspect])
-  assert.deepEqual(plain(view.state.events.value), [])
-  assert.deepEqual(plain(view.store.events), [])
-  assert.deepEqual(plain(view.store.toasts), [])
-  assert.equal(view.state.detailEv.value, null)
-  view.state.onClearClick()
-  assert.ok(view.timers.size)
+test('event timeline routes historical cleanup through the protected cleanup center', () => {
+  const source = readFileSync(new URL('../src/views/EventsView.vue', import.meta.url), 'utf8')
+  assert.match(source, /<RouterLink class="btn" to="\/cleanup">历史数据清理<\/RouterLink>/)
+  assert.doesNotMatch(source, /clearEvents|清空全部事件|doClear|onClearClick/)
+  const view = mount()
+  assert.equal(view.calls.clears, 0)
+  assert.equal(view.state.doClear, undefined)
   view.dispose()
-  assert.equal(view.timers.size, 0)
 })
 
 test('SSE reconnection refreshes the current history page and statistics after a missed replay window', async () => {
@@ -318,14 +422,14 @@ test('SSE reconnection refreshes the current history page and statistics after a
   await view.state.changePage(2)
   view.store.sseConnected = true
   await vue.nextTick()
-  await new Promise(setImmediate)
+  await view.flushTimers()
   assert.equal(view.calls.pages.at(-1).params.page, '2')
   assert.equal(view.calls.stats.length, 2)
   view.store.sseConnected = false
   await vue.nextTick()
   view.store.sseConnected = true
   await vue.nextTick()
-  await new Promise(setImmediate)
+  await view.flushTimers()
   assert.equal(view.calls.stats.length, 3)
   view.dispose()
 })

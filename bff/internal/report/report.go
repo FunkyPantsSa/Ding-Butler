@@ -18,8 +18,20 @@ type DailyReport struct {
 	HourlyActive    [24]int        `json:"hourly_active"`
 	Heatmap         [8][12]int     `json:"heatmap"`
 	RoutineInsights []string       `json:"routine_insights"`
+	RecentEvents    []RecentEvent  `json:"recent_events"`
 	Markdown        string         `json:"markdown"`
 	GeneratedAtMS   int64          `json:"generated_at_ms"`
+}
+
+type RecentEvent struct {
+	ID          string `json:"id"`
+	StreamID    string `json:"stream_id"`
+	OccurredAt  int64  `json:"occurred_at"`
+	EventType   string `json:"event_type"`
+	RuleName    string `json:"rule_name,omitempty"`
+	Severity    string `json:"severity"`
+	Summary     string `json:"summary"`
+	SnapshotURL string `json:"snapshot_url,omitempty"`
 }
 
 type Generator struct {
@@ -70,6 +82,7 @@ func (g *Generator) Generate(ctx context.Context, dateStr string) (*DailyReport,
 		Date:            dateStr,
 		ByType:          make(map[string]int),
 		RoutineInsights: []string{},
+		RecentEvents:    make([]RecentEvent, 0, len(events)),
 		GeneratedAtMS:   time.Now().UnixMilli(),
 	}
 	counts, err := g.st.DB().QueryContext(ctx,
@@ -190,11 +203,12 @@ func (g *Generator) Generate(ctx context.Context, dateStr string) (*DailyReport,
 			md.WriteString(fmt.Sprintf("- `%s`: %d 次\n", k, v))
 		}
 		md.WriteString("\n## 最近事件\n")
-		limit := len(events)
-		if limit > 10 {
-			limit = 10
-		}
-		for _, ev := range events[:limit] {
+		for _, ev := range events {
+			rep.RecentEvents = append(rep.RecentEvents, RecentEvent{
+				ID: ev.ID, StreamID: ev.StreamID, OccurredAt: ev.OccurredAt,
+				EventType: ev.EventType, RuleName: ev.RuleName, Severity: ev.Severity,
+				Summary: ev.Summary, SnapshotURL: ev.SnapshotURL,
+			})
 			ts := time.UnixMilli(ev.OccurredAt).In(time.Local).Format("15:04:05")
 			md.WriteString(fmt.Sprintf("- [%s] **%s** (%s): %s\n", ts, ev.EventType, ev.Severity, ev.Summary))
 		}
