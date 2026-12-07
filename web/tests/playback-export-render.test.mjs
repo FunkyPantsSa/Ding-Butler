@@ -53,8 +53,8 @@ function click(node) {
   assert.equal(Boolean(node.props.disabled), false, 'the rendered button is enabled')
   node.props.onClick({ type: 'click', target: node, currentTarget: node })
 }
-function mount(apiOverrides = {}) {
-  const store = vue.reactive({ activeStreamId: 'A', streams: [{ id: 'A', name: '客厅' }, { id: 'B', name: '玄关' }], events: [] })
+function mount(apiOverrides = {}, streams = [{ id: 'A', name: '客厅' }, { id: 'B', name: '玄关' }]) {
+  const store = vue.reactive({ activeStreamId: 'A', streams, events: [] })
   const requests = { exports: [], playback: [], play: 0 }
   const start = Math.floor(Date.now() / 1000) * 1000 - 5 * 60_000
   const segment = (id, from, to) => ({ segment_id: id, stream_id: 'A', start_wall_ms: start + from, end_wall_ms: start + to, codec: 'h264', media_url: `/${id}.mp4` })
@@ -67,14 +67,17 @@ function mount(apiOverrides = {}) {
     ...apiOverrides,
   }
   const source = readFileSync(new URL('../src/views/PlaybackView.vue', import.meta.url), 'utf8')
-  const presetSource = readFileSync(new URL('../src/components/TimeRangePreset.vue', import.meta.url), 'utf8')
-  const presetScript = compileScript(parse(presetSource).descriptor, { id: 'time-range-preset', inlineTemplate: true, templateOptions: { compilerOptions: { hoistStatic: false } } }).content
-  const presetCode = transformSync(presetScript, { loader: 'ts', format: 'cjs' }).code
-  const presetModule = { exports: {} }
-  vm.runInNewContext(presetCode, { module: presetModule, exports: presetModule.exports, console, require(id) {
-    if (id === 'vue') return vue
-    return require(id)
-  } })
+  function loadControl(name) {
+    const source = readFileSync(new URL(`../src/components/${name}.vue`, import.meta.url), 'utf8')
+    const script = compileScript(parse(source).descriptor, { id: name, inlineTemplate: true, templateOptions: { compilerOptions: { hoistStatic: false } } }).content
+    const code = transformSync(script, { loader: 'ts', format: 'cjs' }).code
+    const module = { exports: {} }
+    vm.runInNewContext(code, { module, exports: module.exports, console, require(id) {
+      if (id === 'vue') return vue
+      return require(id)
+    } })
+    return module.exports
+  }
   const script = compileScript(parse(source).descriptor, { id: 'playback-export-render', inlineTemplate: true, templateOptions: { compilerOptions: { hoistStatic: false } } }).content
   const code = transformSync(script, { loader: 'ts', format: 'cjs' }).code
   const module = { exports: {} }
@@ -84,7 +87,8 @@ function mount(apiOverrides = {}) {
       if (id === 'vue-router') return { useRoute: () => vue.reactive({ query: {}, fullPath: '/playback' }) }
       if (id === '../api/client') return { api }
       if (id === '../stores/butler') return { useButlerStore: () => store }
-      if (id === '../components/TimeRangePreset.vue') return presetModule.exports
+      if (id === '../components/TimeRangePreset.vue') return loadControl('TimeRangePreset')
+      if (id === '../components/CameraPicker.vue') return loadControl('CameraPicker')
       if (id === '../components/PlaybackTimeline.vue') return { default: vue.defineComponent({
         setup(_, { attrs }) { return () => vue.h('div', { id: 'ruler' }, [
           vue.h('button', { onClick: () => attrs.onSeek(start + 12_000) }, '测试起点'),

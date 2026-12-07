@@ -23,11 +23,8 @@
         </div>
       </div>
 
-      <div v-if="store.streams.length" class="camera-picker" role="group" aria-label="切换摄像头">
-        <button v-for="stream in store.streams" :key="stream.id" type="button" :class="['camera-choice', { selected: stream.id === store.activeStreamId }]" :aria-pressed="stream.id === store.activeStreamId" @click="selectStream(stream.id)">
-          <span>{{ stream.name }}</span><small>{{ stream.id }}</small>
-        </button>
-      </div>
+      <CameraPicker v-if="store.streams.length" class="live-camera-picker" :cameras="store.streams"
+        :selected-id="store.activeStreamId" label="切换摄像头" @select="selectStream" />
 
       <div v-if="active?.calibration_stale" class="stale-banner">
         ⚠️ 检测到云台已转动，当前标定区域可能偏移，请前往 <RouterLink to="/calibration" style="text-decoration:underline">区域标定</RouterLink> 重新确认！
@@ -290,6 +287,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, type AnalyzerRuntimeStatus, type AnalyzerSessionStatus, type StreamPreset } from '../api/client'
+import CameraPicker from '../components/CameraPicker.vue'
 import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
@@ -1240,11 +1238,7 @@ onUnmounted(() => {
   background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; width: 100%; min-width: 0; max-width: 100%;
 }
 .header-row .select { width: auto; max-width: min(240px, 100%); }
-.camera-picker { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 12px; }
-.camera-choice { display: grid; gap: 2px; flex: 0 0 auto; padding: 8px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); cursor: pointer; text-align: left; }
-.camera-choice small { color: var(--muted); font-size: 11px; }
-.camera-choice.selected { border-color: var(--accent); background: var(--panel-alt); }
-.camera-choice.selected > span { color: var(--accent); }
+.live-camera-picker { margin-bottom: 12px; }
 .video-box {
   position: relative; background: #020617; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9;
   display: flex; align-items: center; justify-content: center; border: 1px solid var(--border);

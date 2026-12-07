@@ -7,11 +7,7 @@
     <div class="playback-filters" aria-label="回放筛选">
       <div class="filter-field playback-cameras">
         <span>摄像头</span>
-        <div v-if="store.streams.length" class="camera-options" role="group" aria-label="切换回放摄像头">
-          <button v-for="camera in store.streams" :key="camera.id" type="button" class="btn"
-            :aria-pressed="streamId === camera.id" @click="changeCamera(camera.id)">{{ camera.name }}</button>
-        </div>
-        <span v-else>暂无摄像头</span>
+        <CameraPicker :cameras="store.streams" :selected-id="streamId" label="切换回放摄像头" @select="changeCamera" />
       </div>
       <TimeRangePreset label="回放时间" @select-range="applyPlaybackTimeRange" />
       <div class="filter-actions">
@@ -152,6 +148,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, type BusinessEvent, type RecordingExport, type RecordingSegment } from '../api/client'
+import CameraPicker from '../components/CameraPicker.vue'
 import MediaPreview from '../components/MediaPreview.vue'
 import PlaybackTimeline from '../components/PlaybackTimeline.vue'
 import TimeRangePreset from '../components/TimeRangePreset.vue'
@@ -774,11 +771,6 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .filter-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: 12px; color: var(--muted); }
 .filter-field .select { width: 100%; min-height: 40px; }
 .playback-filters > .playback-cameras { flex: 0 1 auto; max-width: 100%; }
-.camera-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.camera-options .btn { background: var(--bg); }
-.camera-options .btn[aria-pressed="true"] {
-  color: var(--accent); font-weight: 650; border-color: var(--accent); background: var(--panel-alt);
-}
 .playback-setting { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .playback-setting input { margin: 0; accent-color: var(--accent); }
 .select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }

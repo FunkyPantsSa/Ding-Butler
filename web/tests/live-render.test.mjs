@@ -61,7 +61,7 @@ const all = (node, predicate) => [...(predicate(node) ? [node] : []), ...node.ch
 const videoOf = page => all(page.tree, node => node.type === 'video')[0]
 function selectCamera(page, id) {
   const picker = all(page.tree, node => node.props.role === 'group' && node.props['aria-label'] === '切换摄像头')[0]
-  const button = all(picker, node => node.type === 'button' && node.children.some(child => child.type === 'small' && textOf(child) === id))[0]
+  const button = all(picker, node => node.type === 'button' && node.props.title === `摄像头${id}`)[0]
   assert.ok(button, `camera ${id} has a directly clickable control`)
   button.props.onClick({ currentTarget: button, target: button })
 }
@@ -128,6 +128,7 @@ function mount(overrides = {}, runtime = {}) {
       if (id === 'vue') return vue
       if (id === '../api/client') return { api, subscribeEvents: () => () => {} }
       if (id === '../stores/butler') return { useButlerStore: () => store }
+      if (id === '../components/CameraPicker.vue') return load('components/CameraPicker.vue')
       if (id === 'vue-router') return { RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
       return require(id)
     } })
