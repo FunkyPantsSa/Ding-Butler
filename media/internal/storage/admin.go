@@ -485,6 +485,9 @@ func classifyObject(key string) (string, string) {
 	ext := strings.ToLower(path.Ext(key))
 	image := ext == ".jpg" || ext == ".jpeg" || ext == ".png"
 	name := path.Base(key)
+	if image && strings.HasPrefix(key, "images/patrol/") && strings.HasPrefix(name, "patrol_") {
+		return "patrol", ""
+	}
 	snapshot := strings.HasPrefix(name, "snap_")
 	clip := strings.HasPrefix(name, "clip_")
 	if image && snapshot && strings.HasPrefix(key, "images/events/") {

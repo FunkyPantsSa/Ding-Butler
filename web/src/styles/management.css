@@ -44,6 +44,7 @@ input[type='checkbox'] { accent-color: var(--accent); margin: 4px 0 0; flex-shri
 .success { color: #86efac; font-size: 13px; }
 .btn:disabled { opacity: .5; cursor: default; }
 .detail { padding: 14px; margin-top: 16px; border: 1px solid var(--border); border-radius: 8px; }
+.detail-title { margin: 0; font-size: 15px; }
 .detail pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; }
 code { font-size: 12px; }
 @media (max-width: 700px) {

@@ -24,6 +24,7 @@ class EventPublisher:
             password=password or None,
             db=db,
             decode_responses=True,
+            protocol=2,  # The BFF's embedded Redis implements RESP2.
             socket_connect_timeout=3,
             socket_timeout=3,
         )

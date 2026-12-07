@@ -18,7 +18,7 @@ make dev
 ```
 
 启动后访问：`http://127.0.0.1:8080`
-- 默认体验流：`cam1`（客厅主摄 Demo），初次登录使用账号 `admin`、口令 `123456`，之后必须修改口令。
+- 默认体验流为 `cam1`（客厅主摄 Demo）。首次登录请使用配置初始化命令显示的登录信息，并按提示修改口令。
 - 无摄像头时可使用 `mock://` 合成流验证预览和检测链路。当前界面没有模拟告警按钮；真实检测可在「模型管理」下载人员 / 宠物及姿态权重，其他模型按 [模型说明](../models/README.md) 手动准备。
 - 启动器尊重 `.env` 的监听地址，默认仅监听本机，不会自动对局域网开放。
 - 停止时按一次 `Ctrl+C`；macOS/Linux 会对构建及服务的整个进程组发送退出信号，最多等待 5 秒，再强制清理仍存活的进程组。清理期间再次按 `Ctrl+C` 不会打断回收。另开终端运行的 Vite 需要在其终端单独停止。
@@ -88,7 +88,9 @@ Compose 使用根目录私有 `.env`，而非直接运行公开模板。Redis、
 
 Intel 部署的 media 使用宿主机网络接入米家摄像头，直接监听 HTTP `8091`、gRPC `9091` 与 WebRTC `8555`。内部 RTSP 绑定 Docker 网桥的 IPv4 地址，BFF 和 analyzer 通过该地址访问 media。启动器自动识别默认 Docker 网桥，也可在运行前导出 `BUTLER_MEDIA_BRIDGE_IP` 指定。直接调用 Compose 时需提供此变量。
 
-已有部署可在源码工作区执行 `./deploy/publish-intel.sh user@host` 来更新。脚本构建镜像、在核显上逐个试跑已安装的模型、等待服务健康，再切换 `/data/ding-butler/current`。构建依赖本机的 HTTP 代理时，在命令前设置 `BUTLER_LOCAL_PROXY_PORT`。配置、媒体和模型目录在多个发布版本间复用。
+已有部署可在源码工作区执行 `./deploy/publish-intel.sh user@host` 来更新。发布脚本比较当前版本和待发布版本的各服务构建输入，直接复用输入未变的本地服务镜像。只改应用代码时，用已有的兼容运行镜像重新打包；Dockerfile 或分析依赖改变时重建对应运行层。分析镜像更新时才在核显上试跑模型。服务健康后切换 `/data/ding-butler/current`，启动容器时使用本机镜像。
+
+缺少基础镜像时，发布先用固定摘要从镜像加速器拉取，失败后用相同摘要回退原仓库。部署机的 `/data/ding-butler/.env` 可设置 `BUTLER_DOCKERHUB_MIRROR` 和 `BUTLER_GHCR_MIRROR`，空值关闭对应加速器。这是发布脚本的设置，执行发布前无需重启 Docker。需要主动更新基础镜像时，在发布命令前设置 `BUTLER_REFRESH_BASE_IMAGES=1`。构建需要本机 HTTP 代理时，可同时设置 `BUTLER_LOCAL_PROXY_PORT`。
 
 ```bash
 # 在部署主机查看服务状态或重跑核显推理检查
@@ -115,11 +117,15 @@ Intel 部署的 media 使用宿主机网络接入米家摄像头，直接监听 
 
 本地媒体副本的根目录为 `MEDIA_RECORD_DIR` 的父目录。图片和事件片段使用相同的相对路径；连续录像先写入本地 `segments/{stream_id}/`，启用 S3 后自动上传到 `videos/recordings/`，历史本地分段也会后台补传。云端归档日期按分段开始时间计算。本地缓存仅在上传成功后按 `MEDIA_RECORD_RETAIN_MIN` 回收，云端录像按 `MEDIA_RECORD_ARCHIVE_RETAIN_DAYS`（默认 7 天）保留。ffmpeg 拼接清单单独放入本地 `tmp/clip-concat/YYYY/MM/DD/HH/{stream_id}/` 并在使用后删除，不上传对象存储。
 
-已有数据库中的媒体路径继续按原路径签名访问，不自动搬迁历史对象。部署时需同时更新 BFF 与 media，使底图和事件用途标记生效。
+在 S3 模式下，抓拍、标定底图和事件片段先写入本地暂存，待上传任务保存在数据库。RustFS 暂时不可用时继续保留文件和媒体引用，后台按退避间隔补传，重启后继续。启动时会扫描已有的本地媒体并按原对象路径补传，包括旧版上传失败但本地仍在的文件。确认归档后保留本地缓存 10 分钟，回收前再次校验 RustFS 中的对象。部署时需同时更新 BFF 与 media，并保留原有数据卷和数据库。
+
+VPN 用户若只能访问网页入口，可在「系统设置 → 媒体访问」开启「通过 BFF 代理媒体」并保存。此设置对所有用户生效，默认关闭。启用后，图片、事件片段、连续录像回放和 HTTP 直播经网页同源的 BFF API 传输。BFF 需能访问对象存储和 `BFF_MEDIA_INTERNAL_BASE`。前置反代需允许 `/api/` 的流式响应，仓库自带的 Nginx 配置已关闭缓冲。代理保留回放的 Range 请求，额外消耗 BFF 带宽和连接。关闭时由浏览器直接连接预签名地址或媒体服务。切换后可重新打开已在播放的页面以获取新地址。
+
+WebRTC 仍需浏览器能连通媒体服务的信令和 ICE 端点。录像拼接成品的独立下载链接仍使用 RustFS / S3 的预签名地址。
 
 ### 2.5 环形录像与事件前后回放
 
-每个摄像头使用一个常驻录制进程。连接时探测输入轨道，H.264 或 HEVC 视频与 AAC 音频可直接转封装。分段目标由 `MEDIA_RECORD_SEGMENT_SEC` 设置，默认 30 秒，已配置的值优先。实际闭片边界取决于源关键帧。HEVC 播放需要浏览器支持，也可手动导出 H.264，或设置 `MEDIA_RECORD_REQUIRE_H264=true` 以持续转换 HEVC 摄像头的录像。
+每个摄像头使用一个常驻录制进程。默认保留视频原码，已有 AAC 音轨可以直接复制。默认分段目标为 60 秒，原码实际闭片边界取决于源关键帧。「设置与状态 → 媒体处理」可以保存 5–120 秒的分段时长和录像编码策略，保存后活动的录制连接会重连。首次保存前可用 `MEDIA_RECORD_SEGMENT_SEC` 和 `MEDIA_RECORD_REQUIRE_H264` 设定启动默认值。浏览器播放 HEVC 需要相应的解码能力，也可手动导出 H.264。媒体处理页会显示当前录制路径、编码器、最近闭片时间和直播取帧计数。
 
 Intel 部署的分析进程默认通过 VAAPI 硬件解码，先按目标帧率采样，再将画面送入推理。解码器、驱动或源编码不支持时，会回退到 OpenCV。分析状态的解码后端显示 `FFmpeg/VAAPI` 表示硬解正在工作。可用 `ANALYZER_VIDEO_DECODER=opencv` 显式选择软件解码。
 
@@ -248,3 +254,36 @@ S3 模式只操作已配置的对象存储，不自动删除本地镜像副本�
 默认沿用 `.env` 中已有密钥按用途派生内部服务令牌。若拆分部署，需向对应服务提供相同显式令牌：BFF/media 使用 `BFF_MEDIA_SERVICE_TOKEN` 与 `MEDIA_SERVICE_TOKEN`；BFF/analyzer/media快照使用 `BFF_ANALYZER_SERVICE_TOKEN`、`ANALYZER_SERVICE_TOKEN` 与 `MEDIA_ANALYZER_SERVICE_TOKEN`。否则 Analyzer 和 Media 的内部请求会被拒绝。内部 gRPC 及 Analyzer HTTP、go2rtc API/RTSP 只开放给本机或受信任容器网络。
 
 HTTPS 终止代理设置 `BFF_COOKIE_SECURE=true`，保留浏览器原始 Host（含端口）；本机 HTTP 开发保持 false。收到跨源写请求 403 时检查代理 Host 与 CookieSecure 对应协议。登录失败限速基于直接连接来源，代理后的浏览器共用限额；遇 429 按 Retry-After 等待。
+
+## 智能巡视
+
+从侧栏「智能巡视」选择摄像头。在巡视记录中可先按轮次查看变化、失败和归位结果，再选择点位查看参考图与本次照片。支持米家云端提供转动能力的常看位置，以及通过 `MEDIA_XIAOMI_PRESET_ONVIF` 为设备接入的 ONVIF 预置位。BFF 和 media 使用同一个 SQLite 数据库或 PostgreSQL schema。不同流引用同一个米家子设备时，共用云台控制权。
+
+1. 保存看护位、巡视顺序和停稳等待时间，点击「立即巡视」。第一次试跑会把新图标记为候选视角。在巡视记录中核对每张候选图，然后确认。
+2. 打开点位的「关注区域」，在已确认的照片上拖动框选。保存后该点位会用下一张可核验新图建立新参考。更换预置位或重设取景时需重新确认视角。
+3. 再试跑一轮，核对前后图、差异框与归位结果。确认后开启定时巡视，页面关闭后服务仍会执行。停止会跳过余下点位并尝试归位。从系统内手动移动云台会接管设备。
+4. 「归位待确认」需要检查看护画面。区域规则暂停时可在正确视角重新保存区域标定。已确认的看护背景、当前参考和待比较的证据随任务保留，过期历史图片在页面上标为「图片已过期」。
+
+巡视通过停稳后的独立 FFmpeg 中继解码连接取样，帧时间为解码接收时间。无需启用摄像头的实时模型分析。仅适用已能通过现有接入路径稳定出流和转动的设备。首次部署可从 3 秒停稳、900 秒间隔开始试跑，再根据实际设备和现场样本调整。
+
+### 可选视觉模型复核
+
+Analyzer 的 `ANALYZER_PATROL_MODEL_URL` 留空时关闭复核。部署独立的 llama.cpp 服务，设置 Analyzer 可访问的内部 URL 和模型别名 `ANALYZER_PATROL_MODEL_ID`，再到点位启用指定问题。Compose 中的 URL 从 Analyzer 容器解析，使用同网络服务名或可达的主机地址。
+
+本机也可运行 [SmolVLM2-2.2B-Instruct 的 Q4_K_M 版本](https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/tree/1bc3c9f74ceafd4c8d4411cc9cf188bba3798f91)，配套使用 `mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf`。将服务的 `--alias` 和 `ANALYZER_PATROL_MODEL_ID` 都设为 `SmolVLM2-2.2B-Instruct`。在与 Analyzer 共用宿主机的局域网测试中，模型服务可以仅监听 `127.0.0.1`，以单槽运行。
+
+| 试验模型文件 | SHA-256 |
+| --- | --- |
+| `SmolVLM-256M-Instruct-Q8_0.gguf` | `2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65` |
+| `mmproj-SmolVLM-256M-Instruct-Q8_0.gguf` | `7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd` |
+
+试验使用 [SmolVLM GGUF 发布文件](https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/tree/b9e4379) 和 llama.cpp b13045。以下参数在本机启用单槽、双线程 CPU 推理。容器部署时按内部网络调整监听地址。
+
+```bash
+llama-server -m SmolVLM-256M-Instruct-Q8_0.gguf \
+  --mmproj mmproj-SmolVLM-256M-Instruct-Q8_0.gguf \
+  --alias SmolVLM-256M-Instruct --host 127.0.0.1 --port 8199 \
+  -ngl 0 --no-mmproj-offload -t 2 -tb 2 -np 1 -c 4096
+```
+
+本地试验使用 Apple M1、640×360 合成图和两个巡视点位。六组双图的 CPU 对比耗时中位数约 38 毫秒，P95 约 109 毫秒。SmolVLM 推理耗时中位数约 4.89 秒，P95 约 5.30 秒，进程峰值 RSS 约 632 MiB。六次复核答对两次、答错四次。点位模型复核默认关闭。现场到位率、误报漏检和录像负载需使用目标摄像头和部署主机测量。

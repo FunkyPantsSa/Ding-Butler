@@ -108,7 +108,7 @@
                 <div><dt>解码后端</dt><dd>{{ session(stream.id)!.decoder_backend || '尚未协商' }}</dd></div>
                 <div><dt>输入类型</dt><dd>{{ sourceLabel(session(stream.id)!) }}</dd></div>
                 <div><dt>最后一帧</dt><dd>{{ frameAge(session(stream.id)!) }}</dd></div>
-                <div><dt>推理队列</dt><dd>{{ session(stream.id)!.queue_depth }} / {{ session(stream.id)!.queue_capacity || 8 }} 帧</dd></div>
+                <div><dt>推理队列</dt><dd>{{ session(stream.id)!.queue_depth }} / {{ session(stream.id)!.queue_capacity || 3 }} 帧</dd></div>
                 <div><dt>累计丢帧</dt><dd>{{ formatCount(session(stream.id)!.frames_dropped) }}</dd></div>
                 <div><dt>处理帧（会话启动以来）</dt><dd>{{ formatCount(session(stream.id)!.frames_processed) }}</dd></div>
                 <div><dt>检测事件</dt><dd>{{ formatCount(session(stream.id)!.events_emitted) }}</dd></div>
@@ -403,7 +403,7 @@ onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort(
 .page-heading, .section-heading, .session-header, .model-heading { justify-content: space-between; gap: 16px; }
 .page-heading, .section-heading { flex-wrap: wrap; }
 .page-heading > div:first-child, .section-heading > div:first-child { flex: 1 1 260px; }
-.page-heading h2 { margin: 2px 0 4px; font-size: clamp(22px, 2.2vw, 28px); }
+.page-heading h2 { margin: 2px 0 4px; }
 .page-heading p { margin: 0; font-size: 13px; }
 .eyebrow { color: var(--accent); font-size: 11px !important; letter-spacing: .08em; font-weight: 700; }
 .heading-actions { gap: 12px; flex-wrap: wrap; }

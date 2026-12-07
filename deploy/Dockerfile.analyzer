@@ -1,4 +1,6 @@
-FROM python:3.11-slim-bookworm AS base
+ARG PYTHON_BASE_IMAGE=docker.io/library/python:3.11-slim-bookworm
+ARG ANALYZER_RUNTIME_IMAGE=intel-runtime
+FROM ${PYTHON_BASE_IMAGE} AS base
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libglib2.0-0 libgl1 && rm -rf /var/lib/apt/lists/*
 COPY analyzer/pyproject.toml ./
@@ -6,11 +8,13 @@ ENV PYTHONPATH=/app
 EXPOSE 8092 9092
 CMD ["python", "-m", "analyzer.server"]
 
-FROM base AS intel-gpu
+FROM base AS intel-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends intel-opencl-icd ocl-icd-libopencl1 intel-media-va-driver \
     && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/root/.cache/pip pip install '.[intel-gpu]'
 
+FROM ${ANALYZER_RUNTIME_IMAGE} AS intel-gpu
+RUN rm -rf /app/analyzer
 COPY analyzer/analyzer ./analyzer
 
 FROM base AS standard

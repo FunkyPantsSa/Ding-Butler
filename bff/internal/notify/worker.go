@@ -36,13 +36,12 @@ type Worker struct {
 	st            *store.Store
 	client        *http.Client
 	qq            *qqClient
-	media         mediav1.MediaServiceClient
-	mediaBase     string
+	snapshots     AlertSnapshots
 	fetchFailedAt time.Time
 }
 
 func (w *Worker) WithSnapshotSource(media mediav1.MediaServiceClient, internalBase string) *Worker {
-	w.media, w.mediaBase = media, internalBase
+	w.snapshots = NewAlertSnapshots(w.st, media, internalBase)
 	return w
 }
 

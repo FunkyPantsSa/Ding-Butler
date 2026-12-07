@@ -27,9 +27,10 @@ class DetectorPipeline:
         self.model_dir = model_dir
         self.confidence_threshold = normalize_threshold(confidence_threshold)
         self.enabled = set(enabled if enabled is not None else ["person", "pet", "pose", "fire", "smoke", "audio", "stgcn"])
-        self.det = YoloOnnx.try_load(os.path.join(model_dir, "yolov8n.onnx"), threads=ort_threads) if self.enabled.intersection({"person", "pet", "pose", "stgcn"}) else None
-        self.pose = YoloOnnx.try_load(os.path.join(model_dir, "yolov8n-pose.onnx"), threads=ort_threads) if self.enabled.intersection({"pose", "stgcn"}) else None
-        self.stgcn = FallClassifier.try_load(model_dir) if "stgcn" in self.enabled else None
+        use_stgcn = {"pose", "stgcn"} <= self.enabled
+        self.det = YoloOnnx.try_load(os.path.join(model_dir, "yolov8n.onnx"), threads=ort_threads) if self.enabled.intersection({"person", "pet", "pose"}) else None
+        self.pose = YoloOnnx.try_load(os.path.join(model_dir, "yolov8n-pose.onnx"), threads=ort_threads) if "pose" in self.enabled else None
+        self.stgcn = FallClassifier.try_load(model_dir) if use_stgcn and self.pose else None
         self.fire = FireSmokeDetector.try_load(model_dir, self.confidence_threshold) if ("fire" in self.enabled or "smoke" in self.enabled) else None
         self.audio = YamnetOnnx.try_load(model_dir, self.confidence_threshold) if "audio" in self.enabled else None
 
@@ -44,8 +45,8 @@ class DetectorPipeline:
         # degraded whenever the optional ST-GCN files were absent, even when
         # the user had explicitly disabled ST-GCN (or all detectors).
         missing_enabled_model = (
-            (bool(self.enabled.intersection({"person", "pet", "stgcn"})) and self.det is None)
-            or (bool(self.enabled.intersection({"pose", "stgcn"})) and self.pose is None)
+            (bool(self.enabled.intersection({"person", "pet"})) and self.det is None)
+            or ("pose" in self.enabled and self.pose is None)
             or ("stgcn" in self.enabled and self.stgcn is None)
             or (bool(self.enabled.intersection({"fire", "smoke"})) and self.fire is None)
             or ("audio" in self.enabled and self.audio is None)
@@ -104,7 +105,10 @@ class DetectorPipeline:
         raw_dets: List[dict] = []
         if self.det is not None:
             for d in self.det(frame, self.confidence_threshold):
-                if d["cls"] in (PERSON, CAT, DOG) and meets_confidence(d["score"], self.confidence_threshold):
+                wanted = (d["cls"] == PERSON and self.enabled.intersection({"person", "pose"})) or (
+                    d["cls"] in (CAT, DOG) and "pet" in self.enabled
+                )
+                if wanted and meets_confidence(d["score"], self.confidence_threshold):
                     raw_dets.append(d)
 
         has_person = any(d["cls"] == PERSON for d in raw_dets)

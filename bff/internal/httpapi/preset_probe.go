@@ -56,7 +56,7 @@ func presetProbeMessage(reason string) string {
 	case "empty_list":
 		return "预置位列表接口可读，但没有已保存的位置；可先在米家 App 保存一个位置后重新检测。"
 	case "property_unsupported":
-		return "设备未通过本次查询接口提供预置位；尚不能据此判定摄像头硬件不支持收藏点。"
+		return "米家云端返回常看位置服务或属性不存在。米家 App 可能通过该型号的其他接口访问常看位置。"
 	case "invalid_source":
 		return "摄像头接入信息不完整，无法确认检测对象；请检查或重新接入。"
 	case "model_unknown":

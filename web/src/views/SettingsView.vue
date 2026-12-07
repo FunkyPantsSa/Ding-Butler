@@ -1,5 +1,6 @@
 <template>
   <div class="settings-page">
+    <h2 class="settings-title">系统设置</h2>
     <nav class="card settings-menu" aria-label="系统设置分类">
       <button v-for="section in sections" :key="section.id" type="button"
         :aria-current="activeSection === section.id ? 'true' : undefined"
@@ -12,10 +13,10 @@
     <section v-show="activeSection === 'notifications'" id="settings-notifications" class="card settings-panel" aria-labelledby="notification-title">
       <header class="panel-heading">
         <div>
-          <h2 id="notification-title">通知渠道</h2>
+          <h3 id="notification-title">通知渠道</h3>
           <p>选择告警的发送方式，保存后即可测试投递。</p>
         </div>
-        <RouterLink to="/alert-rules" class="text-link">告警规则 <span aria-hidden="true">↗</span></RouterLink>
+        <RouterLink to="/alert-rules" class="text-link">自定义规则 <span aria-hidden="true">↗</span></RouterLink>
       </header>
 
       <p v-if="loading" class="panel-body muted" role="status">正在加载通知设置…</p>
@@ -91,6 +92,7 @@
                     <label class="check-label">
                       <input v-model="form.qq_bot.include_detection_boxes" type="checkbox" :disabled="qqBinding || !form.qq_bot.include_snapshot" /> 抓拍图上标注检测框
                     </label>
+                    <p v-if="form.qq_bot.include_snapshot" class="muted">告警详情使用同一张图。触发帧可用时，才会标注检测框。</p>
                     <label class="check-label">
                       <input v-model="form.qq_bot.wait_for_snapshot" type="checkbox" :disabled="qqBinding || !form.qq_bot.include_snapshot" aria-describedby="qq-snapshot-wait-hint" /> 等待抓拍就绪再发送 QQ 告警
                     </label>
@@ -154,13 +156,13 @@
     <section v-show="activeSection === 'security'" id="settings-security" class="card settings-panel" aria-labelledby="security-title">
       <header class="panel-heading">
         <div>
-          <h2 id="security-title">登录安全</h2>
+          <h3 id="security-title">登录安全</h3>
           <p>管理登录有效期和管理员密码。</p>
         </div>
       </header>
 
       <form class="panel-body" @submit.prevent="saveSecuritySettings">
-        <h3>登录有效期</h3>
+        <h4>登录有效期</h4>
         <p class="muted help">到期后需要重新登录。保存新有效期后，当前会话会重新计时。</p>
         <div class="actions">
           <label for="session-timeout-minutes" class="minutes-label">
@@ -198,10 +200,35 @@
       </details>
     </section>
 
+    <section v-show="activeSection === 'media-access'" id="settings-media-access" class="card settings-panel" aria-labelledby="media-access-title">
+      <header class="panel-heading">
+        <div>
+          <h3 id="media-access-title">媒体访问</h3>
+          <p>控制所有用户从网页读取图片、回放和实时画面的方式。</p>
+        </div>
+      </header>
+      <form class="panel-body" @submit.prevent="saveMediaAccess">
+        <div class="actions">
+          <label for="media-proxy-enabled">通过 BFF 代理媒体</label>
+          <label class="switch">
+            <input id="media-proxy-enabled" v-model="mediaProxyEnabled" type="checkbox" role="switch"
+              aria-describedby="media-proxy-help" :disabled="savedMediaProxy === null || mediaAccessBusy" @change="clearMediaFeedback" />
+            <span aria-hidden="true"></span>
+          </label>
+        </div>
+        <p id="media-proxy-help" class="muted help">开启后，适合只能访问网页入口的 VPN 用户，图片、录像回放和实时画面会占用 BFF 带宽。关闭时，浏览器直接连接 RustFS / S3 或媒体服务。</p>
+        <button v-if="savedMediaProxy !== null" type="submit" class="btn btn-primary" :disabled="mediaAccessBusy || savedMediaProxy === mediaProxyEnabled">{{ mediaAccessBusy ? '保存中…' : '保存媒体访问设置' }}</button>
+        <p v-else-if="mediaAccessBusy" class="muted help" role="status">正在加载媒体访问设置…</p>
+        <button v-else type="button" class="btn" @click="loadMediaAccess">重新加载</button>
+        <p v-if="mediaAccessSaved" class="success" role="status">媒体访问设置已保存，新的请求将使用此设置。</p>
+        <p v-if="mediaAccessError" class="feedback error" role="alert">{{ mediaAccessError }}</p>
+      </form>
+    </section>
+
     <section v-show="activeSection === 'mijia'" id="settings-mijia" class="card settings-panel" aria-labelledby="mijia-title">
       <header class="panel-heading">
         <div>
-          <h2 id="mijia-title">米家接入</h2>
+          <h3 id="mijia-title">米家接入</h3>
           <p>连接小米账号，将米家摄像头添加到系统。</p>
         </div>
         <span v-if="miLoaded" class="badge" :class="miStatus.configured ? 'badge-ok' : 'badge-low'">{{ miStatus.configured ? '已连接' : '未连接' }}</span>
@@ -215,7 +242,7 @@
       <template v-else>
         <div v-if="miStatus.configured" class="panel-body">
           <div class="footer-row">
-            <h3>小米账号</h3>
+            <h4>小米账号</h4>
             <div class="actions">
               <button class="btn" type="button" :disabled="miBusy || devLoading || !!onboarding" @click="toggleMiLogin">{{ miRelogin ? '收起登录表单' : '重新登录' }}</button>
               <button class="btn" type="button" :disabled="miBusy || !!onboarding" @click="logoutMi">断开账号</button>
@@ -274,14 +301,15 @@
         </details>
 
         <footer class="panel-footer">
-          <RouterLink to="/settings/stream-relay" class="text-link">查看 go2rtc 与米家中转状态 <span aria-hidden="true">↗</span></RouterLink>
+          <RouterLink to="/settings/stream-relay" class="text-link">查看摄像头中转状态 <span aria-hidden="true">↗</span></RouterLink>
         </footer>
       </template>
     </section>
 
-    <nav class="related-links" aria-label="相关管理">
-      <h3>相关管理</h3>
+    <nav class="related-links" aria-labelledby="settings-related-title">
+      <h3 id="settings-related-title">相关管理</h3>
       <RouterLink to="/settings/analysis-service#analysis-runtime">检测器与分析帧率 <span aria-hidden="true">↗</span></RouterLink>
+      <RouterLink to="/settings/media-processing">录像编码、分段与取帧状态 <span aria-hidden="true">↗</span></RouterLink>
       <RouterLink to="/cleanup">数据保留与清理 <span aria-hidden="true">↗</span></RouterLink>
     </nav>
   </div>
@@ -299,6 +327,7 @@ const store = useButlerStore()
 const sections = [
   { id: 'notifications', label: '通知渠道', description: 'Webhook、飞书和 QQ' },
   { id: 'security', label: '登录安全', description: '会话有效期与管理员密码' },
+  { id: 'media-access', label: '媒体访问', description: '图片、回放和实时画面' },
   { id: 'mijia', label: '米家接入', description: '小米账号与摄像头' },
 ] as const
 const activeSection = ref<(typeof sections)[number]['id']>('notifications')
@@ -396,6 +425,12 @@ const devLoading = ref(false)
 const devError = ref('')
 const onboarding = ref('')
 
+const savedMediaProxy = ref<boolean | null>(null)
+const mediaProxyEnabled = ref(false)
+const mediaAccessBusy = ref(false)
+const mediaAccessSaved = ref(false)
+const mediaAccessError = ref('')
+
 function openSection(section: typeof activeSection.value) {
   if (section === activeSection.value) return
   resetPasswordForm()
@@ -403,7 +438,42 @@ function openSection(section: typeof activeSection.value) {
   miCode.value = ''
   activeSection.value = section
   if (section === 'security' && !securityLoaded.value) void loadSecuritySettings()
+  if (section === 'media-access' && savedMediaProxy.value === null) void loadMediaAccess()
   if (section === 'mijia' && !miLoaded.value) void loadMiStatus()
+}
+
+function clearMediaFeedback() {
+  mediaAccessSaved.value = false
+  mediaAccessError.value = ''
+}
+
+async function loadMediaAccess() {
+  if (mediaAccessBusy.value) return
+  clearMediaFeedback()
+  mediaAccessBusy.value = true
+  try {
+    const settings = await api.getMediaAccess()
+    savedMediaProxy.value = mediaProxyEnabled.value = settings.proxy_enabled
+  } catch {
+    mediaAccessError.value = '无法读取媒体访问设置，请重试。'
+  } finally {
+    mediaAccessBusy.value = false
+  }
+}
+
+async function saveMediaAccess() {
+  if (mediaAccessBusy.value || savedMediaProxy.value === null || savedMediaProxy.value === mediaProxyEnabled.value) return
+  clearMediaFeedback()
+  mediaAccessBusy.value = true
+  try {
+    const settings = await api.putMediaAccess(mediaProxyEnabled.value)
+    savedMediaProxy.value = mediaProxyEnabled.value = settings.proxy_enabled
+    mediaAccessSaved.value = true
+  } catch {
+    mediaAccessError.value = '无法保存媒体访问设置，请重试。'
+  } finally {
+    mediaAccessBusy.value = false
+  }
 }
 
 function applyNotificationSettings(settings: NotificationSettings) {
@@ -819,13 +889,14 @@ onUnmounted(() => {
 <style scoped>
 .settings-page {
   display: grid;
-  grid-template-areas: "menu panel" "related panel";
+  grid-template-areas: "title title" "menu panel" "related panel";
   grid-template-columns: minmax(175px, 210px) minmax(0, 1fr);
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto auto 1fr;
   align-items: start;
-  gap: clamp(16px, 2.2vw, 28px);
+  gap: 16px clamp(16px, 2.2vw, 28px);
   width: 100%;
 }
+.settings-title { grid-area: title; margin: 0; }
 .settings-menu { display: grid; grid-area: menu; gap: 4px; padding: 6px; }
 .settings-menu button {
   display: flex;
@@ -844,7 +915,10 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .settings-menu button:hover { background: rgba(255, 255, 255, .045); }
-.settings-menu button[aria-current] { border-color: rgba(56, 189, 248, .28); background: rgba(56, 189, 248, .1); color: #c2edff; }
+.settings-menu button[aria-current] {
+  border-color: rgba(56, 189, 248, .28); background: rgba(56, 189, 248, .1);
+  color: #c2edff; box-shadow: inset 3px 0 var(--accent);
+}
 .settings-menu small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .chevron { color: var(--muted); font-size: 21px; line-height: 1; }
 .settings-menu button[aria-current] .chevron { color: var(--accent); }
@@ -864,10 +938,10 @@ onUnmounted(() => {
 }
 .panel-heading, .panel-body, .panel-footer, .disclosure-body { padding: 18px var(--section-inset); }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-block: 22px; }
-.panel-heading h2 { margin: 0; font-size: clamp(20px, 2.4vw, 25px); font-weight: 680; }
+.panel-heading h3 { margin: 0; font-size: 18px; font-weight: 650; }
 .panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .panel-body, .disclosure-body { display: grid; justify-items: start; gap: 12px; margin: 0; }
-.panel-body h3 { margin: 0; font-size: 15px; }
+.panel-body h4 { margin: 0; font-size: 15px; }
 .panel-footer { background: rgba(8, 15, 29, .23); border-top: 1px solid var(--border); font-size: 13px; }
 .panel-footer:last-child { border-radius: 0 0 13px 13px; }
 .footer-row { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; }
@@ -935,16 +1009,21 @@ onUnmounted(() => {
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 760px) {
-  .settings-page { grid-template: "menu" auto "panel" auto "related" auto / minmax(0, 1fr); gap: 14px; }
-  .settings-menu { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .settings-page { grid-template: "title" auto "menu" auto "panel" auto "related" auto / minmax(0, 1fr); gap: 14px; }
+  .settings-menu { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .settings-menu button { justify-content: center; min-height: 44px; padding: 4px; text-align: center; font-size: 13px; }
-  .settings-menu small, .settings-menu .chevron, .related-links h3 { display: none; }
+  .settings-menu button[aria-current] { box-shadow: inset 0 -2px var(--accent); }
+  .settings-menu small, .settings-menu .chevron { display: none; }
   .related-links { display: flex; gap: 6px 18px; flex-wrap: wrap; padding-inline: 6px; }
+  .related-links h3 { flex-basis: 100%; }
   .related-links a { min-height: 32px; }
 }
 @media (max-width: 490px) {
   .fields-grid { grid-template-columns: minmax(0, 1fr); }
   .channel-fields { padding: 12px; }
   .record-list li { flex-wrap: wrap; }
+}
+@media (max-width: 420px) {
+  .settings-menu { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

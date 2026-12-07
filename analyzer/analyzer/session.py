@@ -7,6 +7,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from typing import List, Optional
 
 import cv2
@@ -22,6 +23,11 @@ from analyzer.publisher import EventPublisher
 from analyzer.runtime_log import FailureLog
 
 logger = logging.getLogger("analyzer.session")
+FRAME_MAX_AGE = 1.0
+FRAME_QUEUE_CAPACITY = 3
+EVIDENCE_MAX_AGE = 12.0
+EVIDENCE_MAX_BYTES = 32 << 20
+EVIDENCE_MAX_FRAMES = 120
 
 
 def _supports_frame_type(cap) -> bool:
@@ -100,13 +106,18 @@ class StreamSession:
             model_dir, enabled_detectors, ort_threads=ort_threads,
             confidence_threshold=self.confidence_threshold,
         )
-        self.frame_queue: queue.Queue = queue.Queue(maxsize=8)  # Bounded queue: drop oldest on full
+        self.frame_queue: queue.Queue = queue.Queue(maxsize=FRAME_QUEUE_CAPACITY)
         self._stop = threading.Event()
         self._reset_req = threading.Event()
         self._pipeline_lock = threading.Lock()
+        self._lease_lock = threading.Lock()
         self._live_lock = threading.Lock()
         self._live_frame: dict = {}
         self._snapshot_frame: Optional[np.ndarray] = None
+        self._preview_jpeg: Optional[bytes] = None
+        self._frame_number = 0
+        self._evidence = deque()
+        self._evidence_bytes = 0
         self._generation = 0
         self._threads: List[threading.Thread] = []
         self._started_at = time.monotonic()
@@ -132,6 +143,7 @@ class StreamSession:
         self._logged_first_frame = False
         self._awaiting_keyframe = False
         self._jpeg_lock = threading.Lock()
+        self._jpeg_encode_lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_jpeg: Optional[bytes] = None
         self._latest_frame_is_synthetic = False
@@ -158,11 +170,12 @@ class StreamSession:
 
     def start(self) -> None:
         self._started_at = time.monotonic()
-        t_dec = threading.Thread(target=self._decode_loop, name=f"dec-{self.stream_id}", daemon=True)
-        t_inf = threading.Thread(target=self._infer_loop, name=f"inf-{self.stream_id}", daemon=True)
-        t_hb = threading.Thread(target=self._heartbeat_loop, name=f"hb-{self.stream_id}", daemon=True)
-        t_wd = threading.Thread(target=self._watchdog_loop, name=f"wd-{self.stream_id}", daemon=True)
-        self._threads = [t_dec, t_inf, t_hb, t_wd]
+        self._threads = [threading.Thread(target=self._heartbeat_loop, name=f"hb-{self.stream_id}", daemon=True)]
+        if self.pipeline.enabled.intersection({"person", "pet", "pose", "fire", "smoke"}):
+            self._threads.extend(
+                threading.Thread(target=target, name=f"{name}-{self.stream_id}", daemon=True)
+                for name, target in (("dec", self._decode_loop), ("inf", self._infer_loop), ("wd", self._watchdog_loop))
+            )
         for t in self._threads:
             t.start()
         self.audio_listener = AudioListener.start_if_available(
@@ -181,11 +194,25 @@ class StreamSession:
         started = time.monotonic()
         self._stop.set()
         self._clear_live_detections()
+        with self._live_lock:
+            self._evidence.clear()
+            self._evidence_bytes = 0
+        with self._jpeg_lock:
+            self._latest_frame = None
+            self._latest_jpeg = None
+        self._drain_frames()
+        cap = self._cap_ref.get("cap")
+        if isinstance(cap, IntelCapture):
+            cap.interrupt()
         if self.audio_listener is not None:
-            self.audio_listener.stop()
+            self.audio_listener.stop(wait=False)
+        # The decoder owns VideoCapture. Let any in-flight native read unwind
+        # on that thread without holding up the session registry.
+        deadline = time.monotonic() + 0.25
         for t in self._threads:
-            t.join(timeout=9.0 if t.name.startswith("dec-") else 2.0)
-        self.publisher.release_lease(self.stream_id)
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._lease_lock:
+            self.publisher.release_lease(self.stream_id)
         alive = [t.name for t in self._threads if t.is_alive()]
         logger.log(
             logging.WARNING if alive else logging.INFO,
@@ -237,14 +264,19 @@ class StreamSession:
             self._clear_live_detections()
             # Drain bounded queue. A frame already being decoded carries the
             # old generation and will also be discarded by the inference loop.
-            while not self.frame_queue.empty():
-                try:
-                    self.frame_queue.get_nowait()
-                except queue.Empty:
-                    break
+            self._drain_frames()
             self._reset_req.set()
 
+    def _drain_frames(self) -> None:
+        while True:
+            try:
+                self.frame_queue.get_nowait()
+            except queue.Empty:
+                return
+
     def _enqueue_drop_oldest(self, item) -> None:
+        if self._stop.is_set():
+            return
         try:
             self.frame_queue.put_nowait(item)
         except queue.Full:
@@ -262,51 +294,91 @@ class StreamSession:
     def has_frame(self) -> bool:
         return self._latest_frame is not None
 
-    def _encode_preview_locked(self) -> Optional[bytes]:
-        if self._latest_jpeg is None and self._latest_frame is not None:
-            ok, buf = cv2.imencode(".jpg", self._latest_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-            if ok:
-                self._latest_jpeg = buf.tobytes()
-        return self._latest_jpeg
+    def _get_preview_jpeg(self, camera_only: bool) -> Optional[bytes]:
+        # Share the encoding across viewers without blocking the capture thread.
+        with self._jpeg_encode_lock:
+            with self._jpeg_lock:
+                frame = self._latest_frame
+                captured_at = self._last_frame_ts
+                if frame is None or (camera_only and (self._latest_frame_is_synthetic or time.time() - captured_at > 5.0)):
+                    return None
+                if self._latest_jpeg is not None:
+                    return self._latest_jpeg
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if not ok or (camera_only and time.time() - captured_at > 5.0):
+                return None
+            data = buf.tobytes()
+            with self._jpeg_lock:
+                if frame is self._latest_frame and captured_at == self._last_frame_ts:
+                    self._latest_jpeg = data
+            return data
 
     def get_latest_jpeg(self) -> Optional[bytes]:
-        with self._jpeg_lock:
-            return self._encode_preview_locked()
+        return self._get_preview_jpeg(camera_only=False)
 
     def _clear_live_detections(self) -> None:
         with self._live_lock:
             self._live_frame = {}
             self._snapshot_frame = None
+            self._preview_jpeg = None
 
-    def get_live_detections(self) -> dict:
+    def get_live_detections(self, include_image: bool = False, after: str = "") -> dict:
         with self._live_lock:
             frame = copy.deepcopy(self._live_frame)
-        wall_time_ms = frame.get("wall_time_ms")
-        age_ms = max(0, int(time.time() * 1000) - wall_time_ms) if wall_time_ms is not None else None
-        active = not self._stop.is_set()
-        return {
-            "stream_id": self.stream_id, "session_id": self.session_id,
-            "analysis_active": active, "wall_time_ms": wall_time_ms, "frame_age_ms": age_ms,
-            "frame_width": frame.get("frame_width", 0), "frame_height": frame.get("frame_height", 0),
-            "confidence_threshold": self.confidence_threshold,
-            "detections": frame.get("detections", []) if active and age_ms is not None and age_ms <= 3000 else [],
-        }
+            wall_time_ms = frame.get("wall_time_ms")
+            age_ms = max(0, int(time.time() * 1000) - wall_time_ms) if wall_time_ms is not None else None
+            active = not self._stop.is_set()
+            fresh = active and age_ms is not None and age_ms < 3000
+            result = {
+                "stream_id": self.stream_id, "session_id": self.session_id,
+                "analysis_active": active, "wall_time_ms": wall_time_ms, "frame_age_ms": age_ms,
+                "frame_width": frame.get("frame_width", 0), "frame_height": frame.get("frame_height", 0),
+                "confidence_threshold": self.confidence_threshold,
+                "detections": frame.get("detections", []) if fresh else [],
+            }
+            if include_image and fresh and self._snapshot_frame is not None:
+                result["frame_id"] = frame["frame_id"]
+                if after == frame["frame_id"]:
+                    result["detections"] = []
+                else:
+                    if self._preview_jpeg is None:
+                        self._preview_jpeg = self._encode_jpeg(self._snapshot_frame)
+                    if self._preview_jpeg is not None:
+                        result["jpeg"] = self._preview_jpeg
+            return result
+
+    @staticmethod
+    def _encode_jpeg(frame: np.ndarray) -> Optional[bytes]:
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        return buf.tobytes() if ok else None
+
+    def _prune_evidence(self, now: float) -> None:
+        while self._evidence and (
+            now - self._evidence[0][0] > EVIDENCE_MAX_AGE
+            or self._evidence_bytes > EVIDENCE_MAX_BYTES
+            or len(self._evidence) > EVIDENCE_MAX_FRAMES
+        ):
+            _, _, jpeg = self._evidence.popleft()
+            self._evidence_bytes -= len(jpeg)
+
+    def get_event_frame(self, event_id: str) -> Optional[bytes]:
+        with self._live_lock:
+            self._prune_evidence(time.monotonic())
+            if self._stop.is_set():
+                return None
+            return next((jpeg for _, ids, jpeg in reversed(self._evidence) if event_id in ids), None)
 
     def get_latest_camera_jpeg(self) -> Optional[bytes]:
         """Return a fresh camera frame, never a synthetic offline fallback."""
-        with self._jpeg_lock:
-            if self._latest_frame_is_synthetic:
-                return None
-            if time.time() - self._last_frame_ts > 5.0:
-                return None
-            return self._encode_preview_locked()
+        return self._get_preview_jpeg(camera_only=True)
 
     def get_camera_snapshot_with_boxes(self) -> Optional[tuple[bytes, bytes, int]]:
         with self._live_lock:
             frame = self._snapshot_frame
             detections = self._live_frame.get("detections", [])
             frame_ms = self._live_frame.get("wall_time_ms", 0)
-        if frame is None or self._stop.is_set() or int(time.time() * 1000) - frame_ms > 3000:
+            synthetic = self._live_frame.get("synthetic", False)
+        if frame is None or synthetic or self._stop.is_set() or int(time.time() * 1000) - frame_ms > 3000:
             return None
 
         annotated = frame.copy()
@@ -349,6 +421,8 @@ class StreamSession:
 
     def _update_latest_jpeg(self, frame: np.ndarray, is_synthetic: bool = False) -> None:
         with self._jpeg_lock:
+            if self._stop.is_set():
+                return
             self._latest_frame = frame
             self._latest_jpeg = None
             self._latest_frame_is_synthetic = is_synthetic
@@ -368,6 +442,8 @@ class StreamSession:
         camera RTSP) and force a decoder reconnect so the preview never
         freezes on a stale frame."""
         while not self._stop.wait(3.0):
+            with self._live_lock:
+                self._prune_evidence(time.monotonic())
             if self.source_url.startswith("mock://") or not self.source_url:
                 continue
             if not self.has_frame:
@@ -496,13 +572,16 @@ class StreamSession:
                 self.frame_height, self.frame_width = frame.shape[:2]
 
                 now = time.time()
+                if self._stop.is_set():
+                    break
                 if isinstance(self._cap_ref.get("cap"), IntelCapture) or time.monotonic() >= next_sample:
                     next_sample = time.monotonic() + interval
                     pts_ms = int(now * 1000)
                     analysis_frame = resize_for_analysis(frame, self.analysis_resolution)
                     self.analysis_height, self.analysis_width = analysis_frame.shape[:2]
                     self._update_latest_jpeg(analysis_frame, frame_is_synthetic)
-                    self._enqueue_drop_oldest((analysis_frame, pts_ms, now, generation, frame_is_synthetic))
+                    if not self._stop.is_set():
+                        self._enqueue_drop_oldest((analysis_frame, pts_ms, now, generation, frame_is_synthetic, time.monotonic()))
                     fps_count += 1
                     if now - fps_t0 >= 2.0:
                         self.decode_fps = round(fps_count / (now - fps_t0), 2)
@@ -515,6 +594,8 @@ class StreamSession:
                 self._release_cap()
                 time.sleep(0.5)
         self._release_cap()
+        if self._stop.is_set():
+            self._drain_frames()
 
     def _infer_loop(self) -> None:
         fps_t0 = time.time()
@@ -527,6 +608,9 @@ class StreamSession:
             try:
                 with self._pipeline_lock:
                     if self._stop.is_set() or generation != self._generation:
+                        continue
+                    if len(flags) > 1 and time.monotonic() - flags[1] > FRAME_MAX_AGE:
+                        self.frames_dropped += 1
                         continue
                     self._infer_frame(frame, pts_ms, now, frame_is_synthetic=flags[0] if flags else False)
                     self._failures.recovered("inference")
@@ -551,16 +635,36 @@ class StreamSession:
             now=now,
         )
         self.infer_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        frame_index = self.frames_processed
+        self.frames_processed += 1
+        # Encode only frames that can become alert evidence, and share the same
+        # bytes with live preview. Other frames are encoded only on demand.
+        evidence_jpeg = self._encode_jpeg(frame) if events and not frame_is_synthetic and not self._stop.is_set() else None
+        preview_available = any(model is not None for model in (self.pipeline.det, self.pipeline.pose, self.pipeline.fire))
         with self._live_lock:
+            if self._stop.is_set():
+                return
+            self._frame_number += 1
             detections = copy.deepcopy(self.pipeline.live_detections)
             self._live_frame = {
                 "wall_time_ms": int(now * 1000), "frame_width": frame.shape[1], "frame_height": frame.shape[0],
-                "detections": detections,
+                "detections": detections, "frame_id": f"{self.session_id}:{self._frame_number}", "synthetic": frame_is_synthetic,
             }
-            self._snapshot_frame = frame if detections and not frame_is_synthetic else None
+            self._snapshot_frame = frame if preview_available and (not frame_is_synthetic or self.source_kind == "mock") else None
+            self._preview_jpeg = evidence_jpeg
+            captured = time.monotonic()
+            if evidence_jpeg and len(evidence_jpeg) <= EVIDENCE_MAX_BYTES:
+                self._evidence.append((captured, {event["event_id"] for event in events}, evidence_jpeg))
+                self._evidence_bytes += len(evidence_jpeg)
+            self._prune_evidence(captured)
+
+        if evidence_jpeg:
+            with self._jpeg_lock:
+                if not self._stop.is_set() and self._latest_frame is frame:
+                    self._latest_jpeg = evidence_jpeg
 
         # In pure mock:// mode when ONNX detects nothing on synthetic shapes, emit a realistic periodic person/pet heartbeat event
-        if not events and "person" in self.pipeline.enabled and self.source_url.startswith("mock://") and self.frames_processed % 5 == 0:
+        if not events and "person" in self.pipeline.enabled and self.source_url.startswith("mock://") and frame_index % 5 == 0:
             t = now
             px = round(0.5 + 0.25 * math.sin(t * 0.6), 3)
             events.append(
@@ -580,8 +684,10 @@ class StreamSession:
 
         for evt in events:
             self._publish_detection(evt)
-        self.frames_processed += 1
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.wait(10.0):
-            self.publisher.renew_lease(self.stream_id, self.session_id, ttl_sec=30)
+            with self._lease_lock:
+                if self._stop.is_set():
+                    return
+                self.publisher.renew_lease(self.stream_id, self.session_id, ttl_sec=30)

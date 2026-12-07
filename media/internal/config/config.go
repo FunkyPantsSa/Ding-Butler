@@ -34,6 +34,7 @@ type Config struct {
 	ServiceToken         string
 	AnalyzerServiceToken string
 	ONVIFBase            string
+	XiaomiPresetONVIF    string
 	MiCredsPath          string
 	MiCredsKey           string
 	MockFallback         bool
@@ -65,7 +66,7 @@ func Load() Config {
 		RecordDir:            envOr("MEDIA_RECORD_DIR", "./data/segments"),
 		SnapshotDir:          envOr("MEDIA_SNAPSHOT_DIR", "./data/snapshots"),
 		ClipDir:              envOr("MEDIA_CLIP_DIR", "./data/clips"),
-		SegmentSec:           envInt("MEDIA_RECORD_SEGMENT_SEC", 30),
+		SegmentSec:           envInt("MEDIA_RECORD_SEGMENT_SEC", 60),
 		RetainMinutes:        envInt("MEDIA_RECORD_RETAIN_MIN", 120),
 		ArchiveRetainDays:    envInt("MEDIA_RECORD_ARCHIVE_RETAIN_DAYS", 7),
 		FFmpegBin:            envOr("MEDIA_FFMPEG_BIN", ""),
@@ -74,6 +75,7 @@ func Load() Config {
 		ServiceToken:         envOr("MEDIA_SERVICE_TOKEN", ""),
 		AnalyzerServiceToken: strings.TrimSpace(envOr("MEDIA_ANALYZER_SERVICE_TOKEN", envOr("ANALYZER_SERVICE_TOKEN", deriveServiceToken(os.Getenv("BFF_SESSION_SECRET"), "ding-butler/analyzer-service/v1")))),
 		ONVIFBase:            envOr("MEDIA_ONVIF_BASE", "http://127.0.0.1:8891"),
+		XiaomiPresetONVIF:    os.Getenv("MEDIA_XIAOMI_PRESET_ONVIF"),
 		MiCredsPath:          envOr("MEDIA_MI_CREDS_PATH", "./data/mi_creds.json"),
 		MiCredsKey:           envOr("MEDIA_MI_CREDS_KEY", os.Getenv("MEDIA_SIGN_SECRET")),
 		MockFallback:         envBool("MEDIA_MOCK_FALLBACK", true),

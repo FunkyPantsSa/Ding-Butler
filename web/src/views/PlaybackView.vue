@@ -1,7 +1,7 @@
 <template>
   <div class="card playback-page">
     <header class="top-bar">
-      <h2>录像回放</h2>
+      <h1 class="page-title">录像回放</h1>
       <label class="playback-setting"><input v-model="autoStart" type="checkbox" /> 自动开始播放</label>
     </header>
     <div class="playback-filters" aria-label="回放筛选">
@@ -78,7 +78,7 @@
         />
 
         <aside class="alert-panel" aria-labelledby="playback-alert-title">
-          <header class="alert-header"><h3 id="playback-alert-title">关联告警</h3><span class="alert-count">{{ streamEvents.length }}{{ alertsHasMore ? '+' : '' }}</span></header>
+          <header class="alert-header"><h2 id="playback-alert-title">关联告警</h2><span class="alert-count">{{ streamEvents.length }}{{ alertsHasMore ? '+' : '' }}</span></header>
           <div ref="alertList" class="alert-list">
             <button
               v-for="event in alertsNewestFirst"
@@ -116,7 +116,7 @@
         </div>
         <form v-show="showExport" id="recording-export-form" ref="exportForm" class="export-form" @submit.prevent="exportCurrentRange">
           <div class="export-form-heading">
-            <h3>拼接为 MP4</h3>
+            <h2>拼接为 MP4</h2>
             <button v-if="exportableSegments.length" type="button" class="btn compact-btn" :aria-pressed="pickingExportRange" :disabled="exporting" @click="toggleExportPicking">{{ pickingExportRange ? '取消选取' : '在时间轴选取' }}</button>
           </div>
           <p v-if="pickingExportRange || exportPickMessage" class="range-guide" role="status">{{ exportPickMessage || (pickedExportStart === null ? '在时间轴点击起点' : '再点击终点') }}</p>
@@ -763,7 +763,6 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 <style scoped>
 .playback-page { container: playback / inline-size; }
 .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-.top-bar h2 { margin: 0; }
 .playback-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-bottom: 14px; }
 .playback-filters > .filter-field, .playback-filters > .time-range-preset { flex: 0 1 184px; }
 .filter-actions { display: flex; gap: 6px; }
@@ -787,7 +786,7 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .alert-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--border); }
 .alert-header, .alert-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 11px 12px; }
 .alert-header { justify-content: space-between; border-bottom: 1px solid var(--border); }
-.alert-header h3, .export-form-heading h3 { margin: 0; font-size: 14px; }
+.alert-header h2, .export-form-heading h2 { margin: 0; font-size: 14px; }
 .alert-count { min-width: 23px; padding: 2px 6px; border-radius: 6px; background: var(--panel-alt); color: var(--muted); font-size: 11px; text-align: center; }
 .alert-list { flex: 1 1 0; min-height: 100px; padding: 6px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .alert-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto 8px; align-items: center; gap: 7px; width: 100%; min-height: 39px; padding: 6px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; font-size: 12px; cursor: pointer; }

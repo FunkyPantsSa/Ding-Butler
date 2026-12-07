@@ -212,7 +212,7 @@ func (c *qqClient) send(ctx context.Context, cfg QQSettings, summary string) err
 }
 
 func (c *qqClient) sendMessage(ctx context.Context, cfg QQSettings, message qqMessage) error {
-	reply, err := c.authorizedRequest(ctx, cfg, "QQ 告警发送失败", http.MethodPost, cfg.targetPath()+"/messages", message)
+	reply, err := c.authorizedRequest(ctx, cfg, "QQ 消息发送失败", http.MethodPost, cfg.targetPath()+"/messages", message)
 	if err != nil {
 		return err
 	}

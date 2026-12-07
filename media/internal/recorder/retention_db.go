@@ -11,6 +11,7 @@ import (
 const retentionRefTime = `COALESCE(NULLIF(m.end_wall_ms,0), NULLIF(m.start_wall_ms,0), m.created_at)`
 const retentionCalibrationRef = `(m.kind = 'calibration' OR EXISTS (
  SELECT 1 FROM calibrations c WHERE c.snapshot_ref = m.ref_id OR c.snapshot_ref = '/api/media/' || m.ref_id OR c.snapshot_ref = m.path))`
+const retentionStagedMediaRef = `EXISTS (SELECT 1 FROM media_archive_jobs j WHERE j.path=m.path)`
 
 // Finished notification failures are no longer retried. Pending notifications
 // and clips may be leased by another worker, so leave the parent intact until
@@ -18,10 +19,11 @@ const retentionCalibrationRef = `(m.kind = 'calibration' OR EXISTS (
 const retentionEligibleEvent = `b.occurred_at < ? AND b.status IN ('notified','acked','confirmed','false_positive')
  AND NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.business_event_id=b.id AND n.status='pending')
  AND NOT EXISTS (SELECT 1 FROM event_clip_jobs j WHERE j.business_event_id=b.id AND j.status='pending')
- AND NOT EXISTS (SELECT 1 FROM media_refs m WHERE m.business_event_id=b.id AND (` + retentionCalibrationRef + ` OR ` + retentionRefTime + ` >= ?))`
+ AND NOT EXISTS (SELECT 1 FROM media_refs m WHERE m.business_event_id=b.id AND (` + retentionCalibrationRef + ` OR ` + retentionStagedMediaRef + ` OR ` + retentionRefTime + ` >= ?))`
 
-const retentionEligibleRef = `COALESCE(m.business_event_id,'') = '' AND m.kind IN ('snapshot','clip')
+const retentionEligibleRef = `COALESCE(m.business_event_id,'') = '' AND m.kind IN ('snapshot','clip','patrol')
  AND ` + retentionRefTime + ` < ? AND NOT ` + retentionCalibrationRef + `
+ AND NOT ` + retentionStagedMediaRef + `
  AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.path=m.path)
  AND NOT EXISTS (SELECT 1 FROM segment_archives a WHERE a.object_key=m.path)`
 
@@ -204,11 +206,12 @@ func (r *Recorder) retentionPathFacts(ctx context.Context, db retentionQueryer, 
  EXISTS (SELECT 1 FROM media_refs m WHERE m.path=? AND ` + retentionProjectedRefs + `) OR
  EXISTS (SELECT 1 FROM segments g WHERE g.path=?) OR
  EXISTS (SELECT 1 FROM segment_archives a WHERE a.object_key=?) OR
+ EXISTS (SELECT 1 FROM media_archive_jobs j WHERE j.path=?) OR
  EXISTS (SELECT 1 FROM calibrations c LEFT JOIN media_refs m
  ON c.snapshot_ref=m.ref_id OR c.snapshot_ref='/api/media/' || m.ref_id WHERE c.snapshot_ref=? OR m.path=?),
  COALESCE((SELECT MAX(` + retentionRefTime + `) FROM media_refs m WHERE m.path=?),0)`
 	// An empty job ID projects no removals and therefore checks all references.
-	err = db.QueryRowContext(ctx, r.bind(query), key, jobID, key, key, key, key, key).Scan(&protected, &mediaTime)
+	err = db.QueryRowContext(ctx, r.bind(query), key, jobID, key, key, key, key, key, key).Scan(&protected, &mediaTime)
 	return protected || mediaTime >= cutoff, mediaTime, err
 }
 

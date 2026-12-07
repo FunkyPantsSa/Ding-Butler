@@ -1,9 +1,9 @@
 <template>
   <section class="card" aria-labelledby="retention-title">
-    <h2 id="retention-title">统一数据清理</h2>
+    <h3 id="retention-title">统一数据清理</h3>
     <p class="muted">按同一个截止时间清理数据库、本地媒体及临时文件、RustFS。正在写入、等待通知或剪辑的数据，及仍有引用的媒体会受到保护。</p>
     <form class="retention-policy" aria-labelledby="retention-policy-title" @submit.prevent="savePolicy">
-      <h3 id="retention-policy-title">自动清理</h3>
+      <h4 id="retention-policy-title">自动清理</h4>
       <div class="retention-actions">
         <label><input v-model="scheduledEnabled" type="checkbox" :disabled="busy || !policy" /> 每 5 分钟执行</label>
         <label for="scheduled-retention-hours">保留最近</label>
@@ -16,7 +16,7 @@
       <p v-if="policy?.last_issue" role="status" class="warning">{{ scheduleIssueLabels[policy.last_issue] || '上一轮自动清理未启动。' }}</p>
       <p v-if="policyError" role="status" class="warning">暂时无法读取自动清理设置，页面会继续尝试。</p>
     </form>
-    <h3>手动清理</h3>
+    <h4>手动清理</h4>
     <form class="retention-actions" @submit.prevent="previewCleanup">
       <label for="retention-hours">保留最近</label>
       <input id="retention-hours" v-model.number="hours" type="number" min="1" max="87600" step="1" required :disabled="busy" />
@@ -44,7 +44,7 @@
       <button type="button" class="danger" :disabled="busy || !confirmed || !hasCandidates || job?.state === 'running'" @click="startCleanup">确认清理</button>
     </div>
     <div v-if="job" class="retention-job">
-      <h3>{{ job.trigger === 'scheduled' ? '自动清理任务' : '手动清理任务' }} · {{ stateLabels[job.state] }}</h3>
+      <h4>{{ job.trigger === 'scheduled' ? '自动清理任务' : '手动清理任务' }} · {{ stateLabels[job.state] }}</h4>
       <p>保留最近 {{ job.retain_hours }} 小时，截止 {{ formatTime(job.before_ms) }}。</p>
       <p>已清理数据库 {{ job.database.deleted }} 项及其关联记录、本地文件 {{ job.local.deleted }} 个、RustFS 对象 {{ job.rustfs.deleted }} 个。待处理 {{ job.remaining }} 项，跳过 {{ job.skipped }} 项，失败 {{ job.failed }} 项。</p>
       <p v-if="job.state === 'running'" class="muted">关闭页面后任务仍会继续。</p>
@@ -201,6 +201,9 @@ onUnmounted(() => { mounted = false; clearTimeout(poll); reading?.abort() })
 </script>
 
 <style scoped>
+#retention-title { margin: 0 0 8px; font-size: 17px; }
+h4 { margin: 0 0 10px; font-size: 15px; }
+.retention-policy + h4 { margin-top: 16px; }
 .retention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
 .retention-actions input { width: 7.5rem; }
 .retention-policy, .retention-preview, .retention-job { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: .75rem; }

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ding-butler/mi-butler/media/internal/mediapath"
@@ -38,11 +39,14 @@ type Segment struct {
 	Codec       string
 }
 
+const maxSnapshotBytes = 8 << 20
+
 // ErrClipRecordingUnavailable means the requested historical footage cannot be
 // completed by waiting for the active recorder. Retrying cannot fill that gap.
 var ErrClipRecordingUnavailable = errors.New("requested event recording is unavailable")
 
 type streamRecording struct {
+	parent   context.Context
 	cancel   context.CancelFunc
 	ctx      context.Context
 	done     chan struct{}
@@ -56,17 +60,18 @@ type Recorder struct {
 	recordDir     string
 	snapshotDir   string
 	clipDir       string
-	segmentSec    int
 	retainMinutes int
 	mockFallback  bool
 	hasFFmpeg     bool
-	requireAVC    bool
 	ffmpegBin     string
 	h264Encoder   string
 	go2rtcAPI     string
 	go2rtcEnabled bool
 
 	mu                      sync.Mutex
+	processingMu            sync.Mutex
+	processing              RecordingProcessing
+	recordingWorkers        map[string]RecordingWorkerStatus
 	streamState             map[string]streamRecording
 	activeRecordingSessions map[string]struct{}
 	rtspURLs                map[string]string
@@ -80,11 +85,13 @@ type Recorder struct {
 	shutdownCtx             context.Context
 	shutdownCancel          context.CancelFunc
 
-	stor              storage.Storage
-	archiveRetainDays int
-	archiveMu         sync.Mutex
-	archiveWake       chan struct{}
-	compactionMu      sync.Mutex
+	stor               storage.Storage
+	archiveRetainDays  int
+	archiveMu          sync.Mutex
+	archiveWake        chan struct{}
+	compactionMu       sync.Mutex
+	mediaArchiveWake   chan struct{}
+	mediaArchiveRescan atomic.Bool
 
 	segmentFilesMu           sync.RWMutex
 	recordingCleanupMu       sync.Mutex
@@ -115,8 +122,8 @@ func (r *Recorder) SetGo2RTC(base string, enabled bool) {
 	r.go2rtcEnabled = enabled
 }
 
-// SetStorage configures the media storage backend (local disk or S3). Called
-// once at startup; writes are also mirrored to local disk regardless.
+// SetStorage configures the media backend at startup. S3 captures are staged
+// locally until their object has been verified by the archiver.
 func (r *Recorder) SetStorage(s storage.Storage) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -130,45 +137,14 @@ func (r *Recorder) Storage() storage.Storage {
 	return r.stor
 }
 
-// putToStorage best-effort mirrors data to the configured storage backend.
-// Local disk writes are always the fallback, so failures here are logged, not fatal.
-func (r *Recorder) putToStorage(relPath string, data []byte) {
-	st := r.Storage()
-	if st == nil || len(data) == 0 {
-		return
-	}
-	if err := st.Put(relPath, data); err != nil {
-		log.Printf("[recorder] storage mirror failed reason=%s", observability.ErrorKind(err))
-	}
-}
-
-// A locally saved snapshot is usable even if the S3 mirror is slow. Leave time
-// for the caller to receive and attach its path before the RPC deadline.
-func (r *Recorder) mirrorSnapshot(ctx context.Context, path string, data []byte) {
-	s3, ok := r.Storage().(*storage.S3Storage)
-	if !ok {
-		r.putToStorage(path, data)
-		return
-	}
-	deadline := time.Now().Add(time.Second)
-	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Add(-500*time.Millisecond).Before(deadline) {
-		deadline = callerDeadline.Add(-500 * time.Millisecond)
-	}
-	uploadCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	if err := s3.PutContext(uploadCtx, path, data); err != nil {
-		log.Printf("[recorder] snapshot mirror failed reason=%s", observability.ErrorKind(err))
-	}
-}
-
 func (r *Recorder) FetchAnalyzerSnapshot(ctx context.Context, streamID string) ([]byte, bool) {
-	resp, ok := r.fetchAnalyzerSnapshot(ctx, "/snapshot/", streamID)
+	resp, ok := r.fetchAnalyzerSnapshot(ctx, "/snapshot/", streamID, nil)
 	if !ok {
 		return nil, false
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil || !validJPEG(b, false) {
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBytes+1))
+	if err != nil || len(b) > maxSnapshotBytes || !validJPEG(b, false) {
 		return nil, false
 	}
 	return b, true
@@ -197,7 +173,6 @@ func (r *Recorder) FetchRelaySnapshot(ctx context.Context, streamID string) ([]b
 	if response.StatusCode != http.StatusOK {
 		return nil, false
 	}
-	const maxSnapshotBytes = 8 << 20
 	frame, err := io.ReadAll(io.LimitReader(response.Body, maxSnapshotBytes+1))
 	if err != nil || len(frame) > maxSnapshotBytes || !validJPEG(frame, false) {
 		return nil, false
@@ -205,7 +180,7 @@ func (r *Recorder) FetchRelaySnapshot(ctx context.Context, streamID string) ([]b
 	return frame, true
 }
 
-func (r *Recorder) fetchAnalyzerSnapshot(ctx context.Context, route, streamID string) (*http.Response, bool) {
+func (r *Recorder) fetchAnalyzerSnapshot(ctx context.Context, route, streamID string, query url.Values) (*http.Response, bool) {
 	r.mu.Lock()
 	base := r.analyzerHTTPBase
 	token := r.analyzerServiceToken
@@ -213,7 +188,11 @@ func (r *Recorder) fetchAnalyzerSnapshot(ctx context.Context, route, streamID st
 	if base == "" || token == "" {
 		return nil, false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+route+url.PathEscape(streamID), nil)
+	target := base + route + url.PathEscape(streamID)
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, false
 	}
@@ -300,20 +279,29 @@ func NewWithDatabase(opts DatabaseOptions, recordDir, snapshotDir, clipDir strin
 		recordDir:               recordDir,
 		snapshotDir:             snapshotDir,
 		clipDir:                 clipDir,
-		segmentSec:              maxInt(segmentSec, 5),
+		processing:              initialRecordingProcessing(segmentSec),
 		retainMinutes:           maxInt(retainMinutes, 10),
 		mockFallback:            mockFallback,
 		ffmpegBin:               bin,
-		requireAVC:              strings.EqualFold(os.Getenv("MEDIA_RECORD_REQUIRE_H264"), "true"),
 		h264Encoder:             h264Encoder,
 		hasFFmpeg:               bin != "",
 		streamState:             make(map[string]streamRecording),
+		recordingWorkers:        make(map[string]RecordingWorkerStatus),
 		activeRecordingSessions: make(map[string]struct{}),
 		rtspURLs:                make(map[string]string),
 		shutdownCtx:             shutdownCtx,
 		shutdownCancel:          shutdownCancel,
 		archiveRetainDays:       7,
 		archiveWake:             make(chan struct{}, 1),
+		mediaArchiveWake:        make(chan struct{}, 1),
+	}
+	loadCtx, cancelLoad := context.WithTimeout(shutdownCtx, 5*time.Second)
+	loadErr := r.loadRecordingProcessing(loadCtx)
+	cancelLoad()
+	if loadErr != nil {
+		shutdownCancel()
+		_ = db.Close()
+		return nil, fmt.Errorf("read recording processing settings: %w", loadErr)
 	}
 	if err := r.initRecordingCleanupJobs(); err != nil {
 		shutdownCancel()
@@ -389,13 +377,17 @@ func (r *Recorder) EnsureStream(parent context.Context, streamID, rtspURL string
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureStreamLocked(parent, streamID, rtspURL, mockMode, false)
+}
+
+func (r *Recorder) ensureStreamLocked(parent context.Context, streamID, rtspURL string, mockMode, force bool) {
 	if r.closed {
 		return
 	}
 	r.rtspURLs[streamID] = rtspURL
 	var previousDone chan struct{}
 	if current, exists := r.streamState[streamID]; exists {
-		if current.rtspURL == rtspURL && current.mockMode == mockMode && (current.ctx == nil || current.ctx.Err() == nil) {
+		if !force && current.rtspURL == rtspURL && current.mockMode == mockMode && (current.ctx == nil || current.ctx.Err() == nil) {
 			select {
 			case <-current.done:
 			default:
@@ -407,7 +399,7 @@ func (r *Recorder) EnsureStream(parent context.Context, streamID, rtspURL string
 	}
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
-	r.streamState[streamID] = streamRecording{cancel: cancel, ctx: ctx, done: done, rtspURL: rtspURL, mockMode: mockMode}
+	r.streamState[streamID] = streamRecording{parent: parent, cancel: cancel, ctx: ctx, done: done, rtspURL: rtspURL, mockMode: mockMode}
 	r.workers.Add(1)
 	go func() {
 		defer r.workers.Done()
@@ -438,6 +430,7 @@ func (r *Recorder) StopStream(streamID string) {
 	// A concurrent EnsureStream may already have installed a replacement.
 	if latest, exists := r.streamState[streamID]; ok && exists && latest.done == current.done {
 		delete(r.streamState, streamID)
+		delete(r.recordingWorkers, streamID)
 		delete(r.rtspURLs, streamID)
 	}
 	r.mu.Unlock()
@@ -556,11 +549,13 @@ func (r *Recorder) runStreamLoop(ctx context.Context, streamID, rtspURL string, 
 		log.Printf("[recorder] stream directory unavailable stream_id=%q reason=%s", streamID, observability.ErrorKind(err))
 	}
 	started := time.Now()
+	seconds := r.RecordingProcessing().SegmentSeconds
 	defer func() {
 		log.Printf("[recorder] stream stopped stream_id=%q elapsed_ms=%d reason=%s", streamID, time.Since(started).Milliseconds(), observability.ErrorKind(ctx.Err()))
 	}()
 	if r.hasFFmpeg && !mockMode && rtspURL != "" && !strings.HasPrefix(rtspURL, "mock://") {
-		log.Printf("[recorder] stream started stream_id=%q mode=ffmpeg encoder=%s segment_sec=%d", streamID, r.h264Encoder, r.segmentSec)
+		r.setRecordingWorker(streamID, RecordingWorkerStatus{Mode: "probing", SegmentSeconds: seconds})
+		log.Printf("[recorder] stream started stream_id=%q mode=ffmpeg segment_sec=%d", streamID, seconds)
 		r.runFFmpegSegmenter(ctx, streamID, rtspURL, streamDir)
 		return
 	}
@@ -568,13 +563,15 @@ func (r *Recorder) runStreamLoop(ctx context.Context, streamID, rtspURL string, 
 	go2rtcEnabled, go2rtcAPI := r.go2rtcEnabled, r.go2rtcAPI
 	r.mu.Unlock()
 	if go2rtcEnabled && go2rtcAPI != "" && !mockMode && rtspURL != "" && !strings.HasPrefix(rtspURL, "mock://") {
-		log.Printf("[recorder] stream started stream_id=%q mode=go2rtc_mp4 segment_sec=%d", streamID, r.segmentSec)
+		r.setRecordingWorker(streamID, RecordingWorkerStatus{Mode: "go2rtc_mp4", Video: "copy", Audio: "relay", SegmentSeconds: seconds})
+		log.Printf("[recorder] stream started stream_id=%q mode=go2rtc_mp4 segment_sec=%d", streamID, seconds)
 		r.runGo2RTCMp4Loop(ctx, streamID, streamDir, go2rtcAPI)
 		return
 	}
 	// Synthetic segment heartbeat in mock/placeholder mode
-	log.Printf("[recorder] stream started stream_id=%q mode=synthetic segment_sec=%d", streamID, r.segmentSec)
-	ticker := time.NewTicker(time.Duration(r.segmentSec) * time.Second)
+	r.setRecordingWorker(streamID, RecordingWorkerStatus{Mode: "synthetic", Video: "jpeg", SegmentSeconds: seconds})
+	log.Printf("[recorder] stream started stream_id=%q mode=synthetic segment_sec=%d", streamID, seconds)
+	ticker := time.NewTicker(time.Duration(seconds) * time.Second)
 	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {
@@ -601,21 +598,21 @@ func (r *Recorder) runFFmpegSegmenter(ctx context.Context, streamID, rtspURL, st
 		attempt++
 		started := time.Now()
 		tracks := r.probeRecordingTracks(ctx, rtspURL)
-		if !tryCopy {
-			tracks.video = ""
-		}
+		settings := r.RecordingProcessing()
+		tracks = chooseRecordingTracks(tracks, settings.VideoMode, tryCopy)
 		copyVideo := tracks.video == "h264" || tracks.video == "hevc"
 		closed, err := r.recordFFmpegSegments(ctx, streamID, rtspURL, streamDir, tracks)
 		if ctx.Err() == nil {
 			// Retry the native codec on a new connection after one fallback run.
 			tryCopy = true
-			if copyVideo && (closed == 0 || errors.Is(err, errRecordingStalled)) {
+			if settings.VideoMode == "h264" && copyVideo && (closed == 0 || errors.Is(err, errRecordingStalled)) {
 				tryCopy = false
 				log.Printf("[recorder] copy recording stalled stream_id=%q next_mode=transcode", streamID)
 			}
 			if err != nil {
 				log.Printf("[recorder] ffmpeg segmenter failed stream_id=%q attempt=%d elapsed_ms=%d retry_in_sec=3 reason=%s", streamID, attempt, time.Since(started).Milliseconds(), observability.ErrorKind(err))
 			}
+			r.setRecordingWorker(streamID, RecordingWorkerStatus{Mode: "retrying", SegmentSeconds: settings.SegmentSeconds})
 		}
 		select {
 		case <-ctx.Done():
@@ -626,6 +623,7 @@ func (r *Recorder) runFFmpegSegmenter(ctx context.Context, streamID, rtspURL, st
 }
 
 func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, streamDir string, tracks recordingTracks) (int, error) {
+	seconds := r.RecordingProcessing().SegmentSeconds
 	startedAt := time.Now()
 	sessionID := uuid.NewString()
 	pattern := filepath.Join(streamDir, "seg_"+sessionID+"_%06d.mp4")
@@ -636,6 +634,8 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 	codec := "h264"
 	if tracks.video == "hevc" {
 		codec = "hevc"
+	} else if tracks.video == "copy" {
+		codec = "mp4"
 	}
 	manifest := newRecordingManifest(manifestDir, sessionID, startedAt, codec)
 	sessionKey := streamID + "/" + sessionID
@@ -647,18 +647,18 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 		delete(r.activeRecordingSessions, sessionKey)
 		r.mu.Unlock()
 	}()
-	// Transcode H.265 camera feeds to H.264 so every browser can play the
-	// segments; prefer VideoToolbox hardware encoding on macOS.
 	args := []string{"-loglevel", "error"}
 	if strings.HasPrefix(rtspURL, "rtsp://") || strings.HasPrefix(rtspURL, "rtsps://") {
 		args = append(args, "-rtsp_transport", "tcp")
 	}
 	args = append(args, "-i", rtspURL, "-map", "0:v:0", "-map", "0:a:0?")
-	copyVideo := tracks.video == "h264" || tracks.video == "hevc"
+	copyVideo := tracks.video == "h264" || tracks.video == "hevc" || tracks.video == "copy"
 	if tracks.video == "hevc" {
 		args = append(args, "-c:v", "copy", "-tag:v", "hvc1")
-	} else if copyVideo {
+	} else if tracks.video == "h264" {
 		args = append(args, "-c:v", "copy", "-tag:v", "avc1")
+	} else if copyVideo {
+		args = append(args, "-c:v", "copy")
 	} else {
 		args = append(args, r.h264EncodingArgs()...)
 		args = append(args, "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)")
@@ -670,7 +670,7 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 	}
 	args = append(args,
 		"-f", "segment",
-		"-segment_time", fmt.Sprintf("%d", r.segmentSec),
+		"-segment_time", fmt.Sprintf("%d", seconds),
 		"-reset_timestamps", "1",
 		"-segment_format_options", "movflags=+faststart",
 		"-segment_list", manifest.path, "-segment_list_type", "csv",
@@ -693,10 +693,15 @@ func (r *Recorder) recordFFmpegSegments(ctx context.Context, streamID, rtspURL, 
 	}
 	encoder := r.h264Encoder
 	if copyVideo {
-		encoder = "copy-" + tracks.video
+		encoder = "copy-" + codec
 	}
+	audio := "aac-if-present"
+	if tracks.aac {
+		audio = "copy-aac"
+	}
+	r.setRecordingWorker(streamID, RecordingWorkerStatus{Mode: "ffmpeg", Video: encoder, Audio: audio, SegmentSeconds: seconds})
 	log.Printf("[recorder] ffmpeg started stream_id=%q pid=%d encoder=%s", streamID, cmd.Process.Pid, encoder)
-	return r.watchRecordingManifest(ctx, cancel, cmd, streamID, manifest)
+	return r.watchRecordingManifest(ctx, cancel, cmd, streamID, manifest, seconds)
 }
 
 func (r *Recorder) h264EncodingArgs() []string {
@@ -738,6 +743,7 @@ func (r *Recorder) indexFFmpegSegment(ctx context.Context, streamID, streamDir s
 		streamID+"_"+filename, streamID, filepath.ToSlash(relPath), startMS, endMS, startMS, endMS, codec, time.Now().UnixMilli())
 	if err == nil {
 		if count, _ := result.RowsAffected(); count > 0 {
+			r.noteRecordingClosed(streamID)
 			r.wakeRecordingArchiver()
 		}
 	}
@@ -748,12 +754,13 @@ func (r *Recorder) indexFFmpegSegment(ctx context.Context, streamID, streamDir s
 // buffer. Start the next request immediately so a ticker never adds a whole
 // segment of idle time before recording or after a slow request.
 func (r *Recorder) runGo2RTCMp4Loop(ctx context.Context, streamID, streamDir, go2rtcAPI string) {
-	client := &http.Client{Timeout: time.Duration(r.segmentSec)*time.Second + 5*time.Second}
+	seconds := r.RecordingProcessing().SegmentSeconds
+	client := &http.Client{Timeout: time.Duration(seconds)*time.Second + 5*time.Second}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		u := fmt.Sprintf("%s/api/stream.mp4?src=%s&duration=%d", go2rtcAPI, url.QueryEscape(streamID), r.segmentSec)
+		u := fmt.Sprintf("%s/api/stream.mp4?src=%s&duration=%d", go2rtcAPI, url.QueryEscape(streamID), seconds)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return
@@ -813,6 +820,7 @@ func (r *Recorder) runGo2RTCMp4Loop(ctx context.Context, streamID, streamDir, go
 			segID, streamID, relPath, startMS, ms, startMS, ms, "mp4", ms,
 		)
 		if indexErr == nil {
+			r.noteRecordingClosed(streamID)
 			r.wakeRecordingArchiver()
 		} else {
 			log.Printf("[recorder] segment index failed stream_id=%q reason=%s", streamID, observability.ErrorKind(indexErr))
@@ -848,13 +856,14 @@ func (r *Recorder) writeSyntheticSegment(streamID, streamDir string) {
 		return
 	}
 	endMS := now.UnixMilli()
-	startMS := endMS - int64(r.segmentSec)*1000
+	startMS := endMS - int64(r.RecordingProcessing().SegmentSeconds)*1000
 	_, err = r.exec(`INSERT INTO segments
 		(segment_id, stream_id, path, start_pts, end_pts, start_wall_ms, end_wall_ms, codec, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
 		segID, streamID, relPath, startMS, endMS, startMS, endMS, "mjpeg-mock", endMS,
 	)
 	if err == nil {
+		r.noteRecordingClosed(streamID)
 		r.wakeRecordingArchiver()
 	}
 }
@@ -891,10 +900,6 @@ func (r *Recorder) GetSnapshotForPurpose(ctx context.Context, streamID string, p
 	now := time.Now()
 	filename := fmt.Sprintf("%s_%d_%s.jpg", filenamePrefix, now.UnixMilli(), uuid.NewString())
 	relPath := archivedMediaPath(category, streamID, filename, now)
-	absPath := filepath.Join(r.dataRoot(), relPath)
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return "", 0, err
-	}
 
 	r.mu.Lock()
 	rtspURL := r.rtspURLs[streamID]
@@ -905,32 +910,27 @@ func (r *Recorder) GetSnapshotForPurpose(ctx context.Context, streamID string, p
 	// often produces a valid JPEG containing only gray/block artifacts.
 	if rtspURL != "" && rtspURL != fmt.Sprintf("mock://%s", streamID) {
 		if realJpg, ok := r.FetchAnalyzerSnapshot(ctx, streamID); ok && validJPEG(realJpg, true) {
-			if err := os.WriteFile(absPath, realJpg, 0o644); err == nil {
-				r.mirrorSnapshot(ctx, relPath, realJpg)
-				return relPath, now.UnixMilli(), nil
+			if err := r.writeMediaBytes(ctx, relPath, realJpg); err != nil {
+				return "", 0, err
 			}
+			return relPath, now.UnixMilli(), nil
 		}
 	}
 
 	if r.hasFFmpeg && rtspURL != "" && rtspURL != fmt.Sprintf("mock://%s", streamID) {
-		args := []string{"-y", "-loglevel", "error"}
+		var args []string
 		if strings.HasPrefix(rtspURL, "rtsp://") || strings.HasPrefix(rtspURL, "rtsps://") {
 			args = append(args, "-rtsp_transport", "tcp")
 		}
-		tmpPath := absPath + ".tmp.jpg"
-		defer os.Remove(tmpPath)
 		// A fresh decoder may join mid-GOP. Ignore inter-frames and wait for a
 		// keyframe so a successful one-shot capture cannot archive a concealed
 		// gray/block-artifact frame with missing references.
-		args = append(args, "-skip_frame", "nokey", "-i", rtspURL, "-vsync", "0", "-frames:v", "1", "-q:v", "3", tmpPath)
-		cmd := exec.CommandContext(ctx, r.ffmpegBin, args...)
-		if err := cmd.Run(); err == nil {
-			if b, rerr := os.ReadFile(tmpPath); rerr == nil && validJPEG(b, true) {
-				if rerr = os.Rename(tmpPath, absPath); rerr == nil {
-					r.mirrorSnapshot(ctx, relPath, b)
-					return relPath, now.UnixMilli(), nil
-				}
+		args = append(args, "-skip_frame", "nokey", "-i", rtspURL, "-vsync", "0")
+		if data, err := r.ffmpegSnapshotJPEG(ctx, args...); err == nil {
+			if err := r.writeMediaBytes(ctx, relPath, data); err != nil {
+				return "", 0, err
 			}
+			return relPath, now.UnixMilli(), nil
 		}
 	}
 
@@ -943,10 +943,9 @@ func (r *Recorder) GetSnapshotForPurpose(ctx context.Context, streamID string, p
 	if err != nil {
 		return "", 0, err
 	}
-	if err := os.WriteFile(absPath, jpg, 0o644); err != nil {
+	if err := r.writeMediaBytes(ctx, relPath, jpg); err != nil {
 		return "", 0, err
 	}
-	r.mirrorSnapshot(ctx, relPath, jpg)
 	return relPath, now.UnixMilli(), nil
 }
 
@@ -987,10 +986,6 @@ func (r *Recorder) ExportClipWithTiming(ctx context.Context, streamID string, st
 	if endPTS < startPTS {
 		return ExportedClip{}, fmt.Errorf("clip end precedes its start")
 	}
-	if err := r.lockRecordingCleanupFiles(ctx, false); err != nil {
-		return ExportedClip{}, err
-	}
-	defer r.segmentFilesMu.RUnlock()
 	winStart := startPTS - preMS
 	winEnd := endPTS + postMS
 
@@ -1002,7 +997,17 @@ func (r *Recorder) ExportClipWithTiming(ctx context.Context, streamID string, st
 		return ExportedClip{}, err
 	}
 
-	segs, err := r.clipSegments(ctx, streamID, winStart, winEnd)
+	_, err = r.clipSegments(ctx, streamID, winStart, winEnd)
+	if err != nil {
+		return ExportedClip{}, err
+	}
+	// Waiting for a long segment to close should not block archiving or cleanup.
+	// Refresh the index while locking the files used by the export.
+	if err := r.lockRecordingCleanupFiles(ctx, false); err != nil {
+		return ExportedClip{}, err
+	}
+	defer r.segmentFilesMu.RUnlock()
+	segs, err := r.querySegments(ctx, streamID, winStart, winEnd)
 	if err != nil {
 		return ExportedClip{}, err
 	}
@@ -1017,11 +1022,15 @@ func (r *Recorder) ExportClipWithTiming(ctx context.Context, streamID string, st
 	}
 	if len(videos) > 0 {
 		coversEvent := false
+		var recordedEnd int64
 		for _, seg := range videos {
+			recordedEnd = max(recordedEnd, seg.EndWallMS)
 			if seg.StartWallMS <= endPTS && seg.EndWallMS >= startPTS {
 				coversEvent = true
-				break
 			}
+		}
+		if recordedEnd < winEnd {
+			return ExportedClip{}, fmt.Errorf("%w: recordings no longer cover the end of the requested clip window", ErrClipRecordingUnavailable)
 		}
 		if !coversEvent {
 			return ExportedClip{}, fmt.Errorf("%w: recordings do not cover the event time", ErrClipRecordingUnavailable)
@@ -1062,47 +1071,32 @@ func (r *Recorder) ExportClipWithTiming(ctx context.Context, streamID string, st
 	if r.hasFFmpeg && len(segs) > 0 && segs[0].Codec != "mjpeg-mock" {
 		relPath := mp4Path
 		absPath := filepath.Join(r.dataRoot(), relPath)
-		dir := filepath.Join(r.dataRoot(), archivedMediaPath("tmp/clip-concat", streamID, "", now))
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return ExportedClip{}, err
-		}
-		listFile := filepath.Join(dir, clipID+"_concat.txt")
-		var listBody string
+		var concatList strings.Builder
 		for _, s := range segs {
-			// ffmpeg resolves relative entries against the list file's directory,
-			// which is separate from the segment directory. Quote absolute paths
-			// using concat-demuxer escaping so spaces and apostrophes are safe.
-			segmentPath := sourceFiles[s.SegmentID]
-			listBody += fmt.Sprintf("file '%s'\n", strings.ReplaceAll(segmentPath, "'", "'\\''"))
+			writeRecordingConcatEntry(&concatList, sourceFiles[s.SegmentID])
 		}
-		if err := os.WriteFile(listFile, []byte(listBody), 0o644); err != nil {
-			return ExportedClip{}, err
-		}
-		defer os.Remove(listFile)
 		actualStart := max(winStart, segs[0].StartWallMS)
 		durSec := float64(winEnd-actualStart) / 1000.0
 		offsetSec := float64(actualStart-segs[0].StartWallMS) / 1000.0
-		args := []string{"-y", "-loglevel", "error",
-			"-f", "concat", "-safe", "0", "-i", listFile,
+		args := []string{"-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-protocol_whitelist", "pipe,file", "-i", "pipe:0",
 			"-ss", fmt.Sprintf("%.3f", offsetSec),
 			"-t", fmt.Sprintf("%.3f", durSec)}
 		// Decode the requested start instead of stream-copying from between
 		// keyframes. This preserves the first frame and also converts legacy
 		// camera HEVC recordings to a browser-compatible H.264 event clip.
 		args = append(args, r.h264EncodingArgs()...)
+		tmpPath := absPath + ".tmp.mp4"
+		defer os.Remove(tmpPath)
 		args = append(args, "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)",
-			"-c:a", "aac", "-ac", "1", "-b:a", "96k", "-movflags", "+faststart", absPath)
+			"-c:a", "aac", "-ac", "1", "-b:a", "96k", "-movflags", "+faststart", tmpPath)
 		cmd := exec.CommandContext(ctx, r.ffmpegBin, args...)
+		cmd.Stdin = strings.NewReader(concatList.String())
 		if err := cmd.Run(); err != nil {
-			_ = os.Remove(absPath)
 			return ExportedClip{}, fmt.Errorf("assemble recorded clip: %w", err)
 		}
-		data, err := os.ReadFile(absPath)
-		if err != nil || len(data) == 0 {
-			_ = os.Remove(absPath)
-			return ExportedClip{}, fmt.Errorf("assembled clip is missing or empty")
+		if err := r.commitMediaFile(ctx, relPath, tmpPath); err != nil {
+			return ExportedClip{}, err
 		}
-		r.putToStorage(relPath, data)
 		return ExportedClip{ClipID: clipID, Path: relPath, ReadyAtMS: time.Now().UnixMilli(), StartWallMS: actualStart, EndWallMS: winEnd}, nil
 	} else if len(segs) > 0 && segs[0].Codec != "mjpeg-mock" {
 		// A standalone MP4 can be copied only if it contains the entire window.
@@ -1112,10 +1106,9 @@ func (r *Recorder) ExportClipWithTiming(ctx context.Context, streamID string, st
 		if err != nil {
 			return ExportedClip{}, err
 		}
-		if err := os.WriteFile(filepath.Join(r.dataRoot(), mp4Path), data, 0o644); err != nil {
+		if err := r.writeMediaBytes(ctx, mp4Path, data); err != nil {
 			return ExportedClip{}, err
 		}
-		r.putToStorage(mp4Path, data)
 		return ExportedClip{ClipID: clipID, Path: mp4Path, ReadyAtMS: time.Now().UnixMilli(), StartWallMS: segs[0].StartWallMS, EndWallMS: segs[0].EndWallMS}, nil
 	}
 	if len(segs) == 0 && r.isRecordingRealStream(streamID) {
@@ -1124,19 +1117,14 @@ func (r *Recorder) ExportClipWithTiming(ctx context.Context, streamID string, st
 
 	// Mock/placeholder fallback clip (JPEG preview frame when ffmpeg is unavailable)
 	relPath := archivedMediaPath("images/clip-previews", streamID, clipID+".jpg", now)
-	absPath := filepath.Join(r.dataRoot(), relPath)
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return ExportedClip{}, err
-	}
 	pan, tilt := r.position(streamID)
 	jpg, err := RenderSyntheticFrame(streamID, now, pan, tilt)
 	if err != nil {
 		return ExportedClip{}, err
 	}
-	if err := os.WriteFile(absPath, jpg, 0o644); err != nil {
+	if err := r.writeMediaBytes(ctx, relPath, jpg); err != nil {
 		return ExportedClip{}, err
 	}
-	r.putToStorage(relPath, jpg)
 	return ExportedClip{ClipID: clipID, Path: relPath, ReadyAtMS: time.Now().UnixMilli()}, nil
 }
 
@@ -1162,8 +1150,8 @@ func (r *Recorder) clipSegments(ctx context.Context, streamID string, fromMS, to
 	if requestedEnd := time.UnixMilli(toMS); requestedEnd.After(waitStart) {
 		waitStart = requestedEnd
 	}
-	deadline := waitStart.Add(time.Duration(2*r.segmentSec+5) * time.Second)
-	if limit := now.Add(2 * time.Minute); deadline.After(limit) {
+	deadline := waitStart.Add(time.Duration(2*r.RecordingProcessing().SegmentSeconds+5) * time.Second)
+	if limit := now.Add(3 * time.Minute); deadline.After(limit) {
 		deadline = limit
 	}
 	ticker := time.NewTicker(200 * time.Millisecond)

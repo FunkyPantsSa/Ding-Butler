@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"strconv"
 	"sync"
@@ -32,6 +33,7 @@ type Manager struct {
 	scheduledPauses  map[string]bool
 	mediaReady       map[string]bool
 	mediaLifecycleMu sync.Mutex
+	analysisLocks    [32]sync.Mutex
 	calibrationMu    sync.Mutex
 	calibrationLocks map[string]*sync.Mutex
 	failures         *diagnostics.FailureLog
@@ -71,6 +73,7 @@ func (m *Manager) BootstrapStreams(ctx context.Context) {
 }
 
 func (m *Manager) StartStream(ctx context.Context, st store.Stream) (result error) {
+	defer m.lockAnalysis(st.ID)()
 	started := time.Now()
 	analysisOff := m.IsAnalysisOff(ctx, st.ID)
 	defer func() {
@@ -187,6 +190,7 @@ func (m *Manager) openAnalyzerAtSource(ctx context.Context, st store.Stream, int
 // ReloadAnalysis replaces only an already-running analyzer session. Its source
 // was resolved during startup, so live playback and recording are untouched.
 func (m *Manager) ReloadAnalysis(ctx context.Context, st store.Stream) (result error) {
+	defer m.lockAnalysis(st.ID)()
 	started := time.Now()
 	defer func() {
 		log.Printf("[stream] reload analysis completed stream_id=%q code=%s elapsed_ms=%d", st.ID, status.Code(result), time.Since(started).Milliseconds())
@@ -259,20 +263,34 @@ func effectiveAnalysisResolution(resolution string) string {
 
 // StopAnalysis closes the analyzer session for a stream and marks the stream
 // as "analysis off" so the lease patrol does not rebuild it.
-func (m *Manager) StopAnalysis(ctx context.Context, streamID string) {
+func (m *Manager) StopAnalysis(ctx context.Context, streamID string) error {
+	defer m.lockAnalysis(streamID)()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+	defer cancel()
 	log.Printf("[stream] stop analysis requested stream_id=%q", streamID)
 	// Persist the administrative choice before closing the session. Redis loss
 	// must not allow a recovery patrol to silently enable analysis again.
-	logStreamStateError("disable_analysis_sql", streamID, m.st.PutSetting(ctx, "stream:analysis:off:"+streamID, "1"))
+	if err := m.st.PutSetting(ctx, "stream:analysis:off:"+streamID, "1"); err != nil {
+		logStreamStateError("disable_analysis_sql", streamID, err)
+		return fmt.Errorf("save stopped analysis state: %w", err)
+	}
 	if m.rdb != nil {
 		logStreamStateError("disable_analysis", streamID, m.rdb.Set(ctx, "stream:analysis:off:"+streamID, "1", 0).Err())
 	}
+	return m.closeAnalysisSession(ctx, streamID)
+}
+
+func (m *Manager) closeAnalysisSession(ctx context.Context, streamID string) error {
 	if m.analyzerClient != nil {
 		started := time.Now()
 		aCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		_, err := m.analyzerClient.CloseSession(aCtx, &analyzerv1.CloseSessionRequest{StreamId: streamID})
+		sessionID := m.activeAnalyzerSessionID(aCtx, streamID)
+		_, err := m.analyzerClient.CloseSession(aCtx, &analyzerv1.CloseSessionRequest{StreamId: streamID, SessionId: sessionID})
 		cancel()
-		logStreamRPC("analyzer.CloseSession", streamID, "", started, err)
+		logStreamRPC("analyzer.CloseSession", streamID, sessionID, started, err)
+		if err != nil {
+			return fmt.Errorf("close analyzer session: %w", err)
+		}
 	}
 	m.sourceMu.Lock()
 	delete(m.analyzerSessions, streamID)
@@ -280,11 +298,13 @@ func (m *Manager) StopAnalysis(ctx context.Context, streamID string) {
 	if m.rdb != nil {
 		logStreamStateError("delete_session_lease", streamID, m.rdb.Del(ctx, "stream:session:"+streamID, "stream:lease:"+streamID).Err())
 	}
+	return nil
 }
 
 // StartAnalysis re-opens the analyzer session for a stream and clears the
 // "analysis off" marker.
 func (m *Manager) StartAnalysis(ctx context.Context, st store.Stream) (result error) {
+	defer m.lockAnalysis(st.ID)()
 	started := time.Now()
 	defer func() {
 		log.Printf("[stream] start analysis completed stream_id=%q code=%s elapsed_ms=%d", st.ID, status.Code(result), time.Since(started).Milliseconds())
@@ -370,6 +390,7 @@ func (m *Manager) AnalysisActive(ctx context.Context, streamID string) bool {
 }
 
 func (m *Manager) StopStream(ctx context.Context, streamID string) {
+	defer m.lockAnalysis(streamID)()
 	log.Printf("[stream] stop requested stream_id=%q", streamID)
 	m.mediaLifecycleMu.Lock()
 	defer m.mediaLifecycleMu.Unlock()
@@ -463,6 +484,7 @@ func (m *Manager) RunLeasePatrol(ctx context.Context) {
 }
 
 func (m *Manager) pauseScheduledAnalysis(ctx context.Context, id string) {
+	defer m.lockAnalysis(id)()
 	if m.analyzerClient == nil {
 		return
 	}
@@ -473,20 +495,17 @@ func (m *Manager) pauseScheduledAnalysis(ctx context.Context, id string) {
 	if alreadyPaused {
 		return
 	}
-	closeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	_, err := m.analyzerClient.CloseSession(closeCtx, &analyzerv1.CloseSessionRequest{StreamId: id})
-	if err != nil {
+	quiet, err := m.st.QuietHours(ctx)
+	if err != nil || quiet.Mode != "pause_analysis" || !quiet.Active(time.Now()) {
+		return
+	}
+	if err := m.closeAnalysisSession(ctx, id); err != nil {
 		m.logProbe("scheduled_pause", id, err)
 		return
 	}
 	m.sourceMu.Lock()
-	delete(m.analyzerSessions, id)
 	m.scheduledPauses[id] = true
 	m.sourceMu.Unlock()
-	if m.rdb != nil {
-		logStreamStateError("clear_paused_session", id, m.rdb.Del(ctx, "stream:session:"+id, "stream:lease:"+id).Err())
-	}
 }
 
 func (m *Manager) checkLeases(ctx context.Context) {
@@ -541,7 +560,11 @@ func (m *Manager) checkLeases(ctx context.Context) {
 			logStreamStateError("probe_calibration_pending", st.ID, pendingErr)
 		}
 		analysisOff := m.IsAnalysisOff(ctx, st.ID)
-		if pending && !analysisOff {
+		patrolAway, patrolErr := m.st.PatrolViewBlocked(ctx, st.ID, 0)
+		if patrolErr != nil {
+			logStreamStateError("probe_patrol_window", st.ID, patrolErr)
+		}
+		if pending && !analysisOff && !patrolAway && patrolErr == nil {
 			stillPending, resetErr := m.applyPendingCalibration(ctx, st.ID)
 			if resetErr != nil {
 				log.Printf("[stream] calibration reset retry failed stream_id=%q code=%s", st.ID, status.Code(resetErr))
@@ -556,6 +579,7 @@ func (m *Manager) checkLeases(ctx context.Context) {
 		resumeScheduled := m.scheduledPauses[st.ID]
 		m.sourceMu.RUnlock()
 		if analysisOff {
+			m.retryStoppedAnalysis(ctx, st.ID)
 			continue
 		}
 		if resumeScheduled {
@@ -575,6 +599,22 @@ func (m *Manager) checkLeases(ctx context.Context) {
 				log.Printf("[stream] rebuild failed stream_id=%q code=%s", st.ID, status.Code(err))
 			}
 		}
+	}
+}
+
+func (m *Manager) lockAnalysis(id string) func() {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(id))
+	lock := &m.analysisLocks[hash.Sum32()%uint32(len(m.analysisLocks))]
+	lock.Lock()
+	return lock.Unlock
+}
+
+func (m *Manager) retryStoppedAnalysis(ctx context.Context, id string) {
+	defer m.lockAnalysis(id)()
+	off, err := m.analysisOff(ctx, id)
+	if err == nil && off && m.activeAnalyzerSessionID(ctx, id) != "" {
+		m.logProbe("retry_stop_analysis", id, m.closeAnalysisSession(ctx, id))
 	}
 }
 
@@ -635,21 +675,28 @@ func (m *Manager) MovePTZ(ctx context.Context, streamID, cmd string, presetID in
 	}
 	log.Printf("[stream] PTZ completed stream_id=%q accepted=%t calibration_reset_requested=%t", streamID, ack.Ok, ack.Ok)
 	if ack.Ok {
-		if m.rdb != nil {
-			logStreamStateError("invalidate_calibration", streamID, m.rdb.Set(ctx, "stream:calibration:stale:"+streamID, "1", 0).Err())
-		}
-		if m.analyzerClient != nil {
-			started := time.Now()
-			aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
-			_, err := m.analyzerClient.ResetSession(aCtx, &analyzerv1.ResetSessionRequest{StreamId: streamID})
-			aCancel()
-			logStreamRPC("analyzer.ResetSession", streamID, "", started, err)
-		}
+		m.InvalidateCalibrationAfterPTZ(ctx, streamID)
 	}
 	return ack.Ok, ack.Message, nil
 }
 
+func (m *Manager) InvalidateCalibrationAfterPTZ(ctx context.Context, streamID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if m.rdb != nil {
+		logStreamStateError("invalidate_calibration", streamID, m.rdb.Set(ctx, calibrationStaleKey(streamID), "1", 0).Err())
+	}
+	if m.analyzerClient != nil {
+		started := time.Now()
+		_, err := m.analyzerClient.ResetSession(ctx, &analyzerv1.ResetSessionRequest{StreamId: streamID})
+		logStreamRPC("analyzer.ResetSession", streamID, "", started, err)
+	}
+}
+
 func (m *Manager) IsCalibrationStale(ctx context.Context, streamID string) bool {
+	if blocked, err := m.st.PatrolViewBlocked(ctx, streamID, 0); blocked || err != nil {
+		return true
+	}
 	pending, err := m.pendingCalibration(ctx, streamID)
 	if pending || err != nil {
 		return true // Fail closed: an unreadable or pending apply is not current.
@@ -779,9 +826,29 @@ func (m *Manager) verifyAnalyzerSession(ctx context.Context, streamID, sessionID
 	return nil
 }
 
-func (m *Manager) applyPendingCalibration(ctx context.Context, streamID string) (pending bool, result error) {
+func (m *Manager) applyPendingCalibration(ctx context.Context, streamID string) (bool, error) {
+	return m.applyCalibration(ctx, streamID, 0)
+}
+
+func (m *Manager) RestorePatrolCalibration(ctx context.Context, streamID string, version int) (bool, error) {
+	latest, err := m.latestCalibrationVersion(ctx, streamID)
+	if err != nil || latest != version || version <= 0 {
+		return true, err
+	}
+	if err := m.st.MarkLatestCalibrationPending(ctx, streamID); err != nil {
+		return true, err
+	}
+	return m.applyCalibration(ctx, streamID, version)
+}
+
+func (m *Manager) applyCalibration(ctx context.Context, streamID string, patrolVersion int) (pending bool, result error) {
 	unlock := m.lockCalibration(streamID)
 	defer unlock()
+	if patrolVersion == 0 {
+		if blocked, err := m.st.PatrolViewBlocked(ctx, streamID, 0); blocked || err != nil {
+			return true, err
+		}
+	}
 	pending, err := m.pendingCalibration(ctx, streamID)
 	if err != nil || !pending {
 		return pending || err != nil, err
@@ -799,6 +866,9 @@ func (m *Manager) applyPendingCalibration(ctx context.Context, streamID string) 
 		version, err := m.latestCalibrationVersion(ctx, streamID)
 		if err != nil {
 			return true, err
+		}
+		if patrolVersion > 0 && version != patrolVersion {
+			return true, nil
 		}
 		logStreamStateError("mirror_calibration_pending", streamID, m.mirrorPendingCalibration(ctx, streamID, version))
 		off, err := m.analysisOff(ctx, streamID)
@@ -851,6 +921,9 @@ func (m *Manager) completeCalibrationAfterOpen(ctx context.Context, streamID, se
 	defer cancel()
 	unlock := m.lockCalibration(streamID)
 	defer unlock()
+	if blocked, err := m.st.PatrolViewBlocked(ctx, streamID, 0); blocked || err != nil {
+		return
+	}
 	latest, err := m.latestCalibrationVersion(ctx, streamID)
 	if err != nil {
 		logStreamStateError("read_calibration_version", streamID, err)

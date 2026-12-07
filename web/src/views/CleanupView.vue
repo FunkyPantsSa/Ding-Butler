@@ -1,5 +1,6 @@
 <template>
   <div class="cleanup-center">
+    <h2 class="cleanup-title">清理中心</h2>
     <DataRetentionPanel />
     <RecordingManagementPanel />
 
@@ -39,7 +40,8 @@ import RecordingManagementPanel from '../components/RecordingManagementPanel.vue
 
 <style scoped>
 .cleanup-center { display: grid; gap: 20px; min-width: 0; }
-h2, h3 { margin: 0 0 12px; }
+.cleanup-title { margin: 0; }
+h3 { margin: 0 0 12px; font-size: 17px; }
 p, li { font-size: 13px; line-height: 1.8; }
 p { margin: 10px 0 0; }
 a { color: var(--accent); }

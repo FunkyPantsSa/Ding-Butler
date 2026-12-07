@@ -13,10 +13,12 @@ const AlertRulesView = () => import('../views/AlertRulesView.vue')
 const DatabaseView = () => import('../views/DatabaseView.vue')
 const CleanupView = () => import('../views/CleanupView.vue')
 const ModelsView = () => import('../views/ModelsView.vue')
+const PatrolView = () => import('../views/PatrolView.vue')
 const StorageView = () => import('../views/StorageView.vue')
 const RedisView = () => import('../views/RedisView.vue')
 const AnalysisStatusView = () => import('../views/AnalysisStatusView.vue')
 const StreamRelayView = () => import('../views/StreamRelayView.vue')
+const MediaProcessingView = () => import('../views/MediaProcessingView.vue')
 
 export default createRouter({
   history: createWebHistory(),
@@ -30,6 +32,7 @@ export default createRouter({
   },
   routes: [
     { path: '/', name: 'live', component: LiveView },
+    { path: '/patrol', name: 'patrol', component: PatrolView },
     { path: '/cameras', name: 'cameras', component: CamerasView },
     { path: '/events', name: 'events', component: EventsView },
     { path: '/playback', name: 'playback', component: PlaybackView },
@@ -43,12 +46,14 @@ export default createRouter({
           { routeName: 'settings', label: '系统设置' },
           { routeName: 'analysis-service', label: '分析服务' },
           { routeName: 'stream-relay', label: '摄像头中转' },
+          { routeName: 'media-processing', label: '媒体处理' },
         ],
       },
       children: [
         { path: '', name: 'settings', component: SettingsView, props: route => ({ section: typeof route.query.section === 'string' ? route.query.section : undefined }) },
         { path: 'analysis-service', name: 'analysis-service', component: AnalysisStatusView },
         { path: 'stream-relay', name: 'stream-relay', component: StreamRelayView },
+        { path: 'media-processing', name: 'media-processing', component: MediaProcessingView },
       ],
     },
     {

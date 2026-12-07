@@ -26,6 +26,8 @@ import (
 	"github.com/ding-butler/mi-butler/bff/internal/auth"
 	"github.com/ding-butler/mi-butler/bff/internal/config"
 	"github.com/ding-butler/mi-butler/bff/internal/events"
+	"github.com/ding-butler/mi-butler/bff/internal/notify"
+	"github.com/ding-butler/mi-butler/bff/internal/patrol"
 	"github.com/ding-butler/mi-butler/bff/internal/report"
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
@@ -45,12 +47,14 @@ type Handler struct {
 	sse              *events.SSEHub
 	reporter         *report.Generator
 	mediaClient      mediav1.MediaServiceClient
+	alertSnapshots   notify.AlertSnapshots
 	analyzerClient   analyzerv1.AnalyzerServiceClient
 	startedAt        time.Time
 	ruleSimulation   simulationGate
 	logins           loginLimiter
 	databasePreviews databasePreviewRegistry
 	startBackground  func(func(context.Context))
+	startPatrol      bool
 	notifySettingsMu sync.Mutex
 	qqBindingMu      sync.Mutex
 }
@@ -61,6 +65,10 @@ type RouterOption func(*Handler)
 // closing its database and internal clients during shutdown.
 func WithBackgroundRunner(run func(func(context.Context))) RouterOption {
 	return func(h *Handler) { h.startBackground = run }
+}
+
+func WithPatrolWorker() RouterOption {
+	return func(h *Handler) { h.startPatrol = true }
 }
 
 func NewRouter(
@@ -86,12 +94,27 @@ func NewRouter(
 		sse:             sse,
 		reporter:        reporter,
 		mediaClient:     mediaClient,
+		alertSnapshots:  notify.NewAlertSnapshots(st, mediaClient, cfg.MediaInternalBase),
 		analyzerClient:  analyzerClient,
 		startedAt:       time.Now(),
 		startBackground: func(work func(context.Context)) { go work(context.Background()) },
 	}
 	for _, option := range options {
 		option(h)
+	}
+
+	if h.startPatrol {
+		mediaBase := ""
+		if target := h.internalMediaURL("", ""); target != nil {
+			mediaBase = target.String()
+		}
+		service := &patrol.Service{Store: st, Calibration: streamMgr, IO: patrol.Transport{
+			Presets: h.patrolPresets, MediaBase: mediaBase, MediaToken: cfg.MediaServiceTokenValue(),
+			AnalyzerBase: cfg.AnalyzerHTTP, AnalyzerToken: cfg.AnalyzerServiceTokenValue(),
+		}}
+		for _, work := range []func(context.Context){service.Schedule, service.Capture, service.Compare, service.Review} {
+			h.startBackground(work)
+		}
 	}
 
 	if st != nil {
@@ -118,6 +141,8 @@ func NewRouter(
 			priv.Put("/auth/password", h.handleChangePassword)
 			priv.Get("/settings/security", h.handleGetSecuritySettings)
 			priv.Put("/settings/security", h.handlePutSecuritySettings)
+			priv.Get("/settings/media-access", h.handleGetMediaAccess)
+			priv.Put("/settings/media-access", h.handlePutMediaAccess)
 
 			priv.Get("/streams", h.handleListStreams)
 			priv.Post("/streams", h.handleCreateStream)
@@ -131,6 +156,15 @@ func NewRouter(
 			priv.Post("/streams/{id}/mode", h.handleMode)
 			priv.Post("/streams/{id}/analysis-settings", h.handleAnalysisSettings)
 			priv.Get("/streams/{id}/presets", h.handleListPresets)
+			priv.Get("/streams/{id}/xiaomi-presets", h.handleXiaomiPresets)
+			priv.Get("/streams/{id}/patrol-plan", h.handlePatrolPlan)
+			priv.Put("/streams/{id}/patrol-plan", h.handlePatrolPlan)
+			priv.Get("/streams/{id}/patrol-runs", h.handlePatrolRuns)
+			priv.Post("/streams/{id}/patrol-runs", h.handlePatrolRuns)
+			priv.Get("/streams/{id}/patrol-runs/{run_id}", h.handlePatrolRun)
+			priv.Post("/streams/{id}/patrol-runs/{run_id}/stop", h.handlePatrolRun)
+			priv.Post("/streams/{id}/patrol-runs/{run_id}/points/{ordinal}/confirm", h.handlePatrolRun)
+			priv.Post("/streams/{id}/xiaomi-presets", h.handleXiaomiPresets)
 			priv.Put("/streams/{id}/presets", h.handleUpsertPreset)
 			priv.Delete("/streams/{id}/presets/{preset_id}", h.handleDeletePreset)
 			priv.Post("/streams/{id}/presets/{preset_id}/goto", h.handleGotoPreset)
@@ -161,13 +195,15 @@ func NewRouter(
 			priv.Get("/events/stats", h.handleEventStats)
 			priv.Get("/events/stream", h.handleSSE)
 			priv.Get("/events/{id}", h.handleGetEvent)
+			priv.Get("/events/{id}/snapshot", h.handleAlertSnapshot)
 			priv.Post("/events/{id}", h.handleUpdateEvent)
 			priv.Post("/events/clear", h.handleClearEvents)
 
 			priv.Get("/outbox", h.handleListOutbox)
 			priv.Post("/outbox/{id}/retry", h.handleRetryOutbox)
 
-			priv.Get("/media/{ref}", h.handleMediaRedirect)
+			priv.Get("/media/{ref}", h.handleMedia)
+			priv.Get("/live/{format}", h.handleProxiedLive)
 			priv.Get("/reports/daily", h.handleDailyReport)
 
 			priv.Get("/settings/notifications", h.handleGetSettings)
@@ -1002,7 +1038,16 @@ func (h *Handler) handleSetAnalysis(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		h.streamMgr.StopAnalysis(r.Context(), id)
+		if err := h.streamMgr.StopAnalysis(r.Context(), id); err != nil {
+			message := "未能确认停止分析，请重试"
+			if !h.streamMgr.AnalysisActive(r.Context(), id) {
+				message = "已保存停止设置，后台将重试关闭分析会话"
+			}
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error": message, "analysis_active": h.streamMgr.AnalysisActive(r.Context(), id),
+			})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
@@ -1172,17 +1217,28 @@ func (h *Handler) mediaPublicBaseForRequest(r *http.Request) string {
 }
 
 func (h *Handler) handleLiveToken(w http.ResponseWriter, r *http.Request) {
+	settings, err := h.loadMediaAccess(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media access settings unavailable"})
+		return
+	}
 	id := chi.URLParam(r, "id")
 	tok, exp := h.auth.IssueLiveToken(id, 60)
 	mediaBase := h.mediaPublicBaseForRequest(r)
+	liveBase := mediaBase + "/live/"
+	if settings.ProxyEnabled {
+		liveBase = "/api/live/"
+	}
+	query := url.Values{"stream_id": {id}, "token": {tok}}.Encode()
+	webrtcQuery := url.Values{"src": {id}, "token": {tok}}.Encode()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stream_id":  id,
 		"token":      tok,
 		"expires_at": exp,
-		"webrtc_url": fmt.Sprintf("%s/webrtc?src=%s&token=%s", mediaBase, id, tok),
-		"mp4_url":    fmt.Sprintf("%s/live/mp4?stream_id=%s&token=%s", mediaBase, id, tok),
-		"mjpeg_url":  fmt.Sprintf("%s/live/mjpeg?stream_id=%s&token=%s", mediaBase, id, tok),
-		"frame_url":  fmt.Sprintf("%s/live/frame?stream_id=%s&token=%s", mediaBase, id, tok),
+		"webrtc_url": mediaBase + "/webrtc?" + webrtcQuery,
+		"mp4_url":    liveBase + "mp4?" + query,
+		"mjpeg_url":  liveBase + "mjpeg?" + query,
+		"frame_url":  liveBase + "frame?" + query,
 	})
 }
 
@@ -1215,13 +1271,16 @@ func (h *Handler) handleLiveSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refID := "ref_snap_" + randHex(5)
-	_ = h.st.InsertMediaRef(r.Context(), store.MediaRef{
+	if err := h.st.InsertMediaRef(r.Context(), store.MediaRef{
 		RefID:     refID,
 		StreamID:  id,
 		Kind:      kind,
 		Path:      ack.Path,
 		CreatedAt: time.Now().UnixMilli(),
-	})
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save snapshot reference"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ref_id":       refID,
 		"snapshot_url": "/api/media/" + refID,
@@ -1394,6 +1453,7 @@ func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 		return
 	}
+	viewObservedAt := time.Now().UnixMilli()
 	// Try to capture a snapshot from media to store as the base image for this
 	// calibration version. If media is unavailable or fails, snapshotRef stays
 	// empty and the save still proceeds.
@@ -1422,6 +1482,9 @@ func (h *Handler) handlePutCalibration(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if err := h.st.ResolvePatrolWindows(r.Context(), cal.StreamID, viewObservedAt); err != nil {
+		log.Printf("[patrol] could not resolve calibration window reason=%T", err)
 	}
 	h.applySavedCalibration(w, r, cal)
 }
@@ -1596,44 +1659,6 @@ func (h *Handler) handleSSE(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-}
-
-func (h *Handler) handleMediaRedirect(w http.ResponseWriter, r *http.Request) {
-	refID := chi.URLParam(r, "ref")
-	ref, err := h.st.GetMediaRef(r.Context(), refID)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "media ref not found"})
-		return
-	}
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	if h.mediaClient == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media client unavailable"})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	defer cancel()
-	signed, err := h.mediaClient.SignMediaURL(ctx, &mediav1.SignMediaURLRequest{
-		Path:       ref.Path,
-		TtlSeconds: 300,
-	})
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	// S3 presigned URLs are fully self-contained (host + query signature):
-	// redirect straight to them without rewriting the host.
-	if strings.Contains(signed.Url, "X-Amz-") {
-		http.Redirect(w, r, signed.Url, http.StatusFound)
-		return
-	}
-	targetURL := signed.Url
-	if u, err := url.Parse(signed.Url); err == nil {
-		targetURL = h.mediaPublicBaseForRequest(r) + u.RequestURI()
-	}
-	http.Redirect(w, r, targetURL, http.StatusFound)
 }
 
 func (h *Handler) handleDailyReport(w http.ResponseWriter, r *http.Request) {

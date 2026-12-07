@@ -1,4 +1,7 @@
-FROM golang:1.26-alpine AS builder
+ARG GO_BASE_IMAGE=docker.io/library/golang:1.26-alpine
+ARG ALPINE_BASE_IMAGE=docker.io/library/alpine:3.21
+ARG BFF_RUNTIME_IMAGE=runtime-base
+FROM ${GO_BASE_IMAGE} AS builder
 ARG GOPROXY
 WORKDIR /src
 COPY go.work ./
@@ -9,10 +12,14 @@ COPY bff ./bff
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     cd bff && CGO_ENABLED=0 go build -o /out/bff ./cmd/bff
 
-FROM alpine:3.21
+FROM ${ALPINE_BASE_IMAGE} AS runtime-base
 RUN apk add --no-cache ca-certificates wget tzdata
 WORKDIR /app
-COPY --from=builder /out/bff /usr/local/bin/bff
-COPY bff/migrations ./migrations
 EXPOSE 8080
 ENTRYPOINT ["bff"]
+
+FROM ${BFF_RUNTIME_IMAGE}
+WORKDIR /app
+RUN rm -rf /app/migrations
+COPY --from=builder /out/bff /usr/local/bin/bff
+COPY bff/migrations ./migrations

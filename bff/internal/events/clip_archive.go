@@ -15,7 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const clipArchiveTimeout = 90 * time.Second
+const clipArchiveTimeout = 4 * time.Minute
 const recordedSnapshotTimeout = 15 * time.Second
 
 // RunClipArchiver is independent of detection ingestion and notification

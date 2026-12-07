@@ -2,10 +2,11 @@ package recorder
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 
 	"github.com/ding-butler/mi-butler/media/internal/mediapath"
@@ -44,39 +45,62 @@ func (r *Recorder) CaptureRecordedEventSnapshot(ctx context.Context, streamID st
 }
 
 func (r *Recorder) extractRecordedSnapshot(ctx context.Context, segment Segment, wallMS int64) (string, error) {
-	dir, err := os.MkdirTemp(r.dataRoot(), "recording-export-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-	source, err := r.recordingExportFile(ctx, segment, dir)
+	source, cleanup, err := r.recordingSnapshotSource(ctx, segment)
 	if err != nil {
 		return "", fmt.Errorf("read event recording: %w", err)
 	}
+	defer cleanup()
 	offset := float64(wallMS-segment.StartWallMS) / 1000
-	tempImage := filepath.Join(dir, "frame.jpg")
-	cmd := exec.CommandContext(ctx, r.ffmpegBin, "-y", "-loglevel", "error", "-ss", fmt.Sprintf("%.3f", offset),
-		"-i", source, "-map", "0:v:0", "-frames:v", "1", "-q:v", "3", tempImage)
-	if err := cmd.Run(); err != nil {
+	data, err := r.ffmpegSnapshotJPEG(ctx, "-ss", fmt.Sprintf("%.3f", offset), "-i", source, "-map", "0:v:0")
+	if err != nil {
 		return "", fmt.Errorf("extract event frame: %w", err)
-	}
-	data, err := os.ReadFile(tempImage)
-	if err != nil || !validJPEG(data, true) {
-		return "", fmt.Errorf("event recording did not yield a valid JPEG")
 	}
 	wallTime := time.UnixMilli(wallMS)
 	name := fmt.Sprintf("snap_recorded_%d_%s.jpg", wallMS, uuid.NewString())
 	path := archivedMediaPath("images/events", segment.StreamID, name, wallTime)
-	destination := filepath.Join(r.dataRoot(), path)
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	if err := r.writeMediaBytes(ctx, path, data); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(tempImage, 0o644); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tempImage, destination); err != nil {
-		return "", err
-	}
-	r.mirrorSnapshot(ctx, path, data)
 	return path, nil
+}
+
+func (r *Recorder) recordingSnapshotSource(ctx context.Context, segment Segment) (string, func(), error) {
+	local, err := r.localRecordingExportFile(segment)
+	if local != "" || err != nil {
+		return local, func() {}, err
+	}
+	dir, err := os.MkdirTemp(r.dataRoot(), "recording-export-")
+	if err != nil {
+		return "", nil, err
+	}
+	source, err := r.recordingExportFile(ctx, segment, dir)
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", nil, err
+	}
+	return source, func() { os.RemoveAll(dir) }, nil
+}
+
+// Read one JPEG directly from FFmpeg and cap the buffer even on malformed input.
+func (r *Recorder) ffmpegSnapshotJPEG(ctx context.Context, inputArgs ...string) ([]byte, error) {
+	args := append([]string{"-nostdin", "-loglevel", "error"}, inputArgs...)
+	args = append(args, "-frames:v", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1")
+	cmd := exec.CommandContext(ctx, r.ffmpegBin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxSnapshotBytes+1))
+	// On overflow, close the pipe before waiting so FFmpeg cannot block writing.
+	_ = stdout.Close()
+	if err := errors.Join(readErr, cmd.Wait()); err != nil {
+		return nil, err
+	}
+	if len(data) > maxSnapshotBytes || !validJPEG(data, true) {
+		return nil, fmt.Errorf("FFmpeg did not produce a valid JPEG within the size limit")
+	}
+	return data, nil
 }

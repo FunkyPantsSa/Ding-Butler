@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -294,7 +296,11 @@ func (c *Consumer) HandleRawDetection(ctx context.Context, rawJSON string) error
 	if err != nil {
 		return err
 	}
-	stale := pending
+	patrolAway, err := c.st.PatrolViewBlocked(ctx, p.StreamID, p.WallTimeMS)
+	if err != nil {
+		return err
+	}
+	stale := pending || patrolAway
 	if c.rdb != nil && cal != nil {
 		value, redisErr := c.rdb.Get(ctx, "stream:calibration:stale:"+p.StreamID).Result()
 		stale = stale || value == "1" || redisErr != nil && redisErr != redis.Nil
@@ -349,7 +355,7 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 		RuleID:            cand.RuleID,
 		RuleName:          cand.RuleName,
 		RuleVersion:       cand.RuleVersion,
-		TriggerEvidence:   cand.Evidence,
+		TriggerEvidence:   maps.Clone(cand.Evidence),
 	}
 	if ids, ok := cand.Evidence["detection_event_ids"].([]string); ok && len(ids) > 0 {
 		be.DetectionEventIDs = ids
@@ -362,6 +368,18 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 		}
 	}
 	settings := c.notificationSettings(ctx)
+	if be.TriggerEvidence == nil {
+		be.TriggerEvidence = make(map[string]any)
+	}
+	geometry, detectionType, err := c.st.AlertDetectionGeometry(ctx, streamID, detEventID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	evidence := store.AlertSnapshotEvidence{
+		DetectionID: detEventID, BBox: geometry, Type: detectionType,
+		WithBox: !slices.Contains(settings.Channels, notify.QQChannel) || !settings.QQBot.IncludeSnapshot || settings.QQBot.IncludeDetectionBoxes,
+	}
+	be.TriggerEvidence["snapshot"] = evidence
 	payload := map[string]any{
 		"business_event_id": be.ID, "stream_id": be.StreamID, "event_type": be.EventType,
 		"severity": be.Severity, "summary": be.Summary, "occurred_at": be.OccurredAt,
@@ -370,7 +388,6 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 	}
 	outPayload, _ := json.Marshal(payload)
 	items := make([]store.OutboxItem, 0, len(settings.Channels))
-	includeDetectionBoxes := false
 	for _, ch := range settings.Channels {
 		item := store.OutboxItem{
 			ID: "ob_" + randHex(6), BusinessEventID: be.ID, Channel: ch,
@@ -378,7 +395,6 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 		}
 		if ch == notify.QQChannel && settings.QQBot.IncludeSnapshot &&
 			(c.mediaClient != nil || settings.QQBot.WaitForSnapshot) && be.EventType != "test_alert" {
-			includeDetectionBoxes = settings.QQBot.IncludeDetectionBoxes
 			payload["qq_snapshot_target"] = settings.QQBot.TargetFingerprint()
 			withSnapshot, _ := json.Marshal(payload)
 			item.PayloadJSON = string(withSnapshot)
@@ -396,22 +412,29 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 	if c.mediaClient != nil {
 		snapshotStarted := time.Now()
 		mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		snap, snapshotErr := c.mediaClient.GetSnapshot(mCtx, &mediav1.GetSnapshotRequest{
-			StreamId:              streamID,
-			Pts:                   pts,
-			Purpose:               mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT,
-			IncludeDetectionBoxes: includeDetectionBoxes,
-		})
+		request := &mediav1.GetSnapshotRequest{
+			StreamId: streamID,
+			Pts:      pts,
+			Purpose:  mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT,
+		}
+		if geometry != nil {
+			request.AnalysisEventId = detEventID
+		}
+		snap, snapshotErr := c.mediaClient.GetSnapshot(mCtx, request)
 		if snapshotErr != nil {
 			log.Printf("[events] snapshot failed event_id=%q stream_id=%q code=%s elapsed_ms=%d", beID, streamID, status.Code(snapshotErr), time.Since(snapshotStarted).Milliseconds())
 		} else if snap == nil || snap.Path == "" {
 			log.Printf("[events] snapshot unavailable event_id=%q stream_id=%q reason=empty_response elapsed_ms=%d", beID, streamID, time.Since(snapshotStarted).Milliseconds())
 		} else {
+			kind := "snapshot"
+			if request.AnalysisEventId != "" && snap.GetAnalysisFrame() {
+				kind = store.MatchedSnapshotKind
+			}
 			ref := store.MediaRef{
 				RefID:           "ref_snap_" + beID,
 				BusinessEventID: beID,
 				StreamID:        streamID,
-				Kind:            "snapshot",
+				Kind:            kind,
 				Path:            snap.Path,
 				StartPTS:        pts,
 				EndPTS:          pts,
@@ -423,12 +446,6 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 			}
 			if refErr != nil {
 				log.Printf("[events] snapshot reference failed event_id=%q stream_id=%q error_type=%T", beID, streamID, refErr)
-			}
-			if includeDetectionBoxes && snap.GetAnnotatedPath() != "" {
-				ref.RefID, ref.Kind, ref.Path = "ref_snap_boxed_"+beID, "annotated_snapshot", snap.GetAnnotatedPath()
-				if _, err := c.st.InsertEventSnapshotRef(ctx, ref); err != nil {
-					log.Printf("[events] annotated snapshot reference failed event_id=%q error_type=%T", beID, err)
-				}
 			}
 		}
 		cancel()

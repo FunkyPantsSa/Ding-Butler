@@ -36,14 +36,14 @@ type recordingManifest struct {
 
 func newRecordingManifest(dir, session string, started time.Time, codec string) recordingManifest {
 	name := session + "_" + strconv.FormatInt(started.UnixMilli(), 10)
-	if codec == "hevc" {
-		name += "_hevc"
+	if codec == "hevc" || codec == "mp4" {
+		name += "_" + codec
 	}
 	name += ".csv"
 	return recordingManifest{codec: codec, path: filepath.Join(dir, name), session: session, started: started}
 }
 
-func (r *Recorder) watchRecordingManifest(ctx context.Context, stop context.CancelFunc, cmd *exec.Cmd, streamID string, manifest recordingManifest) (int, error) {
+func (r *Recorder) watchRecordingManifest(ctx context.Context, stop context.CancelFunc, cmd *exec.Cmd, streamID string, manifest recordingManifest, seconds int) (int, error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	ticker := time.NewTicker(time.Second)
@@ -86,7 +86,7 @@ func (r *Recorder) watchRecordingManifest(ctx context.Context, stop context.Canc
 				_ = index(read)
 				cancel()
 			}
-			if now.Sub(progressAt) >= max(20*time.Second, time.Duration(r.segmentSec)*3*time.Second+5*time.Second) {
+			if now.Sub(progressAt) >= max(20*time.Second, time.Duration(seconds)*2*time.Second+5*time.Second) {
 				stalled = true
 				stop()
 			}
@@ -173,10 +173,9 @@ func (r *Recorder) recoverRecordingManifests(ctx context.Context) error {
 			}
 			session, started, ok := strings.Cut(strings.TrimSuffix(name, ".csv"), "_")
 			id, idErr := uuid.Parse(session)
-			started, hevc := strings.CutSuffix(started, "_hevc")
 			codec := "h264"
-			if hevc {
-				codec = "hevc"
+			if ms, storedCodec, ok := strings.Cut(started, "_"); ok && (storedCodec == "hevc" || storedCodec == "mp4") {
+				started, codec = ms, storedCodec
 			}
 			ms, msErr := strconv.ParseInt(started, 10, 64)
 			if !ok || idErr != nil || id.String() != session || msErr != nil || ms <= 0 {

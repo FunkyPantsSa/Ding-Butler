@@ -382,6 +382,41 @@ def test_preview_encodes_once_on_demand(monkeypatch):
     assert len(calls) == 1
 
 
+def test_capture_publishes_new_frame_while_preview_is_encoding(monkeypatch):
+    from analyzer import session as module
+    from concurrent.futures import ThreadPoolExecutor
+
+    encode = module.cv2.imencode
+    encoding = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def paused_encode(extension, frame, options):
+        calls.append(frame)
+        if len(calls) == 1:
+            encoding.set()
+            assert release.wait(3)
+        return encode(extension, frame, options)
+
+    monkeypatch.setattr(module.cv2, "imencode", paused_encode)
+    sess = session()
+    sess._update_latest_jpeg(FRAME)
+    new_frame = np.full_like(FRAME, 255)
+    with ThreadPoolExecutor(2) as pool:
+        snapshot = pool.submit(sess.get_latest_camera_jpeg)
+        try:
+            assert encoding.wait(3)
+            pool.submit(sess._update_latest_jpeg, new_frame).result(timeout=1)
+        finally:
+            release.set()
+        old_jpeg = snapshot.result(timeout=3)
+
+    new_jpeg = sess.get_latest_camera_jpeg()
+    assert new_jpeg and old_jpeg and new_jpeg != old_jpeg
+    assert new_jpeg == sess.get_latest_jpeg()
+    assert len(calls) == 2 and calls[0] is FRAME and calls[1] is new_frame
+
+
 def test_hardware_decode_failure_releases_process_and_falls_back(monkeypatch):
     from analyzer import session as module
     sess = session()
@@ -414,7 +449,6 @@ def test_hardware_decode_failure_releases_process_and_falls_back(monkeypatch):
             return True
 
         def retrieve(self):
-            sess._stop.set()
             return True, FRAME
 
         def release(self):
@@ -423,5 +457,12 @@ def test_hardware_decode_failure_releases_process_and_falls_back(monkeypatch):
     monkeypatch.setenv("ANALYZER_VIDEO_DECODER", "vaapi")
     monkeypatch.setattr(module, "IntelCapture", FailedHardware)
     monkeypatch.setattr(module.cv2, "VideoCapture", lambda *args: Software())
+    update = sess._update_latest_jpeg
+
+    def stop_after_publish(*args):
+        update(*args)
+        sess._stop.set()
+
+    monkeypatch.setattr(sess, "_update_latest_jpeg", stop_after_publish)
     sess._decode_loop()
     assert sess.has_frame and closed == ["hardware", "software"]

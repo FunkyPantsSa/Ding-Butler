@@ -155,7 +155,9 @@ func TestPresetProbeEmptyListDoesNotMeanUnsupportedHardware(t *testing.T) {
 
 func TestPresetProbeCloudAndPropertyErrorsAreConservativeAndSanitized(t *testing.T) {
 	for _, tc := range []struct{ name, payload, reason, list string }{
-		{"property missing", `{"code":0,"result":[{"did":"fixture-did","siid":10,"piid":1,"code":-704030003,"message":"test-private-secret"}]}`, "property_unsupported", "unsupported"},
+		{"service missing", `{"code":0,"result":[{"did":"fixture-did","siid":10,"piid":1,"code":-704040002,"message":"test-private-secret"}]}`, "property_unsupported", "unsupported"},
+		{"property missing", `{"code":0,"result":[{"did":"fixture-did","siid":10,"piid":1,"code":-704040003,"message":"test-private-secret"}]}`, "property_unsupported", "unsupported"},
+		{"legacy property missing", `{"code":0,"result":[{"did":"fixture-did","siid":10,"piid":1,"code":-704030003,"message":"test-private-secret"}]}`, "property_unsupported", "unsupported"},
 		{"offline", `{"code":0,"result":[{"did":"fixture-did","siid":10,"piid":1,"code":-704042011,"message":"test-private-secret"}]}`, "device_offline", "unknown"},
 		{"unknown property error", `{"code":0,"result":[{"did":"fixture-did","siid":10,"piid":1,"code":12345,"message":"test-private-secret"}]}`, "cloud_error", "unknown"},
 		{"authentication", `{"code":401,"message":"test-private-secret","result":null}`, "auth_failed", "unknown"},

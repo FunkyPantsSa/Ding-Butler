@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ding-butler/mi-butler/media/internal/config"
@@ -29,16 +30,21 @@ import (
 )
 
 type Server struct {
-	cfg           config.Config
-	rtc           *go2rtc.Manager
-	mi            *miaccount.Manager
-	ptz           *onvif.Client
-	rec           *recorder.Recorder
-	sig           *signer.Signer
-	startedAt     time.Time
-	storageAdmin  *storage.Admin
-	qualityProbes *qualityProbeRegistry
-	presetProbes  presetProbeLimiter
+	cfg                config.Config
+	rtc                *go2rtc.Manager
+	mi                 *miaccount.Manager
+	ptz                *onvif.Client
+	rec                *recorder.Recorder
+	sig                *signer.Signer
+	startedAt          time.Time
+	storageAdmin       *storage.Admin
+	qualityProbes      *qualityProbeRegistry
+	presetProbes       presetProbeLimiter
+	xiaomiPresets      *xiaomiPresetDevices
+	previewAnalyzer    atomic.Uint64
+	previewRelay       atomic.Uint64
+	previewMock        atomic.Uint64
+	previewUnavailable atomic.Uint64
 }
 
 func New(cfg config.Config, rtc *go2rtc.Manager, mi *miaccount.Manager, ptz *onvif.Client, rec *recorder.Recorder, sig *signer.Signer) http.Handler {
@@ -57,6 +63,7 @@ func NewWithContext(ctx context.Context, cfg config.Config, rtc *go2rtc.Manager,
 		sig:       sig,
 		startedAt: time.Now(),
 	}
+	s.xiaomiPresets = newXiaomiPresetDevices(cfg.XiaomiPresetONVIF)
 	s.qualityProbes = newQualityProbeRegistry(ctx, rtc, cfg.FFmpegBin)
 	if rec != nil {
 		s.storageAdmin = storage.NewAdmin(rec.Storage(), rec.MediaReferenced)
@@ -89,10 +96,14 @@ func NewWithContext(ctx context.Context, cfg config.Config, rtc *go2rtc.Manager,
 	mux.HandleFunc("/recordings/cleanup/jobs/", s.handleRecordingCleanupJob)
 	mux.HandleFunc("/recordings/storage", s.handleRecordingStorage)
 	mux.HandleFunc("/recordings/storage/cache", s.handleRecordingCachePolicy)
+	mux.HandleFunc("/recordings/processing", s.handleRecordingProcessing)
 	mux.HandleFunc("/recordings/archive", s.handleRecordingArchive)
 	mux.HandleFunc("/recordings/exports", s.handleRecordingExport)
 	mux.HandleFunc("/streams/diagnostics", s.handleStreamDiagnostics)
 	mux.HandleFunc("/streams/preset-probe", s.handlePresetProbe)
+	mux.HandleFunc("/streams/xiaomi-presets", s.handleXiaomiPresets)
+	mux.HandleFunc("/streams/patrol-frames", s.handlePatrolFrames)
+	mux.HandleFunc("/streams/patrol-image", s.handlePatrolImage)
 	mux.HandleFunc("/streams/probes", s.handleQualityProbes)
 	mux.HandleFunc("/streams/probes/", s.handleQualityProbe)
 	return &qualityProbeHandler{Handler: withRequestLogging(withCORS(s.requireManagementAuth(mux))), probes: s.qualityProbes}
@@ -102,7 +113,7 @@ func NewWithContext(ctx context.Context, cfg config.Config, rtc *go2rtc.Manager,
 // their own short-lived signatures and live tokens.
 func (s *Server) requireManagementAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/discover" || strings.HasPrefix(r.URL.Path, "/mi/") || r.URL.Path == "/storage" || strings.HasPrefix(r.URL.Path, "/storage/") || strings.HasPrefix(r.URL.Path, "/recordings/") || r.URL.Path == "/streams/diagnostics" || r.URL.Path == "/streams/preset-probe" || r.URL.Path == "/streams/probes" || strings.HasPrefix(r.URL.Path, "/streams/probes/") {
+		if r.URL.Path == "/discover" || strings.HasPrefix(r.URL.Path, "/mi/") || r.URL.Path == "/storage" || strings.HasPrefix(r.URL.Path, "/storage/") || strings.HasPrefix(r.URL.Path, "/recordings/") || r.URL.Path == "/streams/diagnostics" || r.URL.Path == "/streams/preset-probe" || strings.HasPrefix(r.URL.Path, "/streams/patrol-") || r.URL.Path == "/streams/xiaomi-presets" || r.URL.Path == "/streams/probes" || strings.HasPrefix(r.URL.Path, "/streams/probes/") {
 			token := s.cfg.MediaServiceTokenValue()
 			want := "Bearer " + token
 			if token == "" || len(r.Header.Values("Authorization")) != 1 || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte(want)) {
@@ -170,16 +181,33 @@ func (s *Server) handleSignedFile(w http.ResponseWriter, r *http.Request) {
 // livePreviewFrame never substitutes a simulated image for a real camera.
 // Mock previews are available only for explicitly registered mock:// sources.
 func (s *Server) livePreviewFrame(ctx context.Context, streamID string) ([]byte, bool) {
+	frame, source := s.resolveLivePreviewFrame(ctx, streamID)
+	switch source {
+	case "analyzer":
+		s.previewAnalyzer.Add(1)
+	case "relay":
+		s.previewRelay.Add(1)
+	case "mock":
+		s.previewMock.Add(1)
+	default:
+		if ctx.Err() == nil {
+			s.previewUnavailable.Add(1)
+		}
+	}
+	return frame, source != ""
+}
+
+func (s *Server) resolveLivePreviewFrame(ctx context.Context, streamID string) ([]byte, string) {
 	if s.rec != nil {
 		if frame, ok := s.rec.FetchAnalyzerSnapshot(ctx, streamID); ok {
-			return frame, true
+			return frame, "analyzer"
 		}
 		if frame, ok := s.rec.FetchRelaySnapshot(ctx, streamID); ok {
-			return frame, true
+			return frame, "relay"
 		}
 	}
 	if ctx.Err() != nil || !s.cfg.MockFallback || s.rtc == nil {
-		return nil, false
+		return nil, ""
 	}
 	for _, stream := range s.rtc.Streams() {
 		if stream.StreamID != streamID || !strings.HasPrefix(stream.Source, "mock://") {
@@ -190,9 +218,12 @@ func (s *Server) livePreviewFrame(ctx context.Context, streamID string) ([]byte,
 			pan, tilt = s.ptz.Position(streamID)
 		}
 		frame, err := recorder.RenderSyntheticFrame(streamID, time.Now(), pan, tilt)
-		return frame, err == nil
+		if err == nil {
+			return frame, "mock"
+		}
+		break
 	}
-	return nil, false
+	return nil, ""
 }
 
 // handleLiveFrame returns a single camera JPEG or an explicit mock preview.

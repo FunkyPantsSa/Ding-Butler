@@ -2,7 +2,7 @@
   <div class="report-wrap">
     <div class="card" :aria-busy="loading">
       <div class="top-bar">
-        <h2 style="margin:0">看护日报</h2>
+        <h1 class="page-title">看护日报</h1>
         <div class="row">
           <input type="date" v-model="dateStr" class="input" aria-label="报告日期" @change="load" />
           <button class="btn btn-primary" :disabled="loading" @click="load">{{ loading ? '生成中…' : '生成 / 刷新' }}</button>
@@ -24,7 +24,7 @@
       </div>
 
       <div v-if="report?.routine_insights?.length" class="insights-box">
-        <strong>作息基线观察</strong>
+        <h2>作息基线观察</h2>
         <ul>
           <li v-for="(item, idx) in report.routine_insights" :key="idx">{{ item }}</li>
         </ul>
@@ -32,11 +32,11 @@
 
       <div v-show="report" class="charts-grid">
         <div class="chart-card">
-          <h4>24 小时活跃度</h4>
+          <h2>24 小时活跃度</h2>
           <div ref="barRef" class="chart-el"></div>
         </div>
         <div class="chart-card">
-          <h4>告警快照</h4>
+          <h2>告警快照</h2>
           <RouterLink v-if="snapshotEvent" :key="snapshotEvent.id" :to="playbackLink(snapshotEvent)" class="snapshot-link">
             <img :src="snapshotEvent.snapshot_url" alt="" @error="unavailableSnapshots.add(snapshotEvent.id)" />
             <span class="snapshot-caption">
@@ -51,7 +51,7 @@
       <div v-if="report" class="md-box" v-html="renderedHtml"></div>
 
       <section v-if="recentEvents" class="recent-events" aria-labelledby="report-recent-events">
-        <h4 id="report-recent-events">最近事件</h4>
+        <h2 id="report-recent-events">最近事件</h2>
         <p v-if="!recentEvents.length" class="muted">当日暂无告警事件</p>
         <ul v-else class="event-list">
           <li v-for="event in recentEvents" :key="event.id">
@@ -113,8 +113,8 @@ const renderedHtml = computed(() => {
   return esc
     .split('\n')
     .map((line) => {
-      if (line.startsWith('# ')) return `<h3 style="margin:0 0 8px 0">${line.slice(2)}</h3>`
-      if (line.startsWith('## ')) return `<h4 style="margin:12px 0 6px 0;color:#7dd3fc">${line.slice(3)}</h4>`
+      if (line.startsWith('# ')) return `<h2 class="report-text-title">${line.slice(2)}</h2>`
+      if (line.startsWith('## ')) return `<h3 class="report-text-section">${line.slice(3)}</h3>`
       const fmt = line
         .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
         .replace(/`(.+?)`/g, '<code style="background:#1e293b;padding:1px 5px;border-radius:4px">$1</code>')
@@ -204,10 +204,11 @@ onUnmounted(() => {
 .stat-box { background: var(--panel-alt); padding: 14px; border-radius: 10px; border: 1px solid var(--border); min-width: 0; }
 .stat-num { font-size: 26px; font-weight: 700; margin-top: 4px; color: var(--accent); overflow-wrap: anywhere; }
 .insights-box { background: rgba(56,189,248,.08); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
+.insights-box h2 { margin: 0; font-size: 15px; }
 .insights-box ul { margin: 6px 0 0 18px; padding: 0; }
 .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-bottom: 16px; }
 .chart-card { background: var(--panel-alt); border-radius: 10px; padding: 12px; border: 1px solid var(--border); min-width: 0; }
-.chart-card h4 { margin: 4px 0 12px; font-size: 15px; overflow-wrap: anywhere; }
+.chart-card h2 { margin: 4px 0 12px; font-size: 15px; }
 .chart-el { height: 240px; width: 100%; min-width: 0; }
 .snapshot-link, .snapshot-empty { min-height: 240px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
 .snapshot-link { display: flex; flex-direction: column; overflow: hidden; color: inherit; text-decoration: none; }
@@ -218,8 +219,10 @@ onUnmounted(() => {
   background: #020617; border: 1px solid var(--border); border-radius: 10px;
   padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.75;
 }
+.md-box :deep(.report-text-title) { margin: 0 0 8px; font-size: 17px; }
+.md-box :deep(.report-text-section) { margin: 12px 0 6px; color: #7dd3fc; font-size: 14px; }
 .recent-events { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-alt); }
-.recent-events h4 { margin: 0 0 10px; font-size: 15px; }
+.recent-events h2 { margin: 0 0 10px; font-size: 15px; }
 .event-list { list-style: none; margin: 0; padding: 0; }
 .event-list li + li { border-top: 1px solid var(--border); }
 .event-link { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px 14px; min-height: 48px; padding: 8px; border-radius: 6px; color: inherit; text-decoration: none; }
@@ -232,7 +235,6 @@ onUnmounted(() => {
 .report-error { color: var(--danger, #f87171); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .top-bar { align-items: flex-start; }
-  .top-bar h2 { font-size: 20px; }
   .top-bar .row { width: 100%; }
   .top-bar .input { flex: 1 1 140px; }
   .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

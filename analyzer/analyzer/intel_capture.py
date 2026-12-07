@@ -59,7 +59,10 @@ class IntelCapture:
             return False, None
         return True, cv2.cvtColor(self.buffer, cv2.COLOR_YUV2BGR_NV12)
 
-    def release(self):
+    def interrupt(self):
         self.proc.kill()
+
+    def release(self):
+        self.interrupt()
         self.proc.stdout.close()
         self.proc.wait()

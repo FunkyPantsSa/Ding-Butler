@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -83,6 +84,47 @@ func TestQQReadSnapshotUsesConfiguredVariant(t *testing.T) {
 	}
 }
 
+func TestNewAlertPageAndQQUseIdenticalSnapshotBytes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:", migrations.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	raw, err := qqTestImage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(raw) }))
+	defer media.Close()
+	worker := NewWorker(st).WithSnapshotSource(qqSnapshotPaths{paths: map[string]string{"images/events/frame.jpg": "/files/images/events/frame.jpg"}}, media.URL)
+	for _, variant := range []struct {
+		id, kind string
+		box      bool
+		wantDraw bool
+	}{
+		{"matched", store.MatchedSnapshotKind, true, true},
+		{"plain", store.MatchedSnapshotKind, false, false},
+		{"unmatched", "snapshot", true, false},
+	} {
+		evt := store.BusinessEvent{ID: variant.id, StreamID: "cam1", EventType: "fire", Severity: "high", Status: "open", DedupKey: variant.id,
+			TriggerEvidence: map[string]any{"snapshot": store.AlertSnapshotEvidence{
+				DetectionID: "trigger", BBox: &store.BBox{X: 0.1, Y: 0.2, W: 0.3, H: 0.4}, Type: "FIRE", WithBox: variant.box,
+			}}}
+		if _, err := st.InsertBusinessEvent(ctx, evt); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.InsertMediaRef(ctx, store.MediaRef{RefID: "ref_snap_" + evt.ID, BusinessEventID: evt.ID, StreamID: evt.StreamID, Kind: variant.kind, Path: "images/events/frame.jpg"}); err != nil {
+			t.Fatal(err)
+		}
+		page := worker.snapshots.ReadForPage(ctx, evt.ID)
+		qq := worker.readAlertSnapshot(ctx, evt.ID, !variant.box)
+		if len(page) == 0 || !bytes.Equal(page, qq) || bytes.Equal(page, raw) == variant.wantDraw {
+			t.Fatalf("%s snapshot mismatch, page=%d bytes, QQ=%d bytes, want annotation=%t", variant.id, len(page), len(qq), variant.wantDraw)
+		}
+	}
+}
+
 func TestQQImagesUseOfficialUploadAndMediaMessage(t *testing.T) {
 	ctx := context.Background()
 	png, err := qqTestImage()
@@ -97,16 +139,28 @@ func TestQQImagesUseOfficialUploadAndMediaMessage(t *testing.T) {
 	if err := st.InsertMediaRef(ctx, store.MediaRef{RefID: "ref_snap_evt", BusinessEventID: "evt", StreamID: "cam1", Kind: "snapshot", Path: "snapshots/test.png"}); err != nil {
 		t.Fatal(err)
 	}
+	_, err = st.InsertBusinessEvent(ctx, store.BusinessEvent{
+		ID: "evt", StreamID: "cam1", EventType: "cat_zone", DedupKey: "evt", DetectionEventIDs: []string{"det-evt"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertDetectionEvent(ctx, store.DetectionEventRow{
+		EventID: "det-evt", StreamID: "cam1", Type: "PET", BBoxJSON: `{"x":0.125,"y":0.25,"w":0.5,"h":0.5}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	target := QQSettings{AppID: "12345", AppSecret: "test-qq-app-secret", TargetType: "group", TargetOpenID: "GROUP_OPENID", IncludeSnapshot: true}
 	for _, tt := range []struct {
-		name, field, event, expectedScope string
-		alterTarget, image, rejectUpload  bool
+		name, field, event, expectedScope       string
+		alterTarget, image, rejectUpload, boxes bool
 	}{
-		{"synthetic test", "qq_image_test_target", "no-camera", "groups", false, true, false},
-		{"signed snapshot", "qq_snapshot_target", "evt", "users", false, true, false},
-		{"missing snapshot falls back to text", "qq_snapshot_target", "missing", "groups", false, false, false},
-		{"changed target only gets text", "qq_snapshot_target", "evt", "groups", true, false, false},
-		{"rejected upload falls back to text", "qq_snapshot_target", "evt", "groups", false, false, true},
+		{"synthetic test", "qq_image_test_target", "no-camera", "groups", false, true, false, false},
+		{"signed snapshot", "qq_snapshot_target", "evt", "users", false, true, false, false},
+		{"stored detection is drawn on snapshot", "qq_snapshot_target", "evt", "groups", false, true, false, true},
+		{"missing snapshot falls back to text", "qq_snapshot_target", "missing", "groups", false, false, false, false},
+		{"changed target only gets text", "qq_snapshot_target", "evt", "groups", true, false, false, false},
+		{"rejected upload falls back to text", "qq_snapshot_target", "evt", "groups", false, false, true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := make(chan string, 4)
@@ -121,8 +175,22 @@ func TestQQImagesUseOfficialUploadAndMediaMessage(t *testing.T) {
 						Data   []byte `json:"file_data"`
 						Direct *bool  `json:"srv_send_msg"`
 					}
-					if r.Header.Get("Authorization") != "QQBot test-token" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Type != 1 || body.Direct == nil || *body.Direct || !bytes.Equal(body.Data, png) {
+					if r.Header.Get("Authorization") != "QQBot test-token" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Type != 1 || body.Direct == nil || *body.Direct {
 						t.Error("invalid image upload")
+					}
+					if tt.boxes {
+						img, err := jpeg.Decode(bytes.NewReader(body.Data))
+						if err != nil {
+							t.Errorf("decode annotated upload: %v", err)
+						} else {
+							red, green, blue, _ := img.At(160, 90).RGBA()
+							outside, _, _, _ := img.At(160, 80).RGBA()
+							if img.Bounds().Dx() != 640 || img.Bounds().Dy() != 360 || red < 0x9000 || green < 0x5000 || blue > 0x6000 || outside > 0x4000 {
+								t.Errorf("uploaded image did not contain the stored pet box at the expected position: %v, (%d, %d, %d), outside red %d", img.Bounds(), red, green, blue, outside)
+							}
+						}
+					} else if !bytes.Equal(body.Data, png) {
+						t.Error("unannotated upload changed the original image")
 					}
 					if tt.rejectUpload {
 						fmt.Fprint(w, `{"err_code":304080}`)
@@ -148,6 +216,7 @@ func TestQQImagesUseOfficialUploadAndMediaMessage(t *testing.T) {
 			}))
 			defer media.Close()
 			cfg := target
+			cfg.IncludeDetectionBoxes = tt.boxes
 			if tt.expectedScope == "users" {
 				cfg.TargetType = "private"
 			}

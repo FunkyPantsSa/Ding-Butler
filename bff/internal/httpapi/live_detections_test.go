@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ding-butler/mi-butler/bff/internal/auth"
@@ -19,6 +20,50 @@ func TestLiveDetectionsRequireBrowserAuthentication(t *testing.T) {
 	modelProxyRouter("http://127.0.0.1:1", false).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/streams/cam1/live-detections", nil))
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated live detections returned %d", recorder.Code)
+	}
+}
+
+func TestAlertSnapshotRequiresBrowserAuthentication(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	modelProxyRouter("http://127.0.0.1:1", false).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/events/event1/snapshot", nil))
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated alert snapshot returned %d", recorder.Code)
+	}
+}
+
+func TestLivePreviewProxyReturnsOnlyTheMatchingFreshImage(t *testing.T) {
+	var currentAge atomic.Int64
+	currentAge.Store(20)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("image") != "1" || r.URL.Query().Get("after") != "session:1" || r.URL.Query().Has("url") {
+			t.Errorf("unexpected preview query: %s", r.URL.RawQuery)
+		}
+		wall, age := int64(1000), currentAge.Load()
+		_ = json.NewEncoder(w).Encode(liveDetectionFrame{
+			StreamID: "cam1", SessionID: "session", AnalysisActive: true, WallTimeMS: &wall, FrameAgeMS: &age,
+			FrameID: "session:2", JPEG: "AA==", ConfidenceThreshold: 0.5, Detections: []json.RawMessage{},
+		})
+	}))
+	defer upstream.Close()
+	_, _, st, rdb, cleanup := setupTestRouter(t)
+	defer cleanup()
+	cfg := config.Config{AnalyzerHTTP: upstream.URL, AuthOptional: true}
+	router := NewRouter(cfg, st, rdb, auth.New("fixture", "fixture", "admin", "fixture", true), nil, nil, nil, nil, nil, nil)
+	request := func() liveDetectionFrame {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/streams/cam1/live-detections?image=1&after=session%3A1&url=ignored", nil))
+		var result liveDetectionFrame
+		if recorder.Code != http.StatusOK || json.Unmarshal(recorder.Body.Bytes(), &result) != nil {
+			t.Fatalf("live preview returned %d %s", recorder.Code, recorder.Body)
+		}
+		return result
+	}
+	if result := request(); result.FrameID != "session:2" || result.JPEG != "AA==" {
+		t.Fatalf("image was detached from result: %+v", result)
+	}
+	currentAge.Store(3001)
+	if result := request(); result.FrameID != "" || result.JPEG != "" {
+		t.Fatal("stale image was forwarded")
 	}
 }
 

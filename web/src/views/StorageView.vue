@@ -1,7 +1,10 @@
 <template>
   <div class="management-view admin-dashboard storage-dashboard">
     <header class="card admin-hero">
-      <div><h2>{{ overview?.driver === 's3' ? 'RustFS / S3 对象存储' : '媒体存储' }}</h2><p class="muted">项目媒体用量、文件目录与清理状态</p></div>
+      <div>
+        <h2>对象存储</h2>
+        <p class="muted"><template v-if="overview">{{ overview.driver === 's3' ? 'RustFS / S3' : '本地存储' }} · </template>项目媒体用量、文件目录与清理状态</p>
+      </div>
       <div class="admin-refresh">
         <time v-if="loadedAt" :datetime="new Date(loadedAt).toISOString()">上次更新 {{ formatTime(loadedAt) }}</time>
         <button class="btn" :disabled="loading || objectsLoading || cleaning" @click="refresh">{{ loading || objectsLoading ? '刷新中…' : '刷新数据' }}</button>
@@ -29,7 +32,7 @@
           <tr v-for="item in visibleObjects" :key="item.key"><td class="key-cell"><button class="folder-button" type="button" :aria-pressed="selectedObject?.key === item.key" @click="selectedObject = item"><span aria-hidden="true">📄</span><code>{{ fileName(item.key) }}</code></button></td><td class="nowrap">{{ kindLabel(item.kind) }}</td><td class="nowrap">{{ formatBytes(item.size_bytes) }}</td><td class="nowrap">{{ formatTime(item.last_modified) }}</td><td><span :class="['badge', item.protected || item.referenced ? 'badge-neutral' : 'badge-low']">{{ cleanupLabel(item) }}</span><small v-if="item.protection_reason" class="muted protection-reason">{{ protectionLabel(item.protection_reason) }}</small></td></tr>
         </tbody></table></div>
         <div v-if="selectedObject" class="admin-detail">
-          <div class="top-bar"><div><h3>对象详情</h3><code>{{ selectedObject.key }}</code></div><button class="btn" type="button" @click="selectedObject = null">关闭</button></div>
+          <div class="top-bar"><div><h4 class="detail-title">对象详情</h4><code>{{ selectedObject.key }}</code></div><button class="btn" type="button" @click="selectedObject = null">关闭</button></div>
           <dl class="admin-facts"><div><dt>文件大小</dt><dd>{{ formatCount(selectedObject.size_bytes) }} B</dd></div><div><dt>用途</dt><dd>{{ kindLabel(selectedObject.kind) }}</dd></div><div><dt>最后修改</dt><dd>{{ formatTime(selectedObject.last_modified) }}</dd></div><div><dt>清理条件</dt><dd>{{ selectedObject.protection_reason ? protectionLabel(selectedObject.protection_reason) : cleanupLabel(selectedObject) }}</dd></div></dl>
         </div>
         <p v-if="objectPage.partial" class="warning">{{ objectPageWarning }}</p>

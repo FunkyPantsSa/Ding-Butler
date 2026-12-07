@@ -99,7 +99,19 @@ function liveToken(id, suffix = '') {
 
 function liveDetections(id, overrides = {}) {
   return { stream_id: id, session_id: 'test-session', analysis_active: true, frame_age_ms: 0,
-    wall_time_ms: Date.now(), frame_width: 800, frame_height: 640, confidence_threshold: 0.5, detections: [], ...overrides }
+    wall_time_ms: Date.now(), frame_width: 800, frame_height: 640, confidence_threshold: 0.5,
+    frame_id: `${id}:1`, jpeg: 'AA==', detections: [], ...overrides }
+}
+
+function presentAnalyzedFrame(state) {
+  const frame = state.analyzedFrames.value.at(-1)
+  assert.ok(frame)
+  mockJPEGCanvas(state)
+  state.showAnalyzedFrame(frame, { currentTarget: { src: frame.url, naturalWidth: 800, naturalHeight: 640 } })
+}
+
+function mockJPEGCanvas(state) {
+  state.jpegCanvasRef.value = { width: 1920, height: 1080, getContext: () => ({ drawImage() {}, fillRect() {}, clearRect() {} }) }
 }
 
 function liveComponent(apiOverrides = {}, globals = {}, mock = false) {
@@ -127,6 +139,18 @@ function mockVideo(src, released = []) {
     removeAttribute(name) { released.push(`remove:${name}`); this.src = '' },
     load() { released.push('load') },
   })
+}
+
+function liveVideoSource(state) {
+  return state.videoPlayers.value[0]?.src ?? ''
+}
+
+function attachLiveVideo(state, released, index = 0) {
+  const player = state.videoPlayers.value[index]
+  const video = mockVideo(player.src, released)
+  state.setVideoElement(player.id, video)
+  video.emit = (event) => state[event](player, { currentTarget: video })
+  return video
 }
 
 function objectUrls() {
@@ -494,7 +518,9 @@ test('live camera changes reject detections and presets from the previous camera
     getLiveDetections: async id => liveDetections(id),
   }
   const { state, hooks } = component('src/views/LiveView.vue', api, store)
+  state.showDetectionBoxes.value = true
   await hooks.mounted[0]()
+  presentAnalyzedFrame(state)
   const oldPresets = deferred()
   const oldDetections = deferred()
   api.getPresets = (id) => id === 'A' ? oldPresets.promise : Promise.resolve({ presets: [{ preset_id: 2, name: 'B preset' }] })
@@ -508,6 +534,7 @@ test('live camera changes reject detections and presets from the previous camera
   oldDetections.resolve(liveDetections('A', { detections: [{ event_id: 'A detection', type: 'PERSON', confidence: 0.9, bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.4 } }] }))
   await Promise.all([presetRequest, detectionRequest])
   assert.equal(state.presets.value[0].name, 'B preset')
+  presentAnalyzedFrame(state)
   assert.equal(state.boxes.value[0].event_id, 'B detection')
   for (const unmount of hooks.unmounted) unmount()
 })
@@ -536,6 +563,7 @@ test('live detection box preference persists, pauses requests, and rejects repli
 
   loaded.state.showDetectionBoxes.value = true
   await flushAsync()
+  presentAnalyzedFrame(loaded.state)
   assert.equal(loaded.state.boxes.value[0].event_id, 'late')
   loaded.api.getLiveDetections = async id => liveDetections(id, { analysis_active: false })
   await loaded.state.loadDetections()
@@ -558,15 +586,13 @@ test('live boxes use the current inference frame, filter invalid results, and fo
   ] }) })
   t.after(() => disposeComponent(loaded))
   loaded.store.streams[0].analysis_active = true
+  loaded.state.showDetectionBoxes.value = true
   await loaded.hooks.mounted[0]()
   await flushAsync()
+  loaded.state.videoBoxRef.value = vue.markRaw({ clientWidth: 960, clientHeight: 540 })
+  presentAnalyzedFrame(loaded.state)
   assert.deepEqual(plain(loaded.state.boxes.value.map(box => box.event_id)), ['smoke', 'new-position', 'pet'])
 
-  loaded.state.videoBoxRef.value = vue.markRaw({ clientWidth: 960, clientHeight: 540 })
-  loaded.state.frameUrl.value = 'blob:frame'
-  const frame = vue.markRaw({ src: 'blob:frame', naturalWidth: 800, naturalHeight: 640 })
-  loaded.state.frameRef.value = frame
-  loaded.state.onFrameLoaded({ currentTarget: frame })
   assert.deepEqual(plain(loaded.state.overlayStyle.value), { left: '142.5px', top: '0px', width: '675px', height: '540px' })
   loaded.state.videoBoxRef.value.clientWidth = 600
   loaded.state.videoBoxRef.value.clientHeight = 600
@@ -578,9 +604,10 @@ test('live boxes use the current inference frame, filter invalid results, and fo
   assert.ok(Math.abs(parseFloat(clipped.width) - 20) < 0.001)
   assert.equal(clipped.height, '40%')
 
-  loaded.api.getLiveDetections = async id => liveDetections(id, { detections: [] })
+  loaded.api.getLiveDetections = async id => liveDetections(id, { frame_id: `${id}:2`, detections: [] })
   await loaded.state.loadDetections()
-  assert.deepEqual(plain(loaded.state.boxes.value), [], 'an empty inference frame clears previous targets immediately')
+  presentAnalyzedFrame(loaded.state)
+  assert.deepEqual(plain(loaded.state.boxes.value), [], 'an empty inference image clears previous targets when displayed')
   loaded.api.getLiveDetections = async id => liveDetections(id, { frame_age_ms: 4000, detections: [detection('stale-frame', 'p1', now)] })
   await loaded.state.loadDetections()
   assert.deepEqual(plain(loaded.state.boxes.value), [], 'server frame age controls expiry independently of the browser clock')
@@ -592,25 +619,23 @@ test('live camera switches release the old video and ignore its late media event
   const { state, store, hooks } = loaded
   await hooks.mounted[0]()
   const released = []
-  const oldVideo = mockVideo(state.mp4Src.value, released)
-  state.videoRef.value = oldVideo
-  state.onVideoLoaded({ currentTarget: oldVideo })
+  const oldVideo = attachLiveVideo(state, released)
+  oldVideo.emit('onVideoLoaded')
   assert.equal(state.videoReady.value, true)
 
   store.activeStreamId = 'B'
   await flushAsync()
   assert.deepEqual(released, ['pause', 'remove:src', 'load'])
   assert.equal(state.videoRef.value, null)
-  assert.equal(state.mp4Src.value, '/live/B.mp4')
+  assert.equal(liveVideoSource(state), '/live/B.mp4')
 
-  const newVideo = mockVideo(state.mp4Src.value)
-  state.videoRef.value = newVideo
-  state.onVideoLoaded({ currentTarget: oldVideo })
+  const newVideo = attachLiveVideo(state)
+  oldVideo.emit('onVideoLoaded')
   assert.equal(state.videoReady.value, false)
-  state.onVideoLoaded({ currentTarget: newVideo })
+  newVideo.emit('onVideoLoaded')
   assert.equal(state.videoReady.value, true)
-  state.onVideoError({ currentTarget: oldVideo })
-  assert.equal(state.mp4Src.value, '/live/B.mp4')
+  oldVideo.emit('onVideoError')
+  assert.equal(liveVideoSource(state), '/live/B.mp4')
   assert.equal(state.videoReady.value, true)
 })
 
@@ -620,7 +645,7 @@ test('changing Xiaomi quality restarts the current player even when the camera i
   t.after(() => disposeComponent(loaded))
   await loaded.hooks.mounted[0]()
   const released = []
-  loaded.state.videoRef.value = mockVideo(loaded.state.mp4Src.value, released)
+  attachLiveVideo(loaded.state, released)
   loaded.state.videoStats.value.width = 800
   loaded.state.videoStats.value.height = 640
   const before = tokens
@@ -628,7 +653,7 @@ test('changing Xiaomi quality restarts the current player even when the camera i
   assert.equal(tokens, before + 1)
   assert.deepEqual(released, ['pause', 'remove:src', 'load'])
   assert.equal(loaded.state.videoStats.value.width, 0)
-  assert.match(loaded.state.mp4Src.value, new RegExp(`-${tokens}\\.mp4$`))
+  assert.match(liveVideoSource(loaded.state), new RegExp(`-${tokens}\\.mp4$`))
 })
 
 test('live MP4 reconnects before its token expires while periodic frame renewal preserves the playing connection', async (t) => {
@@ -638,30 +663,36 @@ test('live MP4 reconnects before its token expires while periodic frame renewal 
   }, { Date: class extends Date { static now() { return now } } })
   t.after(() => disposeComponent(loaded))
   await loaded.hooks.mounted[0]()
-  const released = [], video = mockVideo(loaded.state.mp4Src.value, released)
-  loaded.state.videoRef.value = video
-  loaded.state.onVideoLoaded({ currentTarget: video })
-  const initialURL = loaded.state.mp4Src.value
-  const initialTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  const released = [], video = attachLiveVideo(loaded.state, released)
+  video.emit('onVideoLoaded')
+  const initialURL = liveVideoSource(loaded.state)
+  const initialTimer = [...loaded.timerDelays].find(([, delay]) => delay === 55_000)?.[0]
   assert.ok(initialTimer)
 
   now += 45_000
   const periodicRefresh = [...loaded.intervalDelays].find(([, delay]) => delay === 45_000)?.[0]
-  await loaded.intervals.get(periodicRefresh)()
+  loaded.intervals.get(periodicRefresh)()
+  await flushAsync()
   assert.equal(calls, 2)
-  assert.equal(loaded.state.mp4Src.value, initialURL)
+  assert.equal(liveVideoSource(loaded.state), initialURL)
   assert.equal(loaded.timers.has(initialTimer), true)
   assert.equal(loaded.state.videoReady.value, true)
   assert.deepEqual(released, [])
 
-  now += 14_000
-  await fireTimeouts(loaded, 59_000)
+  now += 10_000
+  await fireTimeouts(loaded, 55_000)
   assert.equal(calls, 3)
-  assert.equal(loaded.state.mp4Src.value, '/live/A-3.mp4')
+  assert.equal(liveVideoSource(loaded.state), initialURL)
+  assert.equal(loaded.state.videoPlayers.value[1].src, '/live/A-3.mp4')
+  assert.deepEqual(released, [])
+  assert.equal(loaded.state.videoReady.value, true)
+
+  attachLiveVideo(loaded.state, undefined, 1).emit('onVideoLoaded')
+  assert.equal(liveVideoSource(loaded.state), '/live/A-3.mp4')
   assert.deepEqual(released, ['pause', 'remove:src', 'load'])
-  assert.equal(loaded.state.videoReady.value, false)
+  assert.equal(loaded.state.videoReady.value, true)
   assert.equal(loaded.timers.has(initialTimer), false)
-  assert.equal([...loaded.timerDelays.values()].includes(59_000), true)
+  assert.equal([...loaded.timerDelays.values()].includes(55_000), true)
 })
 
 test('camera switches and unmount clear MP4 expiry timers and reject already queued expiry callbacks', async () => {
@@ -670,12 +701,14 @@ test('camera switches and unmount clear MP4 expiry timers and reject already que
     getLiveToken: async id => ({ ...liveToken(id, `-${++calls}`), expires_at: now + 60_000 }),
   }, { Date: class extends Date { static now() { return now } } })
   await loaded.hooks.mounted[0]()
-  const firstTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  attachLiveVideo(loaded.state).emit('onVideoLoaded')
+  const firstTimer = [...loaded.timerDelays].find(([, delay]) => delay === 55_000)?.[0]
   const oldCallback = loaded.timers.get(firstTimer)
   loaded.store.activeStreamId = 'B'
   await flushAsync()
   assert.equal(loaded.timers.has(firstTimer), false)
-  const currentTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
+  attachLiveVideo(loaded.state).emit('onVideoLoaded')
+  const currentTimer = [...loaded.timerDelays].find(([, delay]) => delay === 55_000)?.[0]
   assert.ok(currentTimer)
   oldCallback(); await flushAsync()
   assert.equal(calls, 2)
@@ -685,7 +718,7 @@ test('camera switches and unmount clear MP4 expiry timers and reject already que
   assert.equal(loaded.timers.size, 0)
   currentCallback(); await flushAsync()
   assert.equal(calls, 2)
-  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(liveVideoSource(loaded.state), '')
 })
 
 test('a current live video ending reconnects immediately and stale ended events cannot restart the replacement', async (t) => {
@@ -695,37 +728,34 @@ test('a current live video ending reconnects immediately and stale ended events 
   }, { Date: class extends Date { static now() { return now } } })
   t.after(() => disposeComponent(loaded))
   await loaded.hooks.mounted[0]()
-  const oldVideo = mockVideo(loaded.state.mp4Src.value)
-  loaded.state.videoRef.value = oldVideo
-  loaded.state.onVideoLoaded({ currentTarget: oldVideo })
-  const oldTimer = [...loaded.timerDelays].find(([, delay]) => delay === 59_000)?.[0]
-  loaded.state.onVideoEnded({ currentTarget: oldVideo })
+  const oldVideo = attachLiveVideo(loaded.state)
+  oldVideo.emit('onVideoLoaded')
+  const oldTimer = [...loaded.timerDelays].find(([, delay]) => delay === 55_000)?.[0]
+  oldVideo.emit('onVideoEnded')
   await flushAsync()
   assert.equal(calls, 2)
-  assert.equal(loaded.state.mp4Src.value, '/live/A-2.mp4')
+  assert.equal(liveVideoSource(loaded.state), '/live/A-2.mp4')
   assert.equal(loaded.timers.has(oldTimer), false)
-  const newVideo = mockVideo(loaded.state.mp4Src.value)
-  loaded.state.videoRef.value = newVideo
-  loaded.state.onVideoEnded({ currentTarget: oldVideo })
+  const newVideo = attachLiveVideo(loaded.state)
+  oldVideo.emit('onVideoEnded')
   await flushAsync()
   assert.equal(calls, 2)
-  loaded.state.onVideoEnded({ currentTarget: newVideo })
+  newVideo.emit('onVideoEnded')
   await flushAsync()
   assert.equal(calls, 3)
-  assert.equal(loaded.state.mp4Src.value, '/live/A-3.mp4')
+  assert.equal(liveVideoSource(loaded.state), '/live/A-3.mp4')
 })
 
 test('live metadata without a decoded frame keeps the JPEG fallback visible', async (t) => {
   const loaded = liveComponent()
   t.after(() => disposeComponent(loaded))
   await loaded.hooks.mounted[0]()
-  const video = mockVideo(loaded.state.mp4Src.value)
+  const video = attachLiveVideo(loaded.state)
   video.readyState = 1
-  loaded.state.videoRef.value = video
-  loaded.state.onVideoLoaded({ currentTarget: video })
+  video.emit('onVideoLoaded')
   assert.equal(loaded.state.videoReady.value, false)
   video.readyState = 2
-  loaded.state.onVideoLoaded({ currentTarget: video })
+  video.emit('onVideoLoaded')
   assert.equal(loaded.state.videoReady.value, true)
 })
 
@@ -746,9 +776,8 @@ test('live MP4 playback cancels pending JPEG work and rejects its late response 
   await loaded.hooks.mounted[0]()
   await flushAsync()
   assert.equal(requests.length, 1)
-  const video = mockVideo(loaded.state.mp4Src.value)
-  loaded.state.videoRef.value = video
-  loaded.state.onVideoLoaded({ currentTarget: video })
+  const video = attachLiveVideo(loaded.state)
+  video.emit('onVideoLoaded')
   assert.equal(requests[0].signal.aborted, true)
   body.resolve({ label: 'late-hidden-frame' })
   await flushAsync()
@@ -774,9 +803,8 @@ test('live MP4 playback releases the JPEG image and suppresses polling across to
   await loaded.hooks.mounted[0]()
   await flushAsync()
   assert.equal(loaded.state.frameUrl.value, 'blob:startup-preview')
-  const video = mockVideo(loaded.state.mp4Src.value)
-  loaded.state.videoRef.value = video
-  loaded.state.onVideoLoaded({ currentTarget: video })
+  const video = attachLiveVideo(loaded.state)
+  video.emit('onVideoLoaded')
   await flushAsync()
   assert.equal(loaded.state.frameUrl.value, '')
   assert.deepEqual(urls.revoked, ['blob:startup-preview'])
@@ -788,7 +816,7 @@ test('live MP4 playback releases the JPEG image and suppresses polling across to
   await flushAsync()
   assert.equal(tokens, 2)
   assert.equal(loaded.state.videoReady.value, true)
-  assert.equal(loaded.state.mp4Src.value, '/live/A-1.mp4')
+  assert.equal(liveVideoSource(loaded.state), '/live/A-1.mp4')
   assert.equal(requests.length, 1, 'playing MP4 must not keep requesting hidden JPEG frames')
 })
 
@@ -808,16 +836,15 @@ test('live MP4 errors resume JPEG immediately with the most recently renewed tok
   t.after(() => disposeComponent(loaded))
   await loaded.hooks.mounted[0]()
   await flushAsync()
-  const released = [], video = mockVideo(loaded.state.mp4Src.value, released)
-  loaded.state.videoRef.value = video
-  loaded.state.onVideoLoaded({ currentTarget: video })
+  const released = [], video = attachLiveVideo(loaded.state, released)
+  video.emit('onVideoLoaded')
   await loaded.state.refreshToken()
   await flushAsync()
   assert.equal(requests.length, 1)
-  loaded.state.onVideoError({ currentTarget: video })
+  video.emit('onVideoError')
   await flushAsync()
   assert.deepEqual(released, ['pause', 'remove:src', 'load'])
-  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(liveVideoSource(loaded.state), '')
   assert.equal(loaded.state.videoReady.value, false)
   assert.equal(requests.length, 2)
   assert.match(requests[1], /\/frame\/A\?token=2&/)
@@ -837,15 +864,16 @@ test('live video startup times out, releases the connection, and keeps JPEG poll
   await loaded.hooks.mounted[0]()
   await flushAsync()
   const released = []
-  const video = mockVideo(loaded.state.mp4Src.value, released)
+  const video = attachLiveVideo(loaded.state, released)
   video.readyState = 1
-  loaded.state.videoRef.value = video
-  loaded.state.onVideoLoaded({ currentTarget: video })
+  video.emit('onVideoLoaded')
   assert.equal(loaded.state.frameUrl.value, 'blob:frame-1')
+  mockJPEGCanvas(loaded.state)
+  loaded.state.onFrameLoaded({ currentTarget: { src: 'blob:frame-1', naturalWidth: 640, naturalHeight: 360 } })
 
   await fireTimeouts(loaded, 8000)
   assert.deepEqual(released, ['pause', 'remove:src', 'load'])
-  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(liveVideoSource(loaded.state), '')
   assert.equal(loaded.state.videoReady.value, false)
   assert.equal([...loaded.timerDelays.values()].some(delay => delay > 8000), false, 'JPEG fallback must cancel the old video expiry timer')
   assert.equal(loaded.state.frameUrl.value, 'blob:frame-2')
@@ -925,7 +953,7 @@ test('live token timeout aborts the request and retries before the regular renew
   requests[1].reply.resolve(liveToken('A'))
   await flushAsync()
   await mounting
-  assert.equal(loaded.state.mp4Src.value, '/live/A.mp4')
+  assert.equal(liveVideoSource(loaded.state), '/live/A.mp4')
 })
 
 test('live A to B to A switches cancel old requests and reject out-of-order tokens and frames', async (t) => {
@@ -966,14 +994,14 @@ test('live A to B to A switches cancel old requests and reject out-of-order toke
 
   tokens[3].reply.resolve({ ...liveToken('A', '-final'), frame_url: '/frame/A-final' })
   await flushAsync()
-  assert.equal(loaded.state.mp4Src.value, '/live/A-final.mp4')
+  assert.equal(liveVideoSource(loaded.state), '/live/A-final.mp4')
   assert.equal(loaded.state.frameUrl.value, 'blob:A-final')
   tokens[1].reply.resolve({ ...liveToken('A', '-stale'), frame_url: '/frame/A-stale' })
   tokens[2].reply.resolve({ ...liveToken('B', '-stale'), frame_url: '/frame/B-stale' })
   oldBody.resolve({ label: 'A-initial-late' })
   await oldRenewal
   await flushAsync()
-  assert.equal(loaded.state.mp4Src.value, '/live/A-final.mp4')
+  assert.equal(liveVideoSource(loaded.state), '/live/A-final.mp4')
   assert.equal(loaded.state.frameUrl.value, 'blob:A-final')
   assert.equal(frames.length, 2)
 })
@@ -991,8 +1019,7 @@ test('live unmount releases video and cancels pending tokens, frames, and retrie
   })
   await loaded.hooks.mounted[0]()
   const released = []
-  const video = mockVideo(loaded.state.mp4Src.value, released)
-  loaded.state.videoRef.value = video
+  const video = attachLiveVideo(loaded.state, released)
   loaded.api.getLiveToken = (id, signal) => { tokenSignal = signal; return pending.promise }
   const renewal = loaded.state.refreshToken()
   await flushAsync()
@@ -1006,7 +1033,7 @@ test('live unmount releases video and cancels pending tokens, frames, and retrie
   pending.resolve({ ...liveToken('A', '-late'), ok: true, blob: async () => ({ label: 'late-after-unmount' }) })
   await renewal
   await flushAsync()
-  assert.equal(loaded.state.mp4Src.value, '')
+  assert.equal(liveVideoSource(loaded.state), '')
   assert.equal(loaded.state.frameUrl.value, '')
   assert.deepEqual(urls.created, [])
 })

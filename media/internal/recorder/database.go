@@ -106,7 +106,7 @@ func openDatabase(opts DatabaseOptions) (*sql.DB, string, error) {
 		}
 		return nil, "", err
 	}
-	schema := segmentSchema + "\n" + recordingCleanupJobSchema + "\n" + retentionCleanupSchema + "\n" + retentionScheduleSchema
+	schema := segmentSchema + "\n" + recordingCleanupJobSchema + "\n" + retentionCleanupSchema + "\n" + retentionScheduleSchema + "\n" + mediaArchiveSchema + "\n" + recordingProcessingSchema + "\n" + patrolControlSchema
 	if driver == "postgres" {
 		var tx *sql.Tx
 		tx, err = db.BeginTx(ctx, nil)

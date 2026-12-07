@@ -66,6 +66,8 @@ function mount(apiOverrides = {}, streams = cameras()) {
       if (id === '../api/client') return { api }
       if (id === '../stores/butler') return { useButlerStore: () => store }
       if (id === '../components/CameraAnalysisSettings.vue') return { default: load('components/CameraAnalysisSettings.vue'), __esModule: true }
+      if (id === '../components/XiaomiPresetManager.vue') return { default: load('components/XiaomiPresetManager.vue'), __esModule: true }
+      if (id === '../api/xiaomiPresets') return { xiaomiPresetsAPI: apiOverrides.xiaomiPresetsAPI }
       if (id === 'vue-router') return {
         useRouter: () => ({ push: path => routes.push(path) }),
         RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }),
@@ -182,4 +184,37 @@ test('late configuration export preserves an edited camera import draft', async 
   } finally {
     page.dispose()
   }
+})
+
+test('camera management uses the Xiaomi device list and confirms deletes explicitly', async () => {
+  const commands = []
+  const presetSlot = '0'
+  const native = [{ token: presetSlot, name: '窗边' }]
+  const page = mount({ xiaomiPresetsAPI: {
+    list: async () => ({
+      provider: 'xiaomi_miot', reason: 'ready', revision: 'a'.repeat(64), presets: native.slice(),
+      can_goto: true, can_rename: true, can_remove: true, can_save: false, can_move: false,
+    }),
+    apply: async (id, action) => {
+      commands.push([id, action.command, action.token])
+      native.length = 0
+      return { reason: 'accepted' }
+    },
+  } })
+  await flush()
+  const settings = ofType(page.tree, 'details')[0]
+  settings.props.onToggle({ currentTarget: { open: true } })
+  await flush()
+  button(settings, '预置位管理').props.onClick()
+  await flush()
+  assert.match(textOf(page.tree), /常看位置.*窗边/)
+  assert.equal(button(page.tree, '保存当前位置'), undefined)
+  button(page.tree, '删除').props.onClick()
+  await flush()
+  assert.equal(commands.length, 0)
+  button(page.tree, '确认删除').props.onClick()
+  await flush()
+  assert.deepEqual(commands, [['living', 'remove', '0']])
+  assert.match(textOf(page.tree), /暂无已保存的预置位/)
+  page.dispose()
 })

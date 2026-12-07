@@ -18,6 +18,7 @@ import (
 	"github.com/ding-butler/mi-butler/media/internal/grpcserver"
 	"github.com/ding-butler/mi-butler/media/internal/httpserver"
 	"github.com/ding-butler/mi-butler/media/internal/miaccount"
+	"github.com/ding-butler/mi-butler/media/internal/observability"
 	"github.com/ding-butler/mi-butler/media/internal/onvif"
 	"github.com/ding-butler/mi-butler/media/internal/recorder"
 	"github.com/ding-butler/mi-butler/media/internal/signer"
@@ -113,6 +114,9 @@ func main() {
 	log.Printf("[media] storage driver=%s", storDriver)
 	rec.SetStorage(stor)
 	rec.SetArchiveRetainDays(cfg.ArchiveRetainDays)
+	if err := rec.StartMediaArchiver(ctx); err != nil {
+		log.Fatalf("[media] staged media recovery failed reason=%s", observability.ErrorKind(err))
+	}
 	rec.StartRecordingArchiver(ctx)
 	rec.StartRetentionCleaner(ctx)
 

@@ -21,10 +21,11 @@ import (
 )
 
 type StreamSpec struct {
-	StreamID      string
-	Source        string
-	MockMode      bool
-	SourceChanged bool
+	StreamID        string
+	Source          string
+	RequestedSource string
+	MockMode        bool
+	SourceChanged   bool
 }
 
 type Manager struct {
@@ -134,15 +135,17 @@ func (m *Manager) UpsertStream(streamID, source string) (StreamSpec, error) {
 	if !mediapath.ValidStreamID(streamID) {
 		return StreamSpec{}, fmt.Errorf("invalid stream ID")
 	}
+	requestedSource := source
 	source = preferTCPForXiaomi(source)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	isLocalFile := !strings.Contains(source, "://") || strings.HasPrefix(source, "file://")
 	mock := strings.HasPrefix(source, "mock://") || !m.HasBinary()
 	spec := StreamSpec{
-		StreamID: streamID,
-		Source:   source,
-		MockMode: mock && !isLocalFile,
+		StreamID:        streamID,
+		Source:          source,
+		RequestedSource: requestedSource,
+		MockMode:        mock && !isLocalFile,
 	}
 	previous, exists := m.streams[streamID]
 	spec.SourceChanged = exists && previous.Source != source
@@ -190,6 +193,13 @@ func (m *Manager) UpsertStream(streamID, source string) (StreamSpec, error) {
 		log.Printf("[go2rtc] stream configured stream_id=%q created=%t source_changed=%t mock=%t relay_running=%t", streamID, !exists, spec.SourceChanged, spec.MockMode, m.running)
 	}
 	return spec, nil
+}
+
+func (m *Manager) RegisteredStream(id string) (StreamSpec, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	spec, ok := m.streams[id]
+	return spec, ok
 }
 
 // Xiaomi MISS/CS2 streams can negotiate UDP or TCP. Prefer TCP for live video

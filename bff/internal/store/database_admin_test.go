@@ -38,6 +38,33 @@ func adminOutbox(t *testing.T, s *Store, id, event, status string, at int64) {
 	adminExec(t, s, `INSERT INTO notification_outbox (id,business_event_id,channel,payload_json,status,created_at) VALUES (?,?, 'console','{}',?,?)`, id, event, status, at)
 }
 
+func TestHistoryCleanupProtectsUnfinishedMediaArchives(t *testing.T) {
+	s := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	old := time.Now().Add(-24 * time.Hour).UnixMilli()
+	adminEvent(t, s, "pending-archive", "acked", old)
+	for _, ref := range []MediaRef{
+		{RefID: "pending-event-snapshot", BusinessEventID: "pending-archive", Path: "images/events/cam1/snap_event.jpg"},
+		{RefID: "pending-manual-snapshot", Path: "images/snapshots/cam1/snap_manual.jpg", ExpiresAt: old},
+	} {
+		ref.Kind, ref.StreamID, ref.CreatedAt = "snapshot", "cam1", old
+		if err := s.InsertMediaRef(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		adminExec(t, s, `INSERT INTO media_archive_jobs(path) VALUES (?)`, ref.Path)
+	}
+	request := CleanupRequest{Scope: "history", RetainHours: 1}
+	preview, err := s.PreviewDatabaseCleanup(ctx, request)
+	if err != nil || preview.Counts["media_refs"] != 0 || preview.Counts["business_events"] != 0 {
+		t.Fatalf("unfinished media must be protected: %+v %v", preview, err)
+	}
+	adminExec(t, s, `DELETE FROM media_archive_jobs`)
+	preview, err = s.PreviewDatabaseCleanup(ctx, request)
+	if err != nil || preview.Counts["media_refs"] != 2 || preview.Counts["business_events"] != 1 {
+		t.Fatalf("regular retention must resume after archiving: %+v %v", preview, err)
+	}
+}
+
 func TestDatabaseCleanupPreviewAndProtectedHistory(t *testing.T) {
 	s := openTestStore(t, ":memory:")
 	ctx := context.Background()

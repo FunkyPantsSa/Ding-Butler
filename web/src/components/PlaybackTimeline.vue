@@ -2,7 +2,7 @@
   <section class="playback-timeline" aria-label="录像时间轴">
     <div class="timeline-toolbar">
       <div class="timeline-title">
-        <h3>回放时间轴</h3>
+        <h2>回放时间轴</h2>
         <span v-if="regions.length" class="ruler-step muted">刻度 {{ tickLabel }}</span>
       </div>
       <div class="timeline-actions">
@@ -513,7 +513,7 @@ watch(lane, (element, _, onCleanup) => {
 .timeline-toolbar, .timeline-title, .timeline-actions, .timeline-meta, .timeline-legend { display: flex; align-items: center; flex-wrap: wrap; }
 .timeline-toolbar, .timeline-meta { justify-content: space-between; gap: 8px 14px; }
 .timeline-title { gap: 9px; }
-.timeline-title h3 { margin: 0; font-size: 15px; }
+.timeline-title h2 { margin: 0; font-size: 15px; }
 .ruler-step { padding: 2px 7px; border-radius: 4px; background: var(--panel-alt); font-size: 11px; }
 .timeline-actions { gap: 5px; }
 .timeline-actions .btn { min-width: 32px; min-height: 32px; padding: 3px 8px; font-size: 12px; border-radius: 7px; }

@@ -1,6 +1,10 @@
-FROM ghcr.io/alexxit/go2rtc:1.10.0 AS go2rtc
+ARG GO2RTC_BASE_IMAGE=ghcr.io/alexxit/go2rtc:1.10.0
+ARG GO_BASE_IMAGE=docker.io/library/golang:1.26-alpine
+ARG ALPINE_BASE_IMAGE=docker.io/library/alpine:3.21
+ARG MEDIA_RUNTIME_IMAGE=runtime-base
+FROM ${GO2RTC_BASE_IMAGE} AS go2rtc
 
-FROM golang:1.26-alpine AS builder
+FROM ${GO_BASE_IMAGE} AS builder
 ARG GOPROXY
 WORKDIR /src
 COPY go.work ./
@@ -11,11 +15,13 @@ COPY media ./media
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     cd media && CGO_ENABLED=0 go build -o /out/media ./cmd/media
 
-FROM alpine:3.21
+FROM ${ALPINE_BASE_IMAGE} AS runtime-base
 RUN apk add --no-cache ca-certificates ffmpeg wget tzdata
 WORKDIR /app
-COPY --from=builder /out/media /usr/local/bin/media
 COPY --from=go2rtc /usr/local/bin/go2rtc /usr/local/bin/go2rtc
 ENV MEDIA_GO2RTC_BIN=/usr/local/bin/go2rtc
 EXPOSE 8091 9091 8554 8555/udp
 ENTRYPOINT ["media"]
+
+FROM ${MEDIA_RUNTIME_IMAGE}
+COPY --from=builder /out/media /usr/local/bin/media

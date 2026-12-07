@@ -99,6 +99,19 @@ type S3Storage struct {
 // NewS3 builds an S3Storage client and ensures the bucket exists
 // (creating it when missing; already-exists errors are ignored).
 func NewS3(cfg S3Config) (*S3Storage, error) {
+	s, err := newS3Storage(cfg)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.EnsureBucket(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func newS3Storage(cfg S3Config) (*S3Storage, error) {
 	// minio-go (go<=1.24 compatible versions) prepends the transport scheme
 	// itself, so strip an optional "http://"/"https://" from the endpoint and
 	// derive the secure flag from it. Scheme-less endpoints keep cfg.Secure.
@@ -111,20 +124,24 @@ func NewS3(cfg S3Config) (*S3Storage, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	exists, err := client.BucketExists(ctx, cfg.Bucket)
+	return &S3Storage{client: client, bucket: cfg.Bucket, prefix: strings.Trim(cfg.Prefix, "/")}, nil
+}
+
+// EnsureBucket is retried by the media archiver so local staging still works
+// if RustFS is down when the media service starts.
+func (s *S3Storage) EnsureBucket(ctx context.Context) error {
+	exists, err := s.client.BucketExists(ctx, s.bucket)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !exists {
-		if err := client.MakeBucket(ctx, cfg.Bucket, minio.MakeBucketOptions{Region: cfg.Region}); err != nil {
+		if err := s.client.MakeBucket(ctx, s.bucket, minio.MakeBucketOptions{}); err != nil {
 			if !isBucketExistsErr(err) {
-				return nil, err
+				return err
 			}
 		}
 	}
-	return &S3Storage{client: client, bucket: cfg.Bucket, prefix: strings.Trim(cfg.Prefix, "/")}, nil
+	return nil
 }
 
 // normalizeEndpoint accepts both "https://s3.example.com" and "s3.example.com"
@@ -214,6 +231,8 @@ func contentTypeFor(relPath string) string {
 		return "image/jpeg"
 	case strings.HasSuffix(relPath, ".mp4"):
 		return "video/mp4"
+	case strings.HasSuffix(relPath, ".png"):
+		return "image/png"
 	}
 	return "application/octet-stream"
 }
@@ -221,18 +240,21 @@ func contentTypeFor(relPath string) string {
 // FromConfig picks the storage driver. driver is one of "local", "s3" or ""
 // (empty means auto-detect: a non-empty bucket implies S3). The decision rules:
 //
-//	driver == "s3" && bucket != "" && endpoint != "" -> S3
+//	driver == "s3"                                  -> S3 (requires bucket and endpoint)
 //	driver == ""   && bucket != ""                   -> S3
 //	otherwise                                        -> Local
 //
 // storage deliberately does not import media/internal/config; callers pass the
 // resolved values explicitly.
 func FromConfig(recordDir, secret, driver string, s3cfg S3Config) (Storage, error) {
-	if driver == "s3" && s3cfg.Bucket != "" && s3cfg.Endpoint != "" {
-		return NewS3(s3cfg)
+	if driver == "s3" {
+		if strings.TrimSpace(s3cfg.Bucket) == "" || strings.TrimSpace(s3cfg.Endpoint) == "" {
+			return nil, fmt.Errorf("MEDIA_STORAGE=s3 requires MEDIA_S3_BUCKET and MEDIA_S3_ENDPOINT")
+		}
+		return newS3Storage(s3cfg)
 	}
 	if driver == "" && s3cfg.Bucket != "" {
-		return NewS3(s3cfg)
+		return newS3Storage(s3cfg)
 	}
 	return NewLocal(filepath.Dir(recordDir), secret), nil
 }

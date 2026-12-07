@@ -27,6 +27,7 @@ type calibrationRetryAnalyzer struct {
 	nilAck     bool
 	resetHook  func(*analyzerv1.ResetSessionRequest)
 	openHook   func(*analyzerv1.OpenSessionRequest) error
+	closeHook  func(*analyzerv1.CloseSessionRequest) error
 }
 
 func (a *calibrationRetryAnalyzer) OpenSession(_ context.Context, req *analyzerv1.OpenSessionRequest, _ ...grpc.CallOption) (*analyzerv1.SessionAck, error) {
@@ -39,8 +40,13 @@ func (a *calibrationRetryAnalyzer) OpenSession(_ context.Context, req *analyzerv
 	return &analyzerv1.SessionAck{}, nil
 }
 
-func (a *calibrationRetryAnalyzer) CloseSession(context.Context, *analyzerv1.CloseSessionRequest, ...grpc.CallOption) (*commonv1.Empty, error) {
+func (a *calibrationRetryAnalyzer) CloseSession(_ context.Context, request *analyzerv1.CloseSessionRequest, _ ...grpc.CallOption) (*commonv1.Empty, error) {
 	a.closed++
+	if a.closeHook != nil {
+		if err := a.closeHook(request); err != nil {
+			return nil, err
+		}
+	}
 	return &commonv1.Empty{}, nil
 }
 
@@ -207,6 +213,39 @@ func TestStopAnalysisKeepsCalibrationPendingUntilExplicitStart(t *testing.T) {
 	}
 	if _, err := rdb.Get(ctx, "stream:calibration:pending:"+cam.ID).Result(); err != redis.Nil {
 		t.Fatalf("explicit StartAnalysis did not apply latest calibration: err=%v", err)
+	}
+}
+
+func TestStopAnalysisRetriesAnUnconfirmedCloseWithoutRestarting(t *testing.T) {
+	analyzer := &calibrationRetryAnalyzer{}
+	manager, st, rdb := durableCalibrationManager(t, analyzer)
+	ctx := context.Background()
+	camera, err := st.GetStream(ctx, "cam1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartStream(ctx, *camera); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := manager.activeAnalyzerSessionID(ctx, camera.ID)
+	analyzer.closeHook = func(request *analyzerv1.CloseSessionRequest) error {
+		if request.GetSessionId() != sessionID {
+			t.Errorf("close targeted %s, want %s", request.GetSessionId(), sessionID)
+		}
+		if analyzer.closed == 1 {
+			return errors.New("analyzer temporarily unavailable")
+		}
+		return nil
+	}
+	if err := manager.StopAnalysis(ctx, camera.ID); err == nil || !manager.IsAnalysisOff(ctx, camera.ID) {
+		t.Fatalf("unconfirmed close should retain the stop preference: %v", err)
+	}
+	manager.checkLeases(ctx)
+	if analyzer.closed != 2 || analyzer.opened != 1 || !manager.mediaReady[camera.ID] {
+		t.Fatalf("patrol did not retry only analysis, close=%d open=%d", analyzer.closed, analyzer.opened)
+	}
+	if exists, err := rdb.Exists(ctx, "stream:lease:"+camera.ID).Result(); err != nil || exists != 0 {
+		t.Fatalf("closed session still holds a lease: %d %v", exists, err)
 	}
 }
 

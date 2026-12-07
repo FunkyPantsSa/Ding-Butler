@@ -17,6 +17,7 @@ import (
 	"github.com/ding-butler/mi-butler/media/internal/mediapath"
 	"github.com/ding-butler/mi-butler/media/internal/miaccount"
 	"github.com/ding-butler/mi-butler/media/internal/onvif"
+	"github.com/ding-butler/mi-butler/media/internal/ptzcontrol"
 	"github.com/ding-butler/mi-butler/media/internal/recorder"
 	"github.com/ding-butler/mi-butler/media/internal/signer"
 	"github.com/ding-butler/mi-butler/media/internal/storage"
@@ -93,6 +94,31 @@ func (s *Server) RemoveStream(ctx context.Context, req *mediav1.RemoveStreamRequ
 }
 
 func (s *Server) PTZ(ctx context.Context, req *mediav1.PTZRequest) (*mediav1.PTZAck, error) {
+	if s.ptz == nil || s.rtc == nil {
+		return &mediav1.PTZAck{Message: "PTZ unavailable"}, nil
+	}
+	spec, _ := s.rtc.RegisteredStream(req.StreamId)
+	device := ptzcontrol.Device(spec.RequestedSource, req.StreamId)
+	var manualEpoch int64
+	if s.rec != nil && strings.HasPrefix(device, "xiaomi:") {
+		switch req.GetCommand() {
+		case "left", "right", "up", "down", "home", "stop", "preset", "set_preset":
+			var err error
+			manualEpoch, err = s.rec.TakeOverPatrol(ctx, device)
+			if err != nil {
+				return nil, status.Error(codes.Unavailable, "PTZ ownership unavailable")
+			}
+			defer s.rec.ReleaseManualPatrol(ctx, device, manualEpoch)
+		}
+	}
+	unlock, err := ptzcontrol.Lock(ctx, device)
+	if err != nil {
+		return nil, status.Error(codes.Canceled, "PTZ request canceled")
+	}
+	defer unlock()
+	if manualEpoch != 0 && !s.rec.ManualPatrolAllowed(ctx, device, manualEpoch) {
+		return &mediav1.PTZAck{Message: "PTZ ownership changed"}, nil
+	}
 	ok, msg := s.ptz.Move(ctx, req.StreamId, req.Command, req.PresetId, float64(req.DurationSec), float64(req.Speed))
 	if ok {
 		// Force go2rtc to re-pull the stream after a successful PTZ move so the
@@ -124,7 +150,7 @@ func (s *Server) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotReques
 		return nil, status.Error(codes.InvalidArgument, "unknown snapshot purpose")
 	}
 	if wallMS := req.GetRecordedWallTimeMs(); wallMS != 0 {
-		if purpose != recorder.SnapshotEvent || wallMS < 0 || req.GetIncludeDetectionBoxes() {
+		if purpose != recorder.SnapshotEvent || wallMS < 0 || req.GetIncludeDetectionBoxes() || req.GetAnalysisEventId() != "" {
 			return nil, status.Error(codes.InvalidArgument, "invalid recorded event snapshot request")
 		}
 		path, err := s.rec.CaptureRecordedEventSnapshot(ctx, req.GetStreamId(), wallMS)
@@ -135,6 +161,18 @@ func (s *Server) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotReques
 			return nil, status.Error(codes.Unavailable, "could not extract recorded snapshot")
 		}
 		return &mediav1.SnapshotAck{Path: path, WallTimeMs: wallMS}, nil
+	}
+	if eventID := req.GetAnalysisEventId(); eventID != "" {
+		if purpose != recorder.SnapshotEvent || req.GetIncludeDetectionBoxes() {
+			return nil, status.Error(codes.InvalidArgument, "invalid analyzed event snapshot request")
+		}
+		path, err := s.rec.CaptureAnalysisSnapshot(ctx, req.GetStreamId(), eventID, req.GetPts())
+		if err == nil {
+			return &mediav1.SnapshotAck{Path: path, WallTimeMs: req.GetPts(), Pts: req.GetPts(), AnalysisFrame: true}, nil
+		}
+		if !errors.Is(err, recorder.ErrAnalysisFrameUnavailable) {
+			return nil, status.Error(codes.Unavailable, "could not save analyzed event snapshot")
+		}
 	}
 	if purpose == recorder.SnapshotEvent && req.GetIncludeDetectionBoxes() {
 		if raw, annotated, wallMS, err := s.rec.CaptureEventSnapshotWithBoxes(ctx, req.StreamId); err == nil {
@@ -194,6 +232,7 @@ func (s *Server) SignMediaURL(ctx context.Context, req *mediav1.SignMediaURLRequ
 	if !mediapath.Valid(req.Path) {
 		return nil, status.Error(codes.InvalidArgument, "invalid media path")
 	}
+	ttl := req.TtlSeconds
 	// A segment is served from its confirmed archive, or its local spool while
 	// upload is pending. Never assume S3 contains a newly indexed recording.
 	if s.rec != nil {
@@ -208,10 +247,32 @@ func (s *Server) SignMediaURL(ctx context.Context, req *mediav1.SignMediaURLRequ
 			var u string
 			var exp int64
 			var ok bool
-			if s3, remote := st.(*storage.S3Storage); remote && s.rec.HasLocalMedia(req.Path) {
-				checkCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
-				u, exp, ok = s3.SignExistingURL(checkCtx, req.Path, req.TtlSeconds)
-				cancel()
+			if s3, remote := st.(*storage.S3Storage); remote {
+				tracked, confirmed, err := s.rec.StagedMediaState(ctx, req.Path, s3.RecordingStorageID())
+				if err != nil {
+					return nil, status.Error(codes.Unavailable, "media archive state unavailable")
+				}
+				switch {
+				case confirmed:
+					u, exp, ok = s3.SignURL(req.Path, ttl)
+					if !ok {
+						return nil, status.Error(codes.Unavailable, "archived media unavailable")
+					}
+				case tracked:
+					if !s.rec.HasLocalMedia(req.Path) {
+						return nil, status.Error(codes.Unavailable, "staged media unavailable")
+					}
+					ttl = min(ttl, recorder.MediaStagingLinkTTLSeconds)
+				case s.rec.HasLocalMedia(req.Path):
+					checkCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+					u, exp, ok = s3.SignExistingURL(checkCtx, req.Path, ttl)
+					cancel()
+					if storage.IsArchivableMedia(req.Path) {
+						ttl = min(ttl, recorder.MediaStagingLinkTTLSeconds)
+					}
+				default:
+					u, exp, ok = st.SignURL(req.Path, ttl)
+				}
 			} else {
 				u, exp, ok = st.SignURL(req.Path, req.TtlSeconds)
 			}
@@ -225,7 +286,7 @@ func (s *Server) SignMediaURL(ctx context.Context, req *mediav1.SignMediaURLRequ
 			}
 		}
 	}
-	relURL, exp := s.sig.SignPath(req.Path, req.TtlSeconds)
+	relURL, exp := s.sig.SignPath(req.Path, ttl)
 	return &mediav1.SignedURL{
 		Url:         s.cfg.PublicBaseURL + relURL,
 		ExpiresAtMs: exp,

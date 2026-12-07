@@ -106,6 +106,32 @@ paths:
         '400': { description: 有效期须为1～1440分钟的整数 }
         '401': { description: 会话无效 }
         '403': { description: 跨源写请求被拒绝 }
+  /settings/media-access:
+    get:
+      summary: 获取全局媒体访问设置
+      responses:
+        '200':
+          description: 媒体访问设置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaAccessSettings' }
+    put:
+      summary: 设置网页媒体是否通过 BFF 代理
+      description: 适用于图片、录像回放和 HTTP 直播。保存后对新的媒体请求和直播地址生效。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MediaAccessSettings' }
+      responses:
+        '200':
+          description: 已保存的媒体访问设置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaAccessSettings' }
+        '400': { description: proxy_enabled 必须为布尔值 }
+        '401': { description: 会话无效 }
+        '403': { description: 跨源写请求被拒绝 }
   /streams:
     get:
       summary: 获取视频流列表
@@ -206,7 +232,8 @@ paths:
         '502': { description: Settings saved but active analysis could not be restarted }
   /streams/{id}/live-token:
     get:
-      summary: 获取 WebRTC 短期直播 Token
+      summary: 获取短期直播 Token 和播放地址
+      description: 启用媒体代理后，MP4、MJPEG 和 JPEG 单帧使用同源地址。WebRTC 地址使用媒体服务的公开地址。
       parameters:
         - name: id
           in: path
@@ -243,6 +270,165 @@ paths:
         '401': { description: Unauthorized }
         '404': { description: Stream not found or not registered with media }
         '502': { description: Media diagnostics unavailable }
+  /streams/{id}/xiaomi-presets:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: 读取米家摄像头的设备预置位和可用操作（需登录）
+      responses:
+        '200':
+          description: 位置列表和修订号，或当前无法读取的原因
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/XiaomiPresetManagement' }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头不存在 }
+        '409': { description: 摄像头已停用、型号不适用或配置已改变 }
+        '502': { description: 媒体服务不可用 }
+    post:
+      summary: 管理该台米家摄像头的设备预置位（需登录）
+      description: 使用当前列表给出的位置标识和修订号。设备接受转动指令后，将区域标定标记为待确认并重新建立分析会话。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command, revision]
+              properties:
+                command:
+                  type: string
+                  enum: [goto, save, rename, remove, up, down, left, right, stop]
+                revision: { type: string, pattern: '^[0-9a-f]{64}$' }
+                token: { type: string, description: goto、rename 和 remove 需要设备返回的位置标识 }
+                name: { type: string, description: save 和 rename 需要名称 }
+      responses:
+        '200':
+          description: 设备已接受指令，或当前无法执行的原因
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/XiaomiPresetManagement' }
+        '400': { description: 操作参数无效 }
+        '401': { description: 未登录 }
+        '404': { description: 摄像头不存在 }
+        '409': { description: 摄像头已停用或源配置不适用 }
+        '502': { description: 媒体服务不可用或执行结果无法确认 }
+  /streams/{id}/patrol-plan:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: 查询摄像头的智能巡视计划
+      responses:
+        '200':
+          description: 计划或 null
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plan]
+                properties:
+                  plan: { $ref: '#/components/schemas/NullablePatrolPlan' }
+        '404': { description: 摄像头不存在 }
+    put:
+      summary: 保存带 revision 的巡视计划
+      description: 新建计划使用 revision 0。停用定时计划会请求当前轮次停止并归位。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatrolPlan' }
+      responses:
+        '200':
+          description: 已保存的计划
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plan]
+                properties:
+                  plan: { $ref: '#/components/schemas/PatrolPlan' }
+        '400': { description: 间隔、点位或关注区域无效 }
+        '404': { description: 摄像头不存在 }
+        '409': { description: 计划版本冲突、预置位不可用或设备绑定变化 }
+  /streams/{id}/patrol-runs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: 按已保存的计划异步开始巡视
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{8,128}$' }
+      responses:
+        '202':
+          description: 已受理，重复请求返回同一轮次
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id]
+                properties:
+                  run_id: { type: string }
+        '400': { description: 请求标识无效 }
+        '404': { description: 摄像头或计划不存在 }
+        '409': { description: 同一物理设备正在被其他流或人工控制 }
+    get:
+      summary: 查看巡视历史
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: filter, in: query, schema: { type: string, enum: [changed, failed, return_pending] } }
+      responses:
+        '200':
+          description: 历史轮次与下一页游标
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runs, next_cursor]
+                properties:
+                  runs: { type: array, items: { $ref: '#/components/schemas/PatrolRun' } }
+                  next_cursor: { type: string }
+        '400': { description: 分页或筛选参数无效 }
+        '404': { description: 摄像头或游标不存在 }
+  /streams/{id}/patrol-runs/{run_id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: run_id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: 查看本轮的点位证据、归位和分析进度
+      responses:
+        '200': { $ref: '#/components/responses/PatrolRun' }
+        '404': { description: 摄像头或轮次不存在 }
+  /streams/{id}/patrol-runs/{run_id}/stop:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: run_id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: 停止余下点位并在仍持有控制权时归位
+      responses:
+        '200': { $ref: '#/components/responses/PatrolRun' }
+        '404': { description: 摄像头或轮次不存在 }
+  /streams/{id}/patrol-runs/{run_id}/points/{ordinal}/confirm:
+    post:
+      summary: 人工确认候选视角并建立参考
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: run_id, in: path, required: true, schema: { type: string } }
+        - name: ordinal
+          in: path
+          required: true
+          description: 看护位为 -1，巡视点位从 0 开始。
+          schema: { type: integer, minimum: -1, maximum: 11 }
+      responses:
+        '200': { $ref: '#/components/responses/PatrolRun' }
+        '404': { description: 摄像头、轮次或点位不存在 }
+        '409': { description: 点位已重新配置、图片已过期或候选图不可确认 }
   /streams/{id}/preset-probe:
     post:
       summary: 只读检测米家设备是否暴露预置位列表（需登录）
@@ -405,6 +591,33 @@ paths:
         '404': { description: Stream not found }
         '502': { description: Configuration saved but reconnect failed; configuration_saved is true }
         '503': { description: Configuration saved but media unavailable; configuration_saved is true }
+  /recordings/processing:
+    get:
+      summary: 读取录像处理设置、活动录制进程和 JPEG 取帧统计（需登录）
+      responses:
+        '200':
+          description: Recording processing status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingProcessingStatus' }
+        '401': { description: Unauthorized }
+        '503': { description: Recorder unavailable }
+    post:
+      summary: 保存录像编码和分段时长（需登录）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecordingProcessingSettings' }
+      responses:
+        '200':
+          description: Saved recording processing settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingProcessingStatus' }
+        '400': { description: Invalid recording settings }
+        '401': { description: Unauthorized }
+        '503': { description: Recorder or database unavailable }
   /recordings/storage:
     get:
       summary: 查看连续录像存储与归档状态（需登录）
@@ -625,6 +838,14 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - name: image
+          in: query
+          schema: { type: string, enum: ['1'] }
+          description: 返回同一推理帧的 JPEG 和检测框
+        - name: after
+          in: query
+          schema: { type: string, maxLength: 256 }
+          description: 当前已显示的 frame_id。相同时省略 JPEG
       responses:
         '200':
           description: 最新推理帧，始终禁止缓存
@@ -642,6 +863,8 @@ paths:
                   frame_width: { type: integer, minimum: 0 }
                   frame_height: { type: integer, minimum: 0 }
                   confidence_threshold: { type: number, minimum: 0, maximum: 1 }
+                  frame_id: { type: string, description: 同帧预览标识，包含会话与帧序号 }
+                  jpeg: { type: string, format: byte, description: 当前推理帧的 JPEG Base64 }
                   detections:
                     type: array
                     items:
@@ -987,6 +1210,22 @@ paths:
                 status: { type: string, enum: [acked, false_positive, confirmed] }
       responses:
         '200': { description: Updated }
+  /events/{id}/snapshot:
+    get:
+      summary: 告警详情和 QQ 投递共用的快照
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 告警快照。有同帧检测坐标且开启标注时附带检测框
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+        '401': { description: 未登录 }
+        '404': { description: 告警快照不可用 }
   /events/stream:
     get:
       summary: SSE 实时事件流
@@ -1009,15 +1248,41 @@ paths:
                     additionalProperties: { type: integer }
   /media/{ref}:
     get:
-      summary: 302 重定向到带 HMAC 签名的 media URL
+      summary: 读取图片、事件片段或录像分段
+      description: 代理开启时通过 BFF 流式响应，并支持 Range。关闭时重定向到 RustFS / S3 预签名地址或带 HMAC 签名的媒体服务地址。
       parameters:
         - name: ref
           in: path
           required: true
           schema: { type: string }
       responses:
+        '200': { description: 媒体内容 }
+        '206': { description: 部分媒体内容 }
+        '304': { description: 媒体内容未修改 }
         '302': { description: Redirect to signed media URL }
         '404': { description: Not found }
+        '416': { description: Range 超出媒体内容范围 }
+  /live/{format}:
+    get:
+      summary: 代理 HTTP 直播
+      description: 需要登录并携带短期直播 Token，由媒体服务验证 Token。
+      parameters:
+        - name: format
+          in: path
+          required: true
+          schema: { type: string, enum: [mp4, mjpeg, frame] }
+        - name: stream_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 实时视频流或 JPEG 单帧 }
+        '403': { description: 直播 Token 无效或已过期 }
+        '404': { description: 代理已关闭、格式无效或实时帧不可用 }
   /reports/daily:
     get:
       summary: 获取或生成日报
@@ -1754,12 +2019,135 @@ paths:
         '400': { description: Invalid or duplicate key/name }
         '409': { description: Zone type is still used }
 components:
+  responses:
+    PatrolRun:
+      description: 当前巡视轮次
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PatrolRun' }
   securitySchemes:
     sessionCookie:
       type: apiKey
       in: cookie
       name: mb_session
   schemas:
+    NullablePatrolPlan:
+      oneOf:
+        - $ref: '#/components/schemas/PatrolPlan'
+        - type: object
+          nullable: true
+          enum: [null]
+    PatrolPlan:
+      type: object
+      required: [revision, enabled, interval_seconds, settle_seconds, home, points]
+      properties:
+        stream_id: { type: string, readOnly: true }
+        revision: { type: integer, format: int64, minimum: 0 }
+        enabled: { type: boolean }
+        interval_seconds: { type: integer, minimum: 60, maximum: 604800 }
+        settle_seconds: { type: integer, minimum: 1, maximum: 15 }
+        next_at: { type: integer, format: int64, readOnly: true }
+        source_binding: { type: string, readOnly: true }
+        provider_binding: { type: string, readOnly: true }
+        home: { $ref: '#/components/schemas/PatrolPosition' }
+        points:
+          type: array
+          minItems: 1
+          maxItems: 12
+          items: { $ref: '#/components/schemas/PatrolPosition' }
+    PatrolPosition:
+      type: object
+      required: [provider, token]
+      properties:
+        provider: { type: string, enum: [xiaomi_miot, onvif] }
+        token: { type: string }
+        name: { type: string, readOnly: true }
+        reference_version: { type: string, readOnly: true }
+        view_ref: { type: string, readOnly: true }
+        reset_reference: { type: boolean, writeOnly: true }
+        region: { $ref: '#/components/schemas/PatrolBox' }
+        question: { type: string, enum: ['', new_object, removed_object, door_changed] }
+    PatrolBox:
+      type: object
+      required: [x, y, w, h]
+      properties:
+        x: { type: number, minimum: 0, maximum: 1 }
+        y: { type: number, minimum: 0, maximum: 1 }
+        w: { type: number, minimum: 0, maximum: 1 }
+        h: { type: number, minimum: 0, maximum: 1 }
+    PatrolRun:
+      type: object
+      required: [run_id, stream_id, trigger, plan, phase, return_state, stop_requested, created_at]
+      properties:
+        run_id: { type: string }
+        stream_id: { type: string }
+        trigger: { type: string, enum: [manual, scheduled] }
+        plan: { $ref: '#/components/schemas/PatrolPlan' }
+        phase: { type: string, enum: [queued, capturing, returning, done] }
+        return_state: { type: string, enum: [pending, returning, verified, awaiting_confirmation, confirmed_by_user, unconfirmed, manual_override, not_required] }
+        calibration_state: { type: string }
+        stop_requested: { type: boolean }
+        current_ordinal: { type: integer }
+        reason: { type: string }
+        created_at: { type: integer, format: int64 }
+        finished_at: { type: integer, format: int64 }
+        summary: { $ref: '#/components/schemas/PatrolRunSummary' }
+        points: { type: array, items: { $ref: '#/components/schemas/PatrolPoint' } }
+    PatrolRunSummary:
+      type: object
+      description: 巡视点位统计，归位照片单独按归位状态显示。
+      properties:
+        captured: { type: integer }
+        changed: { type: integer }
+        unchanged: { type: integer }
+        references: { type: integer }
+        failed: { type: integer }
+        skipped: { type: integer }
+        awaiting_confirmation: { type: integer }
+        pending: { type: integer }
+        review_pending: { type: integer }
+    PatrolPoint:
+      type: object
+      properties:
+        ordinal: { type: integer }
+        capture_state: { type: string, enum: [pending, captured, failed, skipped] }
+        vision_state: { type: string, enum: [pending, awaiting_confirmation, reference, verified, unchanged, changed, unclear, skipped] }
+        model_state: { type: string, enum: [off, pending, done, skipped, failed] }
+        reason: { type: string }
+        image_ref: { type: string, description: "通过 /media/{ref} 访问本次图片" }
+        previous_ref: { type: string, description: "通过 /media/{ref} 访问参考图片" }
+        image_expired: { type: boolean }
+        previous_expired: { type: boolean }
+        previous_at: { type: integer, format: int64 }
+        frame:
+          type: object
+          properties:
+            source: { type: string }
+            session: { type: string }
+            sequence: { type: integer, format: int64 }
+            captured_at: { type: integer, format: int64 }
+            time_source: { type: string }
+        comparison:
+          type: object
+          properties:
+            status: { type: string }
+            reason: { type: string }
+            algorithm_version: { type: string }
+            area_ratio: { type: number, minimum: 0, maximum: 1 }
+            boxes: { type: array, items: { $ref: '#/components/schemas/PatrolBox' } }
+            previous_boxes: { type: array, items: { $ref: '#/components/schemas/PatrolBox' } }
+            overlap: { $ref: '#/components/schemas/PatrolBox' }
+            transform: { type: array, minItems: 6, maxItems: 6, items: { type: number } }
+            alignment: { type: number }
+        model:
+          type: object
+          properties:
+            state: { type: string }
+            answer: { type: string, enum: ['yes', 'no', unclear] }
+            backend: { type: string }
+            reason: { type: string }
+            queue_ms: { type: integer, format: int64 }
+            runtime_ms: { type: integer, format: int64 }
     QuietHours:
       type: object
       description: 每日北京时间区间，含开始、不含结束。结束早于开始表示跨午夜。
@@ -1778,8 +2166,30 @@ components:
         app_secret: { type: string, writeOnly: true, description: AppID 相同时省略表示保留，传空字符串表示清除 }
         app_secret_configured: { type: boolean, readOnly: true }
         include_snapshot: { type: boolean, default: false, description: 随 QQ 告警投递可用的摄像头抓拍 }
-        include_detection_boxes: { type: boolean, default: false, description: 启用抓拍投递时优先发同一帧带检测框的图片，没有可用检测框时发原图 }
+        include_detection_boxes: { type: boolean, default: false, description: 启用抓拍投递时使用告警页面的检测坐标在图上画框，没有可用检测框时发原图 }
         wait_for_snapshot: { type: boolean, default: false, description: 启用抓拍投递时仅发送带图片的 QQ 告警，最多等待抓拍 15 分钟，超时标记投递失败 }
+    XiaomiPresetManagement:
+      type: object
+      required: [provider, reason, presets, can_goto, can_save, can_rename, can_remove, can_move, calibration_stale]
+      properties:
+        provider: { type: string, enum: [xiaomi_miot, onvif, ''] }
+        reason: { type: string, description: ready 表示列表可用，accepted 表示设备已接受指令 }
+        message: { type: string }
+        revision: { type: string, pattern: '^[0-9a-f]{64}$' }
+        presets:
+          type: array
+          items:
+            type: object
+            required: [token, name]
+            properties:
+              token: { type: string }
+              name: { type: string }
+        can_goto: { type: boolean }
+        can_save: { type: boolean }
+        can_rename: { type: boolean }
+        can_remove: { type: boolean }
+        can_move: { type: boolean }
+        calibration_stale: { type: boolean }
     PresetProbeResult:
       type: object
       additionalProperties: false
@@ -1881,6 +2291,12 @@ components:
       properties:
         ok: { type: boolean, enum: [true] }
         state: { type: string, enum: [cancelling, cancelled, completed, failed] }
+    MediaAccessSettings:
+      type: object
+      additionalProperties: false
+      required: [proxy_enabled]
+      properties:
+        proxy_enabled: { type: boolean, default: false }
     SecuritySettings:
       type: object
       additionalProperties: false
@@ -1894,6 +2310,42 @@ components:
         session_timeout_minutes: { type: integer, minimum: 1, maximum: 1440, default: 30 }
         expires_at: { type: integer, format: int64, description: Unix毫秒时间戳，未认证或免登录时为0 }
 
+    RecordingProcessingSettings:
+      type: object
+      additionalProperties: false
+      required: [segment_seconds, video_mode]
+      properties:
+        segment_seconds: { type: integer, minimum: 5, maximum: 120, default: 60 }
+        video_mode: { type: string, enum: [original, h264], default: original }
+    RecordingProcessingStatus:
+      type: object
+      required: [settings, ffmpeg_available, ffprobe_available, h264_encoder, relay_running, workers, preview_frames]
+      properties:
+        settings: { $ref: '#/components/schemas/RecordingProcessingSettings' }
+        ffmpeg_available: { type: boolean }
+        ffprobe_available: { type: boolean }
+        h264_encoder: { type: string }
+        relay_running: { type: boolean }
+        workers:
+          type: array
+          items:
+            type: object
+            required: [stream_id, mode, video, audio, segment_seconds]
+            properties:
+              stream_id: { type: string }
+              mode: { type: string }
+              video: { type: string }
+              audio: { type: string }
+              segment_seconds: { type: integer }
+              last_closed_ms: { type: integer, format: int64 }
+        preview_frames:
+          type: object
+          required: [analyzer, relay, mock, unavailable]
+          properties:
+            analyzer: { type: integer, minimum: 0 }
+            relay: { type: integer, minimum: 0 }
+            mock: { type: integer, minimum: 0 }
+            unavailable: { type: integer, minimum: 0 }
     RecordingStorageStatus:
       type: object
       required: [storage_mode, archive_retention_days, local_cache_minutes, local_cache_managed_by_unified, archived_count, pending_count, unavailable_count, archived_bytes]

@@ -224,30 +224,14 @@ func TestFromConfigDriverSelection(t *testing.T) {
 		t.Fatalf("empty driver without bucket should build LocalStorage, got %T", st)
 	}
 
-	// driver=s3 but bucket missing -> Local fallback (no network).
-	st, err = FromConfig(recordDir, "secret", "s3", S3Config{Endpoint: "http://127.0.0.1:19000"})
-	if err != nil {
-		t.Fatalf("FromConfig(s3-no-bucket): %v", err)
-	}
-	if _, isLocal := st.(*LocalStorage); !isLocal {
-		t.Fatalf("driver=s3 without bucket should fall back to LocalStorage, got %T", st)
+	for _, missing := range []S3Config{{Endpoint: "http://127.0.0.1:19000"}, {Bucket: "test-bucket"}} {
+		if st, err := FromConfig(recordDir, "secret", "s3", missing); err == nil || st != nil {
+			t.Fatalf("explicit S3 must reject incomplete configuration, got %T %v", st, err)
+		}
 	}
 
-	// driver=s3 but endpoint missing -> Local fallback (no network).
-	st, err = FromConfig(recordDir, "secret", "s3", S3Config{Bucket: "test-bucket"})
-	if err != nil {
-		t.Fatalf("FromConfig(s3-no-endpoint): %v", err)
-	}
-	if _, isLocal := st.(*LocalStorage); !isLocal {
-		t.Fatalf("driver=s3 without endpoint should fall back to LocalStorage, got %T", st)
-	}
-
-	// S3 paths: answer the bucket HEAD check in-process so no real network is touched.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-	full := S3Config{Endpoint: srv.URL, Bucket: "test-bucket", Region: "us-east-1", Secure: false}
+	// Building the configured client defers the bucket request to the archiver.
+	full := S3Config{Endpoint: "http://127.0.0.1:19000", Bucket: "test-bucket", Region: "us-east-1"}
 
 	// Explicit s3 driver with bucket+endpoint -> S3.
 	st, err = FromConfig(recordDir, "secret", "s3", full)

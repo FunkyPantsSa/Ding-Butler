@@ -1,7 +1,10 @@
 <template>
   <div class="database-view admin-dashboard">
     <header class="card admin-hero">
-      <div><h2>{{ overview ? driverLabel : '数据库管理' }}</h2><p class="muted">数据库状态、表占用与记录浏览</p></div>
+      <div>
+        <h2>数据库</h2>
+        <p class="muted"><template v-if="overview">{{ driverLabel }} · </template>数据库状态、表占用与记录浏览</p>
+      </div>
       <div class="admin-refresh">
         <time v-if="loadedAt" :datetime="new Date(loadedAt).toISOString()">上次更新 {{ formatTime(loadedAt) }}</time>
         <button class="btn" :disabled="overviewLoading || tableLoading || cleaning" @click="refresh">{{ overviewLoading || tableLoading ? '刷新中…' : '刷新数据' }}</button>

@@ -14,6 +14,8 @@ import (
 func (h *Handler) registerRecordingCleanupRoutes(priv chi.Router) {
 	priv.Get("/recordings/storage", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/storage") })
 	priv.Post("/recordings/storage/cache", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/storage/cache") })
+	priv.Get("/recordings/processing", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/processing") })
+	priv.Post("/recordings/processing", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/processing") })
 	priv.Post("/recordings/archive", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/archive") })
 	priv.Post("/recordings/exports", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/exports") })
 	priv.Post("/recordings/cleanup/preview", func(w http.ResponseWriter, r *http.Request) { h.proxyStorageAdmin(w, r, "/recordings/cleanup/preview") })

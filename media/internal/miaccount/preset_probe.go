@@ -54,7 +54,7 @@ type PresetProbeResult struct {
 var presetProbeMessages = map[string]string{
 	"presets_found":        "已从摄像头接口读到预置位；尚未验证转到、保存或删除能力。",
 	"empty_list":           "预置位列表为空；请先在米家保存一个位置后再检查。",
-	"property_unsupported": "设备未提供本次查询的候选属性，仍无法判断是否存在其他预置位接口。",
+	"property_unsupported": "米家云端返回常看位置服务或属性不存在。该型号可能使用其他接口。",
 	"invalid_source":       "当前视频源缺少有效的小米设备信息，无法进行此项检查。",
 	"model_unknown":        "当前视频源没有有效的设备型号，无法进行此项检查。",
 	"credentials_missing":  "缺少现有米家凭据，请先完成米家登录。",
@@ -131,88 +131,16 @@ func (m *Manager) probePresets(ctx context.Context, source string, transport htt
 		return r
 	}
 	r.Model = src.model
-	if ctx.Err() != nil {
-		r.setReason(presetProbeRequestError(ctx.Err()))
+	creds, reason := m.presetCredentials(ctx, src)
+	if reason != "" {
+		r.setReason(reason)
 		return r
 	}
-	if m == nil || m.store == nil {
-		r.setReason("credentials_missing")
+	plaintext, reason := requestMIoTProperties(ctx, src, creds, transport, presetProbePath, []miotProperty{{DID: src.did, SIID: 10, PIID: 1}})
+	if reason != "" {
+		r.setReason(reason)
 		return r
 	}
-	creds, err := m.LoadCreds()
-	if err != nil || creds == nil {
-		r.setReason("credentials_missing")
-		return r
-	}
-	security, err := base64.StdEncoding.DecodeString(creds.Ssecurity)
-	if err != nil || len(security) == 0 || !presetProbeCookieValue(creds.UserID) || !presetProbeCookieValue(creds.ServiceToken) {
-		r.setReason("credentials_invalid")
-		return r
-	}
-	if creds.UserID != src.userID {
-		r.setReason("account_mismatch")
-		return r
-	}
-	data, _ := json.Marshal(struct {
-		Params []map[string]any `json:"params"`
-	}{Params: []map[string]any{{"did": src.did, "siid": 10, "piid": 1}}})
-	nonce := genNonce()
-	signedNonce, err := SignedNonce(creds.Ssecurity, nonce)
-	if err != nil {
-		r.setReason("credentials_invalid")
-		return r
-	}
-	key, _ := base64.StdEncoding.DecodeString(signedNonce)
-	hash := EncSignature(http.MethodPost, presetProbePath, signedNonce, []string{"data=" + string(data)})
-	encryptedData, _ := RC4Drop1024(key, data)
-	encryptedHash, _ := RC4Drop1024(key, []byte(hash))
-	form := url.Values{
-		"data":       {base64.StdEncoding.EncodeToString(encryptedData)},
-		"rc4_hash__": {base64.StdEncoding.EncodeToString(encryptedHash)},
-		"_nonce":     {nonce},
-	}
-	form.Set("signature", EncSignature(http.MethodPost, presetProbePath, signedNonce,
-		[]string{"data=" + form.Get("data"), "rc4_hash__=" + form.Get("rc4_hash__")}))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, src.baseURL+presetProbePath, strings.NewReader(form.Encode()))
-	if err != nil {
-		r.setReason("invalid_source")
-		return r
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(&http.Cookie{Name: "userId", Value: creds.UserID})
-	req.AddCookie(&http.Cookie{Name: "serviceToken", Value: creds.ServiceToken})
-	client := &http.Client{
-		Transport: transport, Timeout: presetProbeTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		r.setReason(presetProbeRequestError(err))
-		return r
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		r.setReason("cloud_error")
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			r.setReason("auth_failed")
-		}
-		return r
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, presetProbeMaxResponse+1))
-	if err != nil {
-		r.setReason(presetProbeRequestError(err))
-		return r
-	}
-	if len(body) > presetProbeMaxResponse {
-		r.setReason("invalid_response")
-		return r
-	}
-	ciphertext, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body)))
-	if err != nil {
-		r.setReason("invalid_response")
-		return r
-	}
-	plaintext, _ := RC4Drop1024(key, ciphertext)
 	presets, reason := parsePresetProbeResponse(plaintext, src.did)
 	r.setReason(reason)
 	switch reason {
@@ -224,6 +152,105 @@ func (m *Manager) probePresets(ctx context.Context, source string, transport htt
 		r.Capabilities.List = "unsupported"
 	}
 	return r
+}
+
+func (m *Manager) presetCredentials(ctx context.Context, src presetProbeSource) (*Creds, string) {
+	if ctx.Err() != nil {
+		return nil, presetProbeRequestError(ctx.Err())
+	}
+	if m == nil || m.store == nil {
+		return nil, "credentials_missing"
+	}
+	creds, err := m.LoadCreds()
+	if err != nil || creds == nil {
+		return nil, "credentials_missing"
+	}
+	security, err := base64.StdEncoding.DecodeString(creds.Ssecurity)
+	if err != nil || len(security) == 0 || !presetProbeCookieValue(creds.UserID) || !presetProbeCookieValue(creds.ServiceToken) {
+		return nil, "credentials_invalid"
+	}
+	if creds.UserID != src.userID {
+		return nil, "account_mismatch"
+	}
+	return creds, ""
+}
+
+type miotProperty struct {
+	DID   string          `json:"did"`
+	SIID  int             `json:"siid"`
+	PIID  int             `json:"piid"`
+	Code  *int            `json:"code,omitempty"`
+	Value json.RawMessage `json:"value,omitempty"`
+}
+
+func requestMIoTProperties(ctx context.Context, src presetProbeSource, creds *Creds, transport http.RoundTripper, path string, properties []miotProperty) ([]byte, string) {
+	data, err := json.Marshal(struct {
+		Params []miotProperty `json:"params"`
+	}{Params: properties})
+	if err != nil {
+		return nil, "invalid_response"
+	}
+	return requestXiaomiCloud(ctx, src, creds, transport, path, data)
+}
+
+func requestXiaomiCloud(ctx context.Context, src presetProbeSource, creds *Creds, transport http.RoundTripper, path string, data []byte) ([]byte, string) {
+	nonce := genNonce()
+	signedNonce, err := SignedNonce(creds.Ssecurity, nonce)
+	if err != nil {
+		return nil, "credentials_invalid"
+	}
+	key, _ := base64.StdEncoding.DecodeString(signedNonce)
+	hash := EncSignature(http.MethodPost, path, signedNonce, []string{"data=" + string(data)})
+	encryptedData, _ := RC4Drop1024(key, data)
+	encryptedHash, _ := RC4Drop1024(key, []byte(hash))
+	form := url.Values{
+		"data":       {base64.StdEncoding.EncodeToString(encryptedData)},
+		"rc4_hash__": {base64.StdEncoding.EncodeToString(encryptedHash)},
+		"_nonce":     {nonce},
+	}
+	form.Set("signature", EncSignature(http.MethodPost, path, signedNonce,
+		[]string{"data=" + form.Get("data"), "rc4_hash__=" + form.Get("rc4_hash__")}))
+	if path == subdeviceListPath {
+		form.Set("ssecurity", creds.Ssecurity)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, src.baseURL+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, "invalid_source"
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if path == subdeviceListPath {
+		req.Header.Set("User-Agent", "Android-7.1.1-1.0.0-ONEPLUS A3010-136-QNSQ/1.0.0 MICloud/1.0")
+	}
+	req.AddCookie(&http.Cookie{Name: "userId", Value: creds.UserID})
+	req.AddCookie(&http.Cookie{Name: "serviceToken", Value: creds.ServiceToken})
+	client := &http.Client{
+		Transport: transport, Timeout: presetProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, presetProbeRequestError(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, "auth_failed"
+		}
+		return nil, "cloud_error"
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, presetProbeMaxResponse+1))
+	if err != nil {
+		return nil, presetProbeRequestError(err)
+	}
+	if len(body) > presetProbeMaxResponse {
+		return nil, "invalid_response"
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body)))
+	if err != nil {
+		return nil, "invalid_response"
+	}
+	plaintext, _ := RC4Drop1024(key, ciphertext)
+	return plaintext, ""
 }
 
 func presetProbeCookieValue(value string) bool {
@@ -253,7 +280,7 @@ func presetProbeRequestError(err error) string {
 // error is treated as proof that the camera hardware lacks preset support.
 func presetProbeCodeReason(code int) string {
 	switch code {
-	case -704030003:
+	case -704040002, -704040003, -704030003:
 		return "property_unsupported"
 	case -704042011:
 		return "device_offline"

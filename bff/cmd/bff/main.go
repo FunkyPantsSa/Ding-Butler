@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,8 +44,19 @@ func main() {
 	}
 }
 
+var releaseNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`)
+
 func run(args []string) error {
 	cfg := config.Load()
+	if len(args) == 2 && args[0] == "--notify-update" {
+		if !releaseNamePattern.MatchString(args[1]) {
+			return errors.New("invalid release name")
+		}
+		options := store.Options{Driver: cfg.DBDriver, Path: cfg.DBPath, DatabaseURL: cfg.DatabaseURL}
+		return notify.SendLifecycle(context.Background(), func(ctx context.Context, key string) (string, error) {
+			return store.ReadExistingSetting(ctx, options, key)
+		}, notify.LifecycleUpdated, args[1])
+	}
 	cfg.LogStartup(log.Default())
 	if err := cfg.Validate(); err != nil {
 		log.Printf("[bff] configuration validation FAILED: %v", err)
@@ -55,7 +67,7 @@ func run(args []string) error {
 		if len(args) == 1 && args[0] == "--check" {
 			return checkStartup(cfg)
 		}
-		return errors.New("usage: bff [--check]")
+		return errors.New("usage: bff [--check | --notify-update release]")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -196,17 +208,24 @@ func run(args []string) error {
 
 	httpSrv := &http.Server{
 		Addr:        cfg.HTTPAddr,
-		Handler:     httpapi.NewRouter(cfg, st, rdb, authMgr, streamMgr, consumer, sseHub, reporter, mediaClient, analyzerClient, httpapi.WithBackgroundRunner(startWorker)),
+		Handler:     httpapi.NewRouter(cfg, st, rdb, authMgr, streamMgr, consumer, sseHub, reporter, mediaClient, analyzerClient, httpapi.WithBackgroundRunner(startWorker), httpapi.WithPatrolWorker()),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
+	listener, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("HTTP serve failed target=%q: %s", config.SafeLogValue("BFF_HTTP_ADDR", cfg.HTTPAddr), store.ConnectionFailureReason(err))
+	}
 	serveErr := make(chan error, 1)
 	go func() {
 		log.Printf("[bff] HTTP starting listener target=%q", config.SafeLogValue("BFF_HTTP_ADDR", cfg.HTTPAddr))
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpSrv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
 	}()
+	startWorker(func(ctx context.Context) {
+		_ = notify.SendLifecycle(ctx, st.GetSetting, notify.LifecycleStarted, "")
+	})
 
 	var runErr error
 	select {
@@ -222,6 +241,9 @@ func run(args []string) error {
 	if err := httpSrv.Shutdown(shutCtx); err != nil {
 		log.Printf("[bff] HTTP shutdown: %v; closing active connections", err)
 		_ = httpSrv.Close()
+	}
+	if runErr == nil {
+		_ = notify.SendLifecycle(context.Background(), st.GetSetting, notify.LifecycleStopped, "")
 	}
 	return runErr
 }

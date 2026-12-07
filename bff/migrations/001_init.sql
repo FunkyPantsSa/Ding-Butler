@@ -82,6 +82,14 @@ CREATE INDEX IF NOT EXISTS idx_media_refs_path ON media_refs(path);
 
 -- Durable event clip work survives process restarts and is independent of
 -- detection ingestion and notification delivery.
+CREATE TABLE IF NOT EXISTS media_archive_jobs (
+  path TEXT PRIMARY KEY,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  receipt TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_media_archive_jobs_due ON media_archive_jobs(next_attempt_at, path);
+
 CREATE TABLE IF NOT EXISTS event_clip_jobs (
   business_event_id TEXT PRIMARY KEY,
   stream_id TEXT NOT NULL,
@@ -179,3 +187,93 @@ CREATE TABLE IF NOT EXISTS stream_presets (
 );
 
 
+
+CREATE TABLE IF NOT EXISTS patrol_plans (
+  stream_id TEXT PRIMARY KEY REFERENCES streams(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL,
+  device_key TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  next_at INTEGER NOT NULL,
+  config TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_patrol_plans_due ON patrol_plans(enabled, next_at);
+
+CREATE TABLE IF NOT EXISTS patrol_runs (
+  id TEXT PRIMARY KEY,
+  stream_id TEXT NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+  device_key TEXT NOT NULL,
+  trigger_key TEXT NOT NULL,
+  trigger_source TEXT NOT NULL,
+  config TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER NOT NULL DEFAULT 0,
+  phase TEXT NOT NULL,
+  return_state TEXT NOT NULL DEFAULT 'pending',
+  calibration_state TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  stop_requested INTEGER NOT NULL DEFAULT 0,
+  current_ordinal INTEGER NOT NULL DEFAULT -1,
+  epoch INTEGER NOT NULL DEFAULT 0,
+  worker TEXT NOT NULL DEFAULT '',
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(stream_id, trigger_key)
+);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_history ON patrol_runs(stream_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_work ON patrol_runs(phase, lease_until);
+
+CREATE TABLE IF NOT EXISTS patrol_control (
+  device_key TEXT PRIMARY KEY,
+  owner TEXT NOT NULL DEFAULT '',
+  epoch INTEGER NOT NULL DEFAULT 0,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  manual_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS patrol_windows (
+  run_id TEXT NOT NULL,
+  stream_id TEXT NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER NOT NULL DEFAULT 0,
+  calibration_version INTEGER NOT NULL DEFAULT 0,
+  calibration_eligible INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(run_id, stream_id)
+);
+CREATE INDEX IF NOT EXISTS idx_patrol_windows_stream ON patrol_windows(stream_id, ended_at, started_at);
+
+CREATE TABLE IF NOT EXISTS patrol_points (
+  run_id TEXT NOT NULL REFERENCES patrol_runs(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  capture_state TEXT NOT NULL DEFAULT 'pending',
+  vision_state TEXT NOT NULL DEFAULT 'pending',
+  model_state TEXT NOT NULL DEFAULT 'off',
+  image_ref TEXT NOT NULL DEFAULT '',
+  previous_ref TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL DEFAULT '{}',
+  worker TEXT NOT NULL DEFAULT '',
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(run_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_patrol_points_work ON patrol_points(vision_state, model_state, lease_until);
+
+CREATE TABLE IF NOT EXISTS patrol_references (
+  stream_id TEXT NOT NULL REFERENCES patrol_plans(stream_id) ON DELETE CASCADE,
+  version TEXT NOT NULL,
+  view_ref TEXT NOT NULL,
+  latest_ref TEXT NOT NULL,
+  captured_at INTEGER NOT NULL,
+  PRIMARY KEY(stream_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS patrol_captures (
+  ref_id TEXT PRIMARY KEY REFERENCES media_refs(ref_id) ON DELETE CASCADE,
+  metadata TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_patrol_points_image ON patrol_points(image_ref);
+CREATE INDEX IF NOT EXISTS idx_patrol_points_previous ON patrol_points(previous_ref);
+CREATE INDEX IF NOT EXISTS idx_patrol_reference_view ON patrol_references(view_ref);
+CREATE INDEX IF NOT EXISTS idx_patrol_reference_latest ON patrol_references(latest_ref);
+CREATE TABLE IF NOT EXISTS patrol_requests (
+  stream_id TEXT NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+  request_key TEXT NOT NULL,
+  run_id TEXT NOT NULL REFERENCES patrol_runs(id) ON DELETE CASCADE,
+  PRIMARY KEY(stream_id, request_key)
+);

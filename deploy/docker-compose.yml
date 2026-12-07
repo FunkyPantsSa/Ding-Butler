@@ -63,6 +63,8 @@ services:
       ANALYZER_REDIS_PASSWORD: ""
       ANALYZER_REDIS_DB: "0"
       ANALYZER_MODEL_DIR: /models
+      ANALYZER_PATROL_MODEL_URL: ${ANALYZER_PATROL_MODEL_URL:-}
+      ANALYZER_PATROL_MODEL_ID: ${ANALYZER_PATROL_MODEL_ID:-SmolVLM-256M-Instruct}
     depends_on:
       redis:
         condition: service_healthy
@@ -79,6 +81,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.bff
     restart: unless-stopped
+    stop_grace_period: 20s
     env_file:
       - ${BUTLER_ENV_FILE:-../.env}
     environment:

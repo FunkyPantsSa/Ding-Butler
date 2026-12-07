@@ -94,10 +94,10 @@ class AudioListener(threading.Thread):
         listener.start()
         return listener
 
-    def stop(self) -> None:
+    def stop(self, wait: bool = True) -> None:
         self._stop_event.set()
         self._close_process()
-        if self.is_alive() and threading.current_thread() is not self:
+        if wait and self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=2.0)
 
     def _close_process(self) -> None:

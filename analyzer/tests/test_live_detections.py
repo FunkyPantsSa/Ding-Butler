@@ -188,3 +188,65 @@ def test_snapshot_with_boxes_uses_the_same_analyzed_frame_for_both_images(monkey
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_live_image_and_alert_lookup_use_same_inference_frame(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(session_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: clock[0])
+    session, publisher, _, _ = fixture_session()
+    session.pipeline.enabled = {"person"}
+    session.pipeline.det = lambda *_: [{"cls": 0, "bbox": [20, 20, 90, 140], "score": 0.9}]
+    frame = np.full((160, 240, 3), 40, dtype=np.uint8)
+    session._infer_frame(frame, 1_000_000, clock[0])
+    session._infer_frame(frame, 1_000_200, clock[0])
+    trigger = publisher.events[-1]
+    session._update_latest_jpeg(np.full_like(frame, 180))
+    paired = session.get_live_detections(True)
+    repeated = session.get_live_detections(True, paired["frame_id"])
+    assert "jpeg" not in repeated and repeated["frame_id"] == paired["frame_id"]
+    shot = session.get_event_frame(trigger["event_id"])
+    assert shot == paired["jpeg"]
+    image = cv2.imdecode(np.frombuffer(shot, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert np.all(image == 40)
+
+    servicer = AnalyzerServicer(SimpleNamespace(), publisher)
+    servicer.sessions["cam1"] = session
+    server = start_health_server(
+        "127.0.0.1:0", lambda: {}, service_token="test-fixture-service-token",
+        live_detections_fn=servicer.get_live_detections, event_frame_fn=servicer.get_event_frame,
+    )
+    try:
+        assert request(server, stream="cam1?image=1")[1]["jpeg"] == base64.b64encode(shot).decode()
+        connection = http.client.HTTPConnection(*server.server_address, timeout=2)
+        path = "/event-frame/cam1?event_id=" + trigger["event_id"]
+        connection.request("GET", path)
+        assert connection.getresponse().status == 401
+        connection.close()
+        connection.request("GET", path, headers={"Authorization": "Bearer test-fixture-service-token"})
+        response = connection.getresponse()
+        assert response.status == 200 and response.read() == shot
+        connection.close()
+        clock[0] += session_module.EVIDENCE_MAX_AGE + 1
+        assert session.get_event_frame(trigger["event_id"]) is None
+        assert session._evidence_bytes == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stop_clears_cached_frame_and_no_detectors_start_no_video_worker():
+    class LeasePublisher(Publisher):
+        def renew_lease(self, *_args, **_kwargs):
+            pass
+
+    session = StreamSession("disabled", "cam1", "rtsp://fixture", 1, 5, [], "/missing", 1, LeasePublisher(), False)
+    session.start()
+    try:
+        assert [thread.name for thread in session._threads] == ["hb-cam1"]
+        session._update_latest_jpeg(np.full((64, 64, 3), 33, dtype=np.uint8))
+        session._enqueue_drop_oldest(("queued",))
+    finally:
+        session.stop()
+    assert not session.has_frame and session.frame_queue.empty()
+    assert not session.get_live_detections()["analysis_active"]

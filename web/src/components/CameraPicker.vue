@@ -18,7 +18,7 @@
         @click.self="closePicker" @close="resetPicker">
         <div class="dialog-content">
           <header class="dialog-heading">
-            <h3 :id="headingId">{{ label }}</h3>
+            <h2 :id="headingId">{{ label }}</h2>
             <button type="button" class="btn" autofocus @click="closePicker">关闭</button>
           </header>
           <input v-model="query" type="search" class="camera-search" aria-label="搜索摄像头"
@@ -123,7 +123,7 @@ function chooseOnlyResult(event: KeyboardEvent) {
   max-height: min(520px, calc(100dvh - 24px));
 }
 .dialog-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.dialog-heading h3 { margin: 0; font-size: 17px; }
+.dialog-heading h2 { margin: 0; font-size: 17px; }
 .camera-search {
   flex: none; width: 100%; padding: 8px 12px; min-height: 42px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--bg); font-size: 16px;

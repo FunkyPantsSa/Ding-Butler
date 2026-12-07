@@ -2,7 +2,7 @@
   <div class="relay-page">
     <header class="relay-heading">
       <div>
-        <h2>go2rtc 与米家摄像头</h2>
+        <h2>摄像头中转</h2>
         <p class="muted">查看小米源流经过 go2rtc 中转后的实际参数，调整拉流清晰度并核对分析输入。</p>
       </div>
       <button class="btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新设备与分析状态' }}</button>

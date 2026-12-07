@@ -150,25 +150,20 @@ func (r *Recorder) ExportRecordingRange(ctx context.Context, streamID string, st
 		if err != nil {
 			return RecordingExport{}, fmt.Errorf("could not read a retained recording: %w", err)
 		}
-		concatList.WriteString("file '")
-		concatList.WriteString(strings.ReplaceAll(filename, "'", "'\\''"))
-		concatList.WriteString("'\n")
-	}
-	stage = "write_concat_manifest"
-	listFile := filepath.Join(workDir, "recordings.txt")
-	if err := os.WriteFile(listFile, []byte(concatList.String()), 0o600); err != nil {
-		return RecordingExport{}, err
+		writeRecordingConcatEntry(&concatList, filename)
 	}
 	outputFile := filepath.Join(workDir, "export.mp4")
 	startOffset := float64(startWallMS-videos[0].StartWallMS) / 1000
 	duration := float64(endWallMS-startWallMS) / 1000
-	args := []string{"-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listFile,
+	args := []string{"-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-protocol_whitelist", "pipe,file", "-i", "pipe:0",
 		"-ss", fmt.Sprintf("%.3f", startOffset), "-t", fmt.Sprintf("%.3f", duration)}
 	args = append(args, r.h264EncodingArgs()...)
 	args = append(args, "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)",
 		"-c:a", "aac", "-ac", "1", "-b:a", "96k", "-movflags", "+faststart", outputFile)
 	stage = "assemble_video"
-	if err := exec.CommandContext(ctx, r.ffmpegBin, args...).Run(); err != nil {
+	cmd := exec.CommandContext(ctx, r.ffmpegBin, args...)
+	cmd.Stdin = strings.NewReader(concatList.String())
+	if err := cmd.Run(); err != nil {
 		return RecordingExport{}, fmt.Errorf("could not assemble the selected recordings: %w", err)
 	}
 	stage = "open_output"
@@ -208,4 +203,12 @@ func (r *Recorder) ExportRecordingRange(ctx context.Context, streamID string, st
 	}
 	return RecordingExport{ExportID: exportID, StreamID: streamID, StartWallMS: startWallMS, EndWallMS: endWallMS,
 		Filename: path.Base(key), SizeBytes: info.Size(), DownloadURL: downloadURL, ExpiresAt: expiresAt}, nil
+}
+
+func writeRecordingConcatEntry(list *strings.Builder, filename string) {
+	// A pipe has no parent directory. Use an explicit file protocol and quote
+	// the absolute path using FFmpeg's concat escaping rules.
+	list.WriteString("file 'file:")
+	list.WriteString(strings.ReplaceAll(filepath.ToSlash(filename), "'", "'\\''"))
+	list.WriteString("'\n")
 }

@@ -155,6 +155,8 @@ export interface LiveDetectionsResp {
   frame_height: number
   confidence_threshold: number
   detections: DetectionEvent[]
+  frame_id?: string
+  jpeg?: string
 }
 
 export interface RecordingCleanupPreview {
@@ -208,6 +210,28 @@ export interface RecordingCleanupJob {
 export interface RecordingCachePolicy {
   local_cache_minutes: number
   local_cache_managed_by_unified: boolean
+}
+
+export interface RecordingProcessingSettings {
+  segment_seconds: number
+  video_mode: 'original' | 'h264'
+}
+
+export interface RecordingProcessingStatus {
+  settings: RecordingProcessingSettings
+  ffmpeg_available: boolean
+  ffprobe_available: boolean
+  h264_encoder: string
+  relay_running: boolean
+  workers: Array<{
+    stream_id: string
+    mode: string
+    video: string
+    audio: string
+    segment_seconds: number
+    last_closed_ms?: number
+  }>
+  preview_frames: { analyzer: number; relay: number; mock: number; unavailable: number }
 }
 
 export interface RecordingStorageStatus extends RecordingCachePolicy {
@@ -620,7 +644,7 @@ export interface AnalyzerRuntimeStatus {
 }
 
 // Retain the API operation while excluding query values and resource identifiers.
-const diagnosticSegments = new Set(('auth login logout me password settings security streams export import reconnect ptz mode analysis-settings presets goto live-token snapshot segments calibration analysis detections live-detections calibrations restore cameras discover mi creds devices send-code verify start events stream outbox retry media reports daily notifications test-notify alert-capabilities alert-rules alert-rule-matches validate simulate zone-types alerts system status analyzer database tables cleanup preview storage retention policy jobs resume objects recordings archive exports quality quality-probes diagnostics preset-probe redis keys key models downloads reload').split(' '))
+const diagnosticSegments = new Set(('auth login logout me password settings security streams export import reconnect ptz mode analysis-settings presets goto live-token snapshot segments calibration analysis detections live-detections calibrations restore cameras discover mi creds devices send-code verify start events stream outbox retry media reports daily notifications test-notify alert-capabilities alert-rules alert-rule-matches validate simulate zone-types alerts system status analyzer database tables cleanup preview storage retention policy jobs resume objects recordings archive exports quality quality-probes diagnostics preset-probe xiaomi-presets redis keys key models downloads reload').split(' '))
 function diagnosticRoute(path: string): string {
   return path.split(/[?#]/, 1)[0]
     .split('/').map(segment => segment === '' || diagnosticSegments.has(segment) ? segment : ':id').join('/')
@@ -703,6 +727,9 @@ export const api = {
   getSecuritySettings: () => req<{ session_timeout_minutes: number }>('/settings/security'),
   putSecuritySettings: (session_timeout_minutes: number) =>
     req<SessionTiming>('/settings/security', { method: 'PUT', body: JSON.stringify({ session_timeout_minutes }) }),
+  getMediaAccess: () => req<{ proxy_enabled: boolean }>('/settings/media-access'),
+  putMediaAccess: (proxy_enabled: boolean) =>
+    req<{ proxy_enabled: boolean }>('/settings/media-access', { method: 'PUT', body: JSON.stringify({ proxy_enabled }) }),
 
   getStreams: () => req<{ streams: StreamItem[] }>('/streams'),
   createStream: (body: { id: string; name: string; internal_rtsp_url: string; mode: string; mi_device_id?: string; enabled?: boolean }) =>
@@ -748,7 +775,10 @@ export const api = {
       body: JSON.stringify({ command, preset_id, duration_sec: 0.8 }),
     }),
   getLiveToken: (id: string, signal?: AbortSignal) => req<LiveTokenResp>(`/streams/${id}/live-token`, { signal }),
-  getLiveDetections: (id: string, signal?: AbortSignal) => req<LiveDetectionsResp>(`/streams/${encodeURIComponent(id)}/live-detections`, { signal }),
+  getLiveDetections: (id: string, signal?: AbortSignal, after?: string) => {
+    const query = after === undefined ? '' : '?' + new URLSearchParams({ image: '1', after })
+    return req<LiveDetectionsResp>(`/streams/${encodeURIComponent(id)}/live-detections${query}`, { signal })
+  },
   getSnapshot: (id: string, purpose?: 'snapshot' | 'calibration') =>
     req<{ ref_id: string; snapshot_url: string }>(`/streams/${id}/snapshot${purpose ? `?purpose=${purpose}` : ''}`),
   setAnalysis: (id: string, enabled: boolean) =>
@@ -879,6 +909,9 @@ export const api = {
   cancelRecordingCleanupJob: (id: string) =>
     req<RecordingCleanupJob>(`/recordings/cleanup/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' }),
   getRecordingStorage: (signal?: AbortSignal) => req<RecordingStorageStatus>('/recordings/storage', { signal }),
+  getRecordingProcessing: () => req<RecordingProcessingStatus>('/recordings/processing'),
+  saveRecordingProcessing: (settings: RecordingProcessingSettings) =>
+    req<RecordingProcessingStatus>('/recordings/processing', { method: 'POST', body: JSON.stringify(settings) }),
   saveRecordingCache: (minutes: number) => req<RecordingCachePolicy>('/recordings/storage/cache', {
     method: 'POST', body: JSON.stringify({ local_cache_minutes: minutes }),
   }),

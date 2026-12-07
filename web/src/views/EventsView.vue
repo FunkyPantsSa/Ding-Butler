@@ -1,7 +1,7 @@
 <template>
   <div class="card events-view">
     <header class="page-header">
-      <h2>事件时间线</h2>
+      <h1 class="page-title">事件时间线</h1>
 
     </header>
 
@@ -73,14 +73,13 @@
         <article v-for="ev in events" :key="ev.id" :class="['ev-row', { 'has-snapshot': ev.snapshot_url && !failedSnapshots.has(ev.snapshot_url) }]">
           <button v-if="ev.snapshot_url && !failedSnapshots.has(ev.snapshot_url)" type="button" class="snapshot-button" aria-label="查看事件快照" :disabled="mediaLoading" @click="openMedia(ev, false)">
             <span class="snap-wrap">
-              <img :key="ev.snapshot_url" :src="ev.snapshot_url" alt="" class="thumb" loading="lazy" decoding="async" @error="failedSnapshots.add(ev.snapshot_url)" />
-              <span v-if="ev.bbox" class="snap-box" :class="bboxAppearance(ev.bbox_type).className" :style="snapBoxStyle(ev)" aria-hidden="true" />
+              <img :key="ev.snapshot_url" :src="alertSnapshotURL(ev.id)" alt="" class="thumb" loading="lazy" decoding="async" @error="failedSnapshots.add(ev.snapshot_url)" />
             </span>
           </button>
 
           <div class="ev-content">
             <div class="ev-heading">
-              <h3>{{ ev.rule_name || eventTypes.get(ev.event_type) || ev.event_type }}</h3>
+              <h2>{{ ev.rule_name || eventTypes.get(ev.event_type) || ev.event_type }}</h2>
               <span :class="['badge', `badge-${ev.severity}`]">{{ severityLabels[ev.severity] }}</span>
               <span v-if="ev.status === 'acked' || ev.status === 'confirmed'" class="badge badge-ok">已确认</span>
               <span v-else-if="ev.status === 'false_positive'" class="badge badge-low">已标误报</span>
@@ -137,11 +136,7 @@
             <strong>{{ mediaModal.title }}</strong>
             <button class="btn" @click="closeMedia">关闭</button>
           </div>
-          <MediaPreview :key="mediaModal.key" :src="mediaModal.url" :is-clip="mediaModal.isClip" :mime-type="mediaModal.mimeType" :detection-stream-id="mediaModal.streamId" :start-wall-ms="mediaModal.startWallMs" :end-wall-ms="mediaModal.endWallMs">
-            <div v-if="mediaModal.bbox" class="snap-box" :class="bboxAppearance(mediaModal.bbox_type).className" :style="snapBoxStyle(mediaModal)">
-              <span>{{ bboxAppearance(mediaModal.bbox_type).label }}</span>
-            </div>
-          </MediaPreview>
+          <MediaPreview :key="mediaModal.key" :src="mediaModal.url" :is-clip="mediaModal.isClip" :mime-type="mediaModal.mimeType" :detection-stream-id="mediaModal.streamId" :start-wall-ms="mediaModal.startWallMs" :end-wall-ms="mediaModal.endWallMs" />
         </div>
       </div>
 
@@ -152,7 +147,7 @@
             <button class="btn" @click="closeDetail">关闭</button>
           </div>
           <section class="rule-evidence" aria-label="告警触发解释">
-            <h3>触发规则与观测证据</h3>
+            <h2>触发规则与观测证据</h2>
             <template v-if="detailEv.rule_id">
               <p><strong>{{ detailEv.rule_name || detailEv.rule_id }}</strong> · 修订 {{ detailEv.rule_version }}</p>
               <dl v-if="detailEv.trigger_evidence">
@@ -225,7 +220,7 @@ const needsReconnectRefresh = ref(false)
 const markingId = ref('')
 const needsAutoRefresh = computed(() => !loading.value && !markingId.value
   && (needsReconnectRefresh.value || (page.value === 1 && hasUpdates.value)))
-const mediaModal = ref<{ key: number; eventId: string; url: string; title: string; isClip?: boolean; mimeType?: string; bbox?: BusinessEvent['bbox']; bbox_type?: string; streamId?: string; startWallMs?: number; endWallMs?: number } | null>(null)
+const mediaModal = ref<{ key: number; eventId: string; url: string; title: string; isClip?: boolean; mimeType?: string; streamId?: string; startWallMs?: number; endWallMs?: number } | null>(null)
 const detailEv = ref<BusinessEvent | null>(null)
 let requestController: AbortController | undefined
 let requestSequence = 0
@@ -457,8 +452,8 @@ async function openMedia(ev: BusinessEvent, isClip: boolean) {
       return
     }
     mediaModal.value = {
-      key: sequence, eventId: fresh.id, url, title: isClip ? '事件前后录像 - ' + fresh.summary : fresh.summary,
-      isClip, mimeType: fresh.clip_mime_type, bbox: isClip ? undefined : fresh.bbox, bbox_type: fresh.bbox_type,
+      key: sequence, eventId: fresh.id, url: isClip ? url : alertSnapshotURL(fresh.id), title: isClip ? '事件前后录像 - ' + fresh.summary : fresh.summary,
+      isClip, mimeType: fresh.clip_mime_type,
       streamId: fresh.stream_id, startWallMs: fresh.clip_start_wall_ms, endWallMs: fresh.clip_end_wall_ms,
     }
   } catch (error: any) {
@@ -505,34 +500,8 @@ function transitionLabel(value: string) {
   return ({ entered: '确认进入', exited: '确认离开', dwell_threshold: '连续驻留超时', 'zone.entered': '确认进入', 'zone.exited': '确认离开', 'zone.dwell_threshold': '连续驻留超时' } as Record<string, string>)[value] || value
 }
 
-function bboxAppearance(type?: string) {
-  switch (type) {
-    case 'PERSON':
-    case 'POSE':
-      return { label: '人员', className: 'snap-person' }
-    case 'PET':
-      return { label: '宠物', className: 'snap-pet' }
-    case 'SMOKE':
-      return { label: '烟雾', className: 'snap-smoke' }
-    case 'FIRE':
-      return { label: '明火', className: 'snap-fire' }
-    default:
-      return { label: type || '检测区域', className: 'snap-unknown' }
-  }
-}
-
-function pct(v: number) {
-  return Math.min(100, Math.max(0, v * 100)) + '%'
-}
-
-function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
-  const b = ev.bbox || { x: 0, y: 0, w: 1, h: 1 }
-  return {
-    left: pct(b.x),
-    top: pct(b.y),
-    width: pct(b.w),
-    height: pct(b.h),
-  }
+function alertSnapshotURL(id: string) {
+  return `/api/events/${encodeURIComponent(id)}/snapshot`
 }
 </script>
 
@@ -540,7 +509,6 @@ function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
 .events-view { container: events / inline-size; }
 .page-header, .modal-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .page-header { margin-bottom: 12px; }
-.page-header h2 { margin: 0; }
 .page-header .btn { padding-inline: 10px; color: var(--muted); background: transparent; font-size: 12px; }
 .modal-header { margin-bottom: 12px; }
 .modal-header strong { min-width: 0; flex: 1; overflow-wrap: anywhere; }
@@ -584,7 +552,7 @@ function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
 .ev-row.has-snapshot { grid-template-columns: var(--thumb-width) minmax(0, 1fr) auto; }
 .ev-content { min-width: 0; }
 .ev-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; }
-.ev-heading h3 { margin: 0; font-size: 15px; line-height: 1.3; }
+.ev-heading h2 { margin: 0; font-size: 15px; line-height: 1.3; }
 .ev-heading .badge { padding: 1px 6px; font-size: 11px; white-space: nowrap; }
 .ev-summary { margin: 4px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 .ev-meta { display: flex; flex-wrap: wrap; gap: 1px 9px; margin: 4px 0 0; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -604,13 +572,6 @@ function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
 .page-size { color: var(--muted); }
 .page-size .select, .page-actions .btn { min-height: 34px; padding: 3px 8px; font-size: 12px; white-space: nowrap; }
 .page-count { font-variant-numeric: tabular-nums; }
-.snap-box { position: absolute; border: 2px solid; box-sizing: border-box; }
-.snap-pet { border-color: #f59e0b; }
-.snap-person { border-color: #38bdf8; }
-.snap-smoke { border-color: #c4b5fd; }
-.snap-fire { border-color: #f87171; }
-.snap-unknown { border-color: #94a3b8; }
-.snap-box > span { position: absolute; top: -18px; left: -2px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
 .modal-mask {
   --modal-pad-top: max(12px, env(safe-area-inset-top, 0px));
   --modal-pad-bottom: max(12px, env(safe-area-inset-bottom, 0px));
@@ -621,7 +582,7 @@ function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
 .modal-card .snap-wrap img { display: block; }
 .detail-pre { background: #020617; padding: 12px; border-radius: 8px; font-size: 12px; overflow: auto; max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; }
 .rule-evidence { margin: 16px 0; padding: 14px; background: var(--panel-alt); border-radius: 8px; font-size: 13px; }
-.rule-evidence h3 { margin: 0 0 10px; font-size: 15px; }
+.rule-evidence h2 { margin: 0 0 10px; font-size: 15px; }
 .rule-evidence dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 16px; }
 .rule-evidence dt { color: var(--muted); }
 .rule-evidence dd { margin: 0; overflow-wrap: anywhere; }
@@ -653,7 +614,7 @@ function snapBoxStyle(ev: { bbox?: BusinessEvent['bbox'] }) {
   .custom-label-suffix { display: none; }
   .event-stats dd { font-size: 18px; line-height: 1.15; }
   .ev-row.has-snapshot { --thumb-width: 68px; --thumb-height: 44px; }
-  .ev-heading h3 { font-size: 14px; }
+  .ev-heading h2 { font-size: 14px; }
   .ev-meta { column-gap: 6px; font-size: 11px; }
   .page-count { order: -1; flex-basis: 100%; }
 }

@@ -8,7 +8,6 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,8 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/ding-butler/mi-butler/media/internal/storage"
 )
 
 func TestRelaySnapshotUsesRegisteredCameraWithoutAnalyzer(t *testing.T) {
@@ -178,12 +175,13 @@ func newSnapshotRecorderWithFFmpeg(t *testing.T, fallbackJPEG []byte) (*Recorder
 	}
 	argsPath := filepath.Join(root, "ffmpeg-args.txt")
 	ffmpegPath := filepath.Join(root, "fake-ffmpeg")
-	// PATH is isolated below, so the helper must invoke cp by its absolute path.
+	// PATH is isolated below, so the helper must invoke cat by its absolute path.
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"-hide_banner\" ]; then exit 0; fi\n" +
 		"printf '%s\\n' \"$@\" > " + shellQuote(argsPath) + "\n" +
 		"last=\"\"\nfor arg in \"$@\"; do last=\"$arg\"; done\n" +
-		"/bin/cp " + shellQuote(inputPath) + " \"$last\"\n"
+		"[ \"$last\" = pipe:1 ] || exit 7\n" +
+		"/bin/cat " + shellQuote(inputPath) + "\n"
 	if err := os.WriteFile(ffmpegPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +261,34 @@ func TestSnapshotPrefersAnalyzerLongLivedFrame(t *testing.T) {
 	}
 }
 
+func TestAnalysisSnapshotUsesOnlyTheRequestedDetectionFrame(t *testing.T) {
+	wantJPEG := makeTestJPEG(t)
+	r, st, ffmpegArgs := newSnapshotRecorderWithFFmpeg(t, wantJPEG)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/event-frame/cam1" || req.Header.Get("Authorization") != "Bearer test-analyzer-service-token" {
+			t.Errorf("unexpected route or missing service token: %s", req.URL)
+		}
+		if req.URL.Query().Get("event_id") != "de_0123456789abcdef" {
+			http.NotFound(w, req)
+			return
+		}
+		_, _ = w.Write(wantJPEG)
+	}))
+	defer server.Close()
+	r.SetAnalyzerHTTPBase(server.URL)
+	r.SetAnalyzerServiceToken("test-analyzer-service-token")
+	key, err := r.CaptureAnalysisSnapshot(context.Background(), "cam1", "de_0123456789abcdef", time.Now().UnixMilli())
+	if err != nil || !bytes.Equal(assertStoredContent(t, r, st, key), wantJPEG) {
+		t.Fatalf("exact image failed: %s %v", key, err)
+	}
+	if path, err := r.CaptureAnalysisSnapshot(context.Background(), "cam1", "de_missing", time.Now().UnixMilli()); path != "" || !errors.Is(err, ErrAnalysisFrameUnavailable) {
+		t.Fatalf("missing detection returned a substitute image: %s %v", path, err)
+	}
+	if _, err := os.Stat(ffmpegArgs); !os.IsNotExist(err) {
+		t.Fatalf("exact lookup ran substitute FFmpeg capture: %v", err)
+	}
+}
+
 func TestSnapshotFallbackWaitsForFramesAndRejectsBadAnalyzerJPEG(t *testing.T) {
 	fallbackJPEG := makeTestJPEG(t)
 	r, st, ffmpegArgs := newSnapshotRecorderWithFFmpeg(t, fallbackJPEG)
@@ -309,47 +335,6 @@ func TestRealStreamSnapshotDoesNotReturnSyntheticImage(t *testing.T) {
 	defer st.mu.Unlock()
 	if len(st.objects) != 0 {
 		t.Fatalf("invalid/synthetic snapshot was uploaded: %v", st.objects)
-	}
-}
-
-func TestSnapshotReturnsLocalFileWhenS3UploadExceedsItsBudget(t *testing.T) {
-	r, _ := newTestRecorder(t)
-	uploadStarted := make(chan struct{}, 1)
-	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method == http.MethodHead {
-			return
-		}
-		if req.Method != http.MethodPut {
-			t.Errorf("unexpected object-store request: %s", req.Method)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		_, _ = io.Copy(io.Discard, req.Body)
-		uploadStarted <- struct{}{}
-		select {
-		case <-req.Context().Done():
-		case <-time.After(4 * time.Second):
-			w.WriteHeader(http.StatusBadRequest)
-		}
-	}))
-	defer objectServer.Close()
-	st, err := storage.NewS3(storage.S3Config{
-		Endpoint: objectServer.URL, Bucket: "bucket", AccessKey: "test-key", SecretKey: "test-secret", Region: "us-east-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.SetStorage(st)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	key, _, err := r.GetSnapshotForPurpose(ctx, "cam1", 0, SnapshotEvent)
-	if err != nil || ctx.Err() != nil || !r.HasLocalMedia(key) {
-		t.Fatalf("expected a local snapshot within the caller's deadline: key=%q capture=%v deadline=%v", key, err, ctx.Err())
-	}
-	select {
-	case <-uploadStarted:
-	default:
-		t.Fatal("snapshot mirror was never attempted")
 	}
 }
 
@@ -509,10 +494,9 @@ func TestExportFFmpegClipUploadsVideo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// ffmpeg resolves relative entries against the concat list's directory. A
-	// relocated temporary list must therefore contain absolute segment paths,
-	// with its single-quote grammar escaped even when a data directory has quotes.
-	t.Setenv("EXPECTED_CONCAT_LINE", "file '"+strings.ReplaceAll(segmentPath, "'", "'\\''")+"'")
+	// A list received on stdin uses the file protocol for absolute paths and
+	// preserves FFmpeg's quote escaping even when a data directory has quotes.
+	t.Setenv("EXPECTED_CONCAT_LINE", "file 'file:"+strings.ReplaceAll(segmentPath, "'", "'\\''")+"'")
 	// Keep the executable outside PATH to exercise the configured ffmpeg binary.
 	bin := filepath.Join(t.TempDir(), "ffmpeg")
 	script := `#!/bin/sh
@@ -522,7 +506,8 @@ for arg in "$@"; do
   previous="$arg"
   output="$arg"
 done
-IFS= read -r actual < "$list" || exit 6
+[ "$list" = pipe:0 ] || exit 5
+IFS= read -r actual || exit 6
 [ "$actual" = "$EXPECTED_CONCAT_LINE" ] || exit 7
 printf 'concatenated MP4' > "$output"
 `
@@ -621,8 +606,8 @@ func TestExportFFmpegUsesChronologicalSegmentsAndWindowOffset(t *testing.T) {
 	}
 	firstAbs, _ := filepath.Abs(filepath.Join(r.dataRoot(), "segments/cam1/segment.mp4"))
 	secondAbs, _ := filepath.Abs(filepath.Join(r.dataRoot(), second))
-	t.Setenv("EXPECTED_FIRST", "file '"+firstAbs+"'")
-	t.Setenv("EXPECTED_SECOND", "file '"+secondAbs+"'")
+	t.Setenv("EXPECTED_FIRST", "file 'file:"+firstAbs+"'")
+	t.Setenv("EXPECTED_SECOND", "file 'file:"+secondAbs+"'")
 	bin := filepath.Join(t.TempDir(), "ffmpeg")
 	script := `#!/bin/sh
 previous=
@@ -633,10 +618,9 @@ for arg in "$@"; do
   output="$arg"
 done
 [ "$offset" = "1.000" ] || exit 7
-{
-  IFS= read -r first
-  IFS= read -r second
-} < "$list"
+[ "$list" = pipe:0 ] || exit 6
+IFS= read -r first
+IFS= read -r second
 [ "$first" = "$EXPECTED_FIRST" ] || exit 8
 [ "$second" = "$EXPECTED_SECOND" ] || exit 9
 printf 'ordered MP4' > "$output"

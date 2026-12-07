@@ -446,15 +446,22 @@ func (r *Recorder) RecordingURL(ctx context.Context, localPath string, ttl int64
 	return u, exp, true, nil
 }
 
-// Export works after the local cache expires too. Downloads are scoped to a
-// single export operation, and never silently replace missing real video.
-func (r *Recorder) recordingExportFile(ctx context.Context, seg Segment, dir string) (string, error) {
+func (r *Recorder) localRecordingExportFile(seg Segment) (string, error) {
 	if !r.validRecordingPath(seg) {
 		return "", fmt.Errorf("invalid recording path")
 	}
 	local := filepath.Join(r.dataRoot(), filepath.FromSlash(seg.Path))
 	if info, err := os.Lstat(local); err == nil && info.Mode().IsRegular() {
 		return filepath.Abs(local)
+	}
+	return "", nil
+}
+
+// Export works after the local cache expires too. Downloads are scoped to a
+// single export operation, and never silently replace missing real video.
+func (r *Recorder) recordingExportFile(ctx context.Context, seg Segment, dir string) (string, error) {
+	if local, err := r.localRecordingExportFile(seg); local != "" || err != nil {
+		return local, err
 	}
 	a, err := r.recordingArchive(ctx, seg.SegmentID)
 	if err != nil {

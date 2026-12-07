@@ -53,7 +53,7 @@
       <div class="model-grid" :aria-busy="loading">
         <article v-for="model in catalog.models" :key="model.id" class="card model-card">
           <div class="section-heading">
-            <h3>{{ model.name }}</h3>
+            <h4>{{ model.name }}</h4>
             <span :class="['badge', model.installed ? 'badge-ok' : model.downloadable ? 'badge-medium' : 'badge-low']">{{ model.installed ? '已安装' : model.downloadable ? '未安装' : '手动准备' }}</span>
           </div>
           <p class="description">{{ model.description }}</p>
@@ -298,7 +298,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .model-card { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
 .model-card .section-heading { align-items: flex-start; }
-.model-card h3 { flex: 1 1 170px; }
+.model-card h4 { flex: 1 1 170px; margin: 0; font-size: 15px; }
 .description { font-size: 13px; }
 .model-details { display: flex; flex-direction: column; gap: 6px; font-size: 12px; margin: 0; }
 .model-details > div { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 8px; }

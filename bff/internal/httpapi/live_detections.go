@@ -25,6 +25,8 @@ type liveDetectionFrame struct {
 	FrameHeight         int               `json:"frame_height"`
 	ConfidenceThreshold float64           `json:"confidence_threshold"`
 	Detections          []json.RawMessage `json:"detections"`
+	FrameID             string            `json:"frame_id,omitempty"`
+	JPEG                string            `json:"jpeg,omitempty"`
 }
 
 // Preview uses the last completed inference frame, including its empty result.
@@ -58,6 +60,17 @@ func (h *Handler) handleLiveDetections(w http.ResponseWriter, r *http.Request) {
 	}
 	target.Path = strings.TrimRight(target.Path, "/") + "/live-detections/" + id
 	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
+	limit := int64(1 << 20)
+	includeImage := r.URL.Query().Get("image") == "1"
+	if includeImage {
+		after := r.URL.Query().Get("after")
+		if len(after) > 256 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid preview frame ID"})
+			return
+		}
+		target.RawQuery = url.Values{"image": {"1"}, "after": {after}}.Encode()
+		limit = 8 << 20
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -75,9 +88,9 @@ func (h *Handler) handleLiveDetections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	var frame liveDetectionFrame
-	if err != nil || len(raw) > 1<<20 || resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &frame) != nil ||
+	if err != nil || int64(len(raw)) > limit || resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &frame) != nil ||
 		frame.StreamID != id || !store.ValidConfidenceThreshold(frame.ConfidenceThreshold) ||
 		frame.FrameWidth < 0 || frame.FrameHeight < 0 || (frame.FrameAgeMS != nil && *frame.FrameAgeMS < 0) ||
 		(frame.AnalysisActive && frame.SessionID == "") || frame.Detections == nil {
@@ -86,6 +99,10 @@ func (h *Handler) handleLiveDetections(w http.ResponseWriter, r *http.Request) {
 	}
 	if !frame.AnalysisActive || frame.FrameAgeMS == nil || *frame.FrameAgeMS > 3000 || frame.WallTimeMS == nil {
 		frame.Detections = []json.RawMessage{}
+		frame.FrameID, frame.JPEG = "", ""
+	}
+	if !includeImage || frame.FrameID == "" {
+		frame.JPEG = ""
 	}
 	writeJSON(w, http.StatusOK, frame)
 }

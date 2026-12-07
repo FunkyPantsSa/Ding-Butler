@@ -82,7 +82,10 @@ func (s *Server) handlePresetProbe(w http.ResponseWriter, r *http.Request) {
 				fail(http.StatusConflict, "当前为演示流，无法验证真实设备预置位")
 				return
 			}
-			source = spec.Source
+			source = spec.RequestedSource
+			if source == "" {
+				source = spec.Source
+			}
 			break
 		}
 	}
@@ -115,7 +118,7 @@ func (s *Server) handlePresetProbe(w http.ResponseWriter, r *http.Request) {
 	result := s.mi.ProbePresets(ctx, source)
 	unchanged := false
 	for _, spec := range s.rtc.Streams() {
-		if spec.StreamID == body.StreamID && spec.Source == source && !spec.MockMode {
+		if spec.StreamID == body.StreamID && (spec.RequestedSource == source || spec.RequestedSource == "" && spec.Source == source) && !spec.MockMode {
 			unchanged = true
 			break
 		}

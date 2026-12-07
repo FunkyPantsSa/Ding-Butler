@@ -4,6 +4,7 @@ services:
 
   media:
     build:
+      network: ${BUTLER_BUILD_NETWORK:-default}
       args:
         GOPROXY: ${BUTLER_GOPROXY:-https://proxy.golang.org,direct}
     # Xiaomi P2P negotiates directly with LAN cameras on dynamically chosen UDP ports.
@@ -17,6 +18,7 @@ services:
 
   analyzer:
     build:
+      network: ${BUTLER_BUILD_NETWORK:-default}
       target: intel-gpu
     extra_hosts:
       media: ${BUTLER_MEDIA_BRIDGE_IP:?Run deploy/compose-intel.sh or set BUTLER_MEDIA_BRIDGE_IP}
@@ -35,6 +37,7 @@ services:
 
   bff:
     build:
+      network: ${BUTLER_BUILD_NETWORK:-default}
       args:
         GOPROXY: ${BUTLER_GOPROXY:-https://proxy.golang.org,direct}
     extra_hosts:
@@ -51,3 +54,7 @@ services:
         restart: true
       analyzer:
         condition: service_healthy
+
+  web:
+    build:
+      network: ${BUTLER_BUILD_NETWORK:-default}

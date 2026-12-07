@@ -1,7 +1,7 @@
 <template>
   <div class="rules-view">
     <header class="page-heading">
-      <div><h2>告警规则</h2></div>
+      <h2>自定义规则</h2>
       <div class="actions"><button class="btn" :disabled="loading || busy" @click="load">刷新</button><button class="btn btn-primary" :disabled="loading || !!loadError || busy || saving" @click="openNew()">＋ 新建规则</button></div>
     </header>
     <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
@@ -15,7 +15,7 @@
       <p v-if="loading" class="card muted" role="status">正在加载告警规则…</p>
       <p v-else-if="!visibleRules.length" class="card empty">{{ enabledOnly ? '没有已启用的自定义规则。' : '还没有自定义规则，点击「新建规则」或选择常用场景。' }}</p>
       <div class="rule-list"><article v-for="rule in visibleRules" :key="rule.id" class="card rule-card">
-        <div class="list-heading"><div><h3>{{ rule.definition.name }}</h3><small class="muted">修订 {{ rule.revision }} · {{ streamNames(rule.definition.scope.stream_ids) }}</small></div><span :class="['badge', rule.definition.enabled ? (rule.runtime_status === 'available' || rule.runtime_status === 'active' ? 'badge-ok' : 'badge-medium') : 'badge-neutral']">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span></div>
+        <div class="list-heading"><div><h4>{{ rule.definition.name }}</h4><small class="muted">修订 {{ rule.revision }} · {{ streamNames(rule.definition.scope.stream_ids) }}</small></div><span :class="['badge', rule.definition.enabled ? (rule.runtime_status === 'available' || rule.runtime_status === 'active' ? 'badge-ok' : 'badge-medium') : 'badge-neutral']">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span></div>
         <p>{{ rule.summary }}</p><p v-if="rule.reason" class="warning">{{ rule.reason }}</p>
         <div class="actions">
           <button class="btn" :disabled="busy || loading || saving" @click="openEdit(rule)">编辑</button>
@@ -313,6 +313,7 @@ onUnmounted(() => { active = false; loadSequence++; capabilitySequence++ })
 <style scoped>
 .rules-view { display: grid; gap: 20px; min-width: 0; }
 h2, h3, p { margin: 0; } h3 { font-size: 16px; } p { line-height: 1.7; } .muted { color: var(--muted); font-size: 13px; } small { font-size: 12px; }
+.rule-card h4 { margin: 0; font-size: 15px; }
 .page-heading, .list-heading, .actions, .templates { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; min-width: 0; }
 .quiet-panel form, .templates .actions {margin-top:16px} summary {cursor:pointer} .advanced {margin-top:20px} .quiet-panel small {margin-left:8px}
 .page-heading p { margin-top: 6px; } .actions { justify-content: flex-start; gap: 8px; } .actions > * { min-width: 0; max-width: 100%; }

@@ -18,7 +18,7 @@ type ClipJob struct {
 // or camera deletion while the media service was capturing the frame.
 func (s *Store) InsertEventSnapshotRef(ctx context.Context, ref MediaRef) (bool, error) {
 	kind := "snapshot"
-	if ref.Kind == "annotated_snapshot" {
+	if ref.Kind == "annotated_snapshot" || ref.Kind == MatchedSnapshotKind {
 		kind = ref.Kind
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO media_refs (ref_id, business_event_id, stream_id, kind, path, start_pts, end_pts, created_at)

@@ -95,6 +95,46 @@ type BusinessEvent struct {
 	RuleName          string         `json:"rule_name,omitempty"`
 	RuleVersion       int            `json:"rule_version,omitempty"`
 	TriggerEvidence   map[string]any `json:"trigger_evidence,omitempty"`
+	snapshotMatched   bool
+}
+
+const MatchedSnapshotKind = "analysis_snapshot"
+
+type AlertSnapshotEvidence struct {
+	DetectionID string `json:"detection_id"`
+	BBox        *BBox  `json:"bbox,omitempty"`
+	Type        string `json:"type,omitempty"`
+	WithBox     bool   `json:"with_box"`
+}
+
+func (be *BusinessEvent) SnapshotEvidence() (AlertSnapshotEvidence, bool) {
+	value, ok := be.TriggerEvidence["snapshot"]
+	if !ok {
+		return AlertSnapshotEvidence{}, false
+	}
+	if result, ok := value.(AlertSnapshotEvidence); ok {
+		return result, true
+	}
+	raw, err := json.Marshal(value)
+	var result AlertSnapshotEvidence
+	if err != nil || json.Unmarshal(raw, &result) != nil {
+		return AlertSnapshotEvidence{}, false
+	}
+	return result, true
+}
+
+func (s *Store) AlertDetectionGeometry(ctx context.Context, streamID, detectionID string) (*BBox, string, error) {
+	var detectionType, geometry string
+	err := s.db.QueryRowContext(ctx, `SELECT type, COALESCE(bbox_json,'') FROM detection_events WHERE event_id = ? AND stream_id = ?`,
+		detectionID, streamID).Scan(&detectionType, &geometry)
+	if err != nil {
+		return nil, "", err
+	}
+	var box BBox
+	if json.Unmarshal([]byte(geometry), &box) != nil || box.W <= 0 || box.H <= 0 {
+		return nil, detectionType, nil
+	}
+	return &box, detectionType, nil
 }
 
 type MediaRef struct {
@@ -745,6 +785,20 @@ func (s *Store) DeleteStream(ctx context.Context, id string) error {
 		return err
 	}
 	defer tx.Rollback()
+	for _, query := range []string{
+		`UPDATE patrol_control SET owner='',epoch=epoch+1,lease_until=0 WHERE owner IN (SELECT id FROM patrol_runs WHERE stream_id=?)`,
+		`DELETE FROM patrol_points WHERE run_id IN (SELECT id FROM patrol_runs WHERE stream_id=?)`,
+		`DELETE FROM patrol_requests WHERE stream_id=?`,
+		`DELETE FROM patrol_windows WHERE stream_id=?`,
+		`DELETE FROM patrol_runs WHERE stream_id=?`,
+		`DELETE FROM patrol_references WHERE stream_id=?`,
+		`DELETE FROM patrol_plans WHERE stream_id=?`,
+		`UPDATE media_refs SET kind='patrol' WHERE stream_id=? AND kind='patrol_protected'`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, id); err != nil {
+			return err
+		}
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM streams WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -901,8 +955,9 @@ func (s *Store) attachMediaURLs(ctx context.Context, be *BusinessEvent) {
 		var startWallMS, endWallMS int64
 		if err := rows.Scan(&refID, &kind, &path, &startWallMS, &endWallMS); err == nil {
 			switch kind {
-			case "snapshot":
+			case "snapshot", MatchedSnapshotKind:
 				be.SnapshotURL = "/api/media/" + refID
+				be.snapshotMatched = kind == MatchedSnapshotKind
 			case "clip":
 				be.ClipURL = "/api/media/" + refID
 				be.ClipStatus = "ready"
@@ -927,6 +982,12 @@ func (s *Store) attachMediaURLs(ctx context.Context, be *BusinessEvent) {
 // event so the frontend can annotate alarm snapshots. Missing detections,
 // empty bbox_json and unmarshal failures are ignored.
 func (s *Store) attachDetectionBBox(ctx context.Context, be *BusinessEvent) {
+	if evidence, ok := be.SnapshotEvidence(); ok {
+		if be.snapshotMatched {
+			be.BBox, be.BBoxType = evidence.BBox, evidence.Type
+		}
+		return
+	}
 	if len(be.DetectionEventIDs) == 0 {
 		return
 	}

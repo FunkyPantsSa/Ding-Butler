@@ -313,11 +313,11 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             return None
         return sess.get_latest_camera_jpeg()
 
-    def get_live_detections(self, stream_id: str) -> dict:
+    def get_live_detections(self, stream_id: str, include_image: bool = False, after: str = "") -> dict:
         with self.lock:
             sess = self.sessions.get(stream_id)
         if sess is not None:
-            return sess.get_live_detections()
+            return sess.get_live_detections(include_image, after)
         return {
             "stream_id": stream_id, "session_id": "", "analysis_active": False,
             "wall_time_ms": None, "frame_age_ms": None, "frame_width": 0, "frame_height": 0,
@@ -328,6 +328,11 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
         with self.lock:
             sess = self.sessions.get(stream_id)
         return sess.get_camera_snapshot_with_boxes() if sess is not None else None
+
+    def get_event_frame(self, stream_id: str, event_id: str):
+        with self.lock:
+            sess = self.sessions.get(stream_id)
+        return sess.get_event_frame(event_id) if sess is not None else None
 
     def shutdown(self) -> None:
         with self.lock:
@@ -357,7 +362,8 @@ def serve(cfg: AnalyzerConfig | None = None) -> None:
     health_srv = start_health_server(cfg.http_addr, servicer.status_dict, servicer.get_snapshot,
                                      model_manager, model_token=cfg.model_token, service_token=cfg.service_token,
                                      live_detections_fn=servicer.get_live_detections,
-                                     snapshot_with_boxes_fn=servicer.get_snapshot_with_boxes)
+                                     snapshot_with_boxes_fn=servicer.get_snapshot_with_boxes,
+                                     event_frame_fn=servicer.get_event_frame)
 
     grpc_srv = grpc.server(futures.ThreadPoolExecutor(max_workers=8),
                            interceptors=(ServiceAuthInterceptor(cfg.service_token),))

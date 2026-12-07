@@ -188,7 +188,8 @@ def check_redis(cfg: AnalyzerConfig, logger: logging.Logger, client=None) -> boo
             from redis.backoff import NoBackoff
             from redis.retry import Retry
             client = redis.Redis(host=cfg.redis_host, port=cfg.redis_port, password=cfg.redis_password or None,
-                                 db=cfg.redis_db, socket_connect_timeout=5, socket_timeout=5, retry=Retry(NoBackoff(), 0))
+                                 db=cfg.redis_db, protocol=2, socket_connect_timeout=5, socket_timeout=5,
+                                 retry=Retry(NoBackoff(), 0))
         client.ping()
     except Exception as exc:
         logger.error("[analyzer] Redis startup check FAILED endpoint=%s db=%d elapsed=%.3fs reason=%s",

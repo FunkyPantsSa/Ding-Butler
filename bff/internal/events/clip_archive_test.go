@@ -78,19 +78,18 @@ func (m *archiveMediaClient) ExportClip(ctx context.Context, req *mediav1.Export
 	return m.export(ctx, req)
 }
 
-func TestQQBoxedSnapshotKeepsOriginalEventPicture(t *testing.T) {
+func TestQQBoxedSnapshotUsesOriginalEventPicture(t *testing.T) {
 	c, st, _ := setupDurableConsumer(t)
 	ctx := context.Background()
 	if err := st.PutSetting(ctx, "notifications", `{"channels":["qq"],"qq_bot":{"include_snapshot":true,"include_detection_boxes":true}}`); err != nil {
 		t.Fatal(err)
 	}
 	const rawPath = "images/events/cam1/snap_original.jpg"
-	const annotatedPath = "images/events/cam1/snap_boxed.jpg"
 	c.mediaClient = &archiveMediaClient{snapshot: func(_ context.Context, req *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
-		if !req.GetIncludeDetectionBoxes() {
-			t.Error("QQ annotation setting did not request a boxed snapshot")
+		if req.GetIncludeDetectionBoxes() {
+			t.Error("QQ delivery should annotate the original event image using the event's stored detection")
 		}
-		return &mediav1.SnapshotAck{Path: rawPath, AnnotatedPath: annotatedPath}, nil
+		return &mediav1.SnapshotAck{Path: rawPath}, nil
 	}}
 	now := time.Now().UnixMilli()
 	if err := c.MaterializeBusinessEvent(ctx, "cam1", &rules.Candidate{EventType: "fire", Severity: "high", DedupKey: "qq_boxes"}, "det_boxes", now, now); err != nil {
@@ -103,9 +102,51 @@ func TestQQBoxedSnapshotKeepsOriginalEventPicture(t *testing.T) {
 	if events[0].OccurredAt != now || events[0].ClipStatus != "" {
 		t.Fatalf("unexpected timestamp or clip job: %+v", events[0])
 	}
-	ref, err := st.GetMediaRef(ctx, "ref_snap_boxed_"+events[0].ID)
-	if err != nil || ref.Kind != "annotated_snapshot" || ref.Path != annotatedPath {
-		t.Fatalf("boxed snapshot was not persisted for delivery: %+v %v", ref, err)
+	ref, err := st.GetMediaRef(ctx, "ref_snap_"+events[0].ID)
+	if err != nil || ref.Kind != "snapshot" || ref.Path != rawPath {
+		t.Fatalf("original snapshot was not persisted for delivery: %+v %v", ref, err)
+	}
+}
+
+func TestAlertUsesTriggerDetectionGeometryAndExactFrame(t *testing.T) {
+	c, st, _ := setupDurableConsumer(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	for _, detection := range []store.DetectionEventRow{
+		{EventID: "earlier", StreamID: "cam1", Type: "PET", BBoxJSON: `{"x":0.1,"y":0.2,"w":0.2,"h":0.3}`, WallTimeMS: now - 500},
+		{EventID: "trigger", StreamID: "cam1", Type: "PET", BBoxJSON: `{"x":0.6,"y":0.2,"w":0.2,"h":0.3}`, WallTimeMS: now},
+	} {
+		if err := st.InsertDetectionEvent(ctx, detection); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, exact := range []bool{true, false} {
+		c.mediaClient = &archiveMediaClient{snapshot: func(_ context.Context, request *mediav1.GetSnapshotRequest) (*mediav1.SnapshotAck, error) {
+			if request.GetAnalysisEventId() != "trigger" || request.GetPts() != now {
+				t.Errorf("wrong snapshot source: %v", request)
+			}
+			return &mediav1.SnapshotAck{Path: "images/events/cam1/frame.jpg", AnalysisFrame: exact}, nil
+		}}
+		kind := "test_fallback"
+		if exact {
+			kind = "test_exact"
+		}
+		candidate := &rules.Candidate{EventType: kind, Severity: "high", DedupKey: kind,
+			Evidence: map[string]any{"detection_event_ids": []string{"earlier", "trigger"}}}
+		if err := c.MaterializeBusinessEvent(ctx, "cam1", candidate, "trigger", now, now); err != nil {
+			t.Fatal(err)
+		}
+		alerts, err := st.ListBusinessEvents(ctx, "cam1", kind, 0, 0, 1)
+		if err != nil || len(alerts) != 1 {
+			t.Fatalf("list alert: %v %v", alerts, err)
+		}
+		got := alerts[0]
+		if exact && (got.BBox == nil || got.BBox.X != 0.6) {
+			t.Fatalf("snapshot used earlier observation: %+v", got.BBox)
+		}
+		if !exact && got.BBox != nil {
+			t.Fatalf("unmatched snapshot received a box: %+v", got.BBox)
+		}
 	}
 }
 

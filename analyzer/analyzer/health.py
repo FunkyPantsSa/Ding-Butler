@@ -12,6 +12,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from analyzer import patrol
 from analyzer.auth import authorized_service
 from analyzer.model_manager import DownloadConflict, ModelManager
 
@@ -20,9 +21,9 @@ logger = logging.getLogger("analyzer.http")
 
 def _diagnostic_route(path: str) -> str:
     path = path.split("?", 1)[0].split("#", 1)[0]
-    if path in {"/healthz", "/metrics", "/models", "/models/downloads"}:
+    if path in {"/healthz", "/metrics", "/models", "/models/downloads", "/patrol/compare", "/patrol/review"}:
         return path
-    for prefix in ("/snapshot/", "/snapshot-with-boxes/", "/live-detections/"):
+    for prefix in ("/snapshot/", "/snapshot-with-boxes/", "/live-detections/", "/event-frame/"):
         if path.startswith(prefix):
             return prefix + "{stream_id}"
     return "<unmatched>"
@@ -35,8 +36,9 @@ def start_health_server(
     model_manager: ModelManager | None = None,
     model_token: str = "",
     service_token: str = "",
-    live_detections_fn: Callable[[str], dict] | None = None,
+    live_detections_fn: Callable[..., dict] | None = None,
     snapshot_with_boxes_fn: Callable[[str], tuple[bytes, bytes, int] | None] | None = None,
+    event_frame_fn: Callable[[str, str], bytes | None] | None = None,
 ) -> ThreadingHTTPServer:
     host, port_s = addr.rsplit(":", 1) if ":" in addr else ("127.0.0.1", addr)
     port = int(port_s)
@@ -97,6 +99,18 @@ def start_health_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def jpeg_response(self, jpg: bytes | None):
+            if jpg is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpg)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(jpg)
+
         def do_GET(self):
             parsed = urlsplit(self.path)
             if parsed.path == "/models" and model_manager is not None:
@@ -120,7 +134,22 @@ def start_health_server(
                     self.json_response(401, {"error": "service authentication required"})
                     return
                 sid = unquote(parsed.path[len("/live-detections/"):])
-                self.json_response(200, live_detections_fn(sid))
+                query = parse_qs(parsed.query)
+                if query.get("image") == ["1"]:
+                    data = live_detections_fn(sid, True, query.get("after", [""])[0])
+                    jpg = data.pop("jpeg", None)
+                    if jpg is not None:
+                        data["jpeg"] = base64.b64encode(jpg).decode("ascii")
+                else:
+                    data = live_detections_fn(sid)
+                self.json_response(200, data)
+            elif parsed.path.startswith("/event-frame/") and event_frame_fn is not None:
+                if not authorized_service(self.headers.get_all("Authorization", []), service_token):
+                    self.json_response(401, {"error": "service authentication required"})
+                    return
+                sid = unquote(parsed.path[len("/event-frame/"):])
+                event_id = parse_qs(parsed.query).get("event_id", [""])[0]
+                self.jpeg_response(event_frame_fn(sid, event_id) if re.fullmatch(r"de_[a-f0-9]{16}", event_id) else None)
             elif parsed.path.startswith("/snapshot-with-boxes/") and snapshot_with_boxes_fn is not None:
                 if not authorized_service(self.headers.get_all("Authorization", []), service_token):
                     self.json_response(401, {"error": "service authentication required"})
@@ -140,17 +169,7 @@ def start_health_server(
                     self.json_response(401, {"error": "service authentication required"})
                     return
                 sid = self.path[len("/snapshot/"):].split("?")[0]
-                jpg = snapshot_fn(sid)
-                if jpg:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(len(jpg)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(jpg)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
+                self.jpeg_response(snapshot_fn(sid))
             elif self.path == "/metrics":
                 st = status_fn()
                 lines = [
@@ -170,6 +189,23 @@ def start_health_server(
                 self.end_headers()
 
         def do_POST(self):
+            route = urlsplit(self.path).path
+            if route in {"/patrol/compare", "/patrol/review"}:
+                if not authorized_service(self.headers.get_all("Authorization", []), service_token):
+                    self.json_response(401, {"reason": "unauthorized"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 34 * 1024 * 1024:
+                        self.json_response(413, {"reason": "invalid_request_size"})
+                        return
+                    body = json.loads(self.rfile.read(length))
+                except (ValueError, UnicodeDecodeError):
+                    self.json_response(400, {"reason": "invalid_request"})
+                    return
+                status, result = patrol.handle(body, route == "/patrol/review")
+                self.json_response(status, result)
+                return
             if urlsplit(self.path).path != "/models/downloads" or model_manager is None:
                 self.json_response(404, {"error": "not found"})
                 return

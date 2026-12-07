@@ -52,7 +52,7 @@ func archiveRouteRecorderWithFFmpeg(t *testing.T, ffmpeg string) (*recorder.Reco
 func TestRecordingArchiveAndStatusRequireMediaManagementAuthentication(t *testing.T) {
 	for _, secret := range []string{"test-archive-management-secret", ""} {
 		router := New(config.Config{ServiceToken: secret}, nil, nil, nil, nil, nil)
-		for _, endpoint := range []struct{ method, path string }{{http.MethodGet, "/recordings/storage"}, {http.MethodPost, "/recordings/storage/cache"}, {http.MethodPost, "/recordings/archive"}, {http.MethodPost, "/recordings/exports"}} {
+		for _, endpoint := range []struct{ method, path string }{{http.MethodGet, "/recordings/storage"}, {http.MethodPost, "/recordings/storage/cache"}, {http.MethodGet, "/recordings/processing"}, {http.MethodPost, "/recordings/processing"}, {http.MethodPost, "/recordings/archive"}, {http.MethodPost, "/recordings/exports"}} {
 			for _, auth := range []string{"", "Bearer wrong"} {
 				req := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(`{}`))
 				req.Header.Set("Authorization", auth)
@@ -63,6 +63,30 @@ func TestRecordingArchiveAndStatusRequireMediaManagementAuthentication(t *testin
 				}
 			}
 		}
+	}
+}
+
+func TestRecordingProcessingRouteSavesSettingsAndReportsDiagnostics(t *testing.T) {
+	rec, _, _ := archiveRouteRecorder(t)
+	router := New(config.Config{ServiceToken: "test-archive-management-secret"}, nil, nil, nil, rec, nil)
+	path := "/recordings/processing"
+	bad := archiveRouteRequest(router, http.MethodPost, path, `{"segment_seconds":0,"video_mode":"original"}`)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid processing settings accepted: %d", bad.Code)
+	}
+	saved := archiveRouteRequest(router, http.MethodPost, path, `{"segment_seconds":60,"video_mode":"h264"}`)
+	if saved.Code != http.StatusOK {
+		t.Fatalf("save processing settings: %d %s", saved.Code, saved.Body.String())
+	}
+	reply := archiveRouteRequest(router, http.MethodGet, path, "")
+	var status struct {
+		Settings      recorder.RecordingProcessing     `json:"settings"`
+		Workers       []recorder.RecordingWorkerStatus `json:"workers"`
+		PreviewFrames map[string]uint64                `json:"preview_frames"`
+	}
+	if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &status) != nil ||
+		status.Settings.VideoMode != "h264" || status.Settings.SegmentSeconds != 60 || status.Workers == nil || len(status.PreviewFrames) != 4 {
+		t.Fatalf("processing status: %d %s", reply.Code, reply.Body.String())
 	}
 }
 

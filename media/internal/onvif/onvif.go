@@ -3,6 +3,7 @@ package onvif
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -89,6 +90,15 @@ func (c *Client) moveSOAP(ctx context.Context, cmd string, presetID int32, durat
 	if err != nil {
 		return false, "", err
 	}
+	return c.moveWithProfile(ctx, tok, cmd, presetID, durationSec, speed)
+}
+
+func (c *Client) moveWithProfile(ctx context.Context, tok, cmd string, presetID int32, durationSec, speed float64) (bool, string, error) {
+	var escaped bytes.Buffer
+	if err := xml.EscapeText(&escaped, []byte(tok)); err != nil {
+		return false, "", err
+	}
+	tok = escaped.String()
 	if cmd == "stop" {
 		if err := c.stop(ctx, tok); err != nil {
 			return false, "", err
@@ -180,9 +190,19 @@ func (c *Client) soap(ctx context.Context, service, body, action string) (string
 		return "", err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("onvif status %d: %s", resp.StatusCode, string(raw))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("onvif status %d", resp.StatusCode)
+	}
+	const maxResponse = 256 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(raw) > maxResponse {
+		return "", fmt.Errorf("invalid ONVIF response body")
+	}
+	var envelope struct {
+		Fault *struct{} `xml:"Body>Fault"`
+	}
+	if xml.Unmarshal(raw, &envelope) == nil && envelope.Fault != nil {
+		return "", fmt.Errorf("ONVIF command rejected")
 	}
 	return string(raw), nil
 }

@@ -126,7 +126,14 @@ func isRetentionScratch(key string) bool {
 	if strings.HasPrefix(key, "tmp/clip-concat/") && strings.HasSuffix(key, "_concat.txt") {
 		return true
 	}
-	if (strings.HasPrefix(key, "images/snapshots/") || strings.HasPrefix(key, "images/events/")) && strings.HasPrefix(path.Base(key), "snap_") && strings.HasSuffix(key, ".tmp.jpg") {
+	name := path.Base(key)
+	if strings.HasPrefix(name, ".media-") && strings.HasSuffix(name, ".tmp") &&
+		(parts[0] == "images" || parts[0] == "basemaps" || strings.HasPrefix(key, "videos/clips/")) {
+		return true
+	}
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(key, ext)
+	if strings.HasSuffix(stem, ".tmp") && storage.IsArchivableMedia(strings.TrimSuffix(stem, ".tmp")+ext) {
 		return true
 	}
 	return len(parts) >= 4 && parts[0] == "segments" && strings.HasPrefix(parts[2], ".consolidate-")

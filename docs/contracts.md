@@ -90,6 +90,8 @@
 - 拼接下载：`POST /api/recordings/exports` 接收 `{stream_id,start_wall_ms,end_wall_ms}`（Unix 毫秒，最长24小时），要求 RustFS/S3 与 ffmpeg 均可用，且已保留录像完整覆盖区间、无超过1秒的中断；服务端将 MP4 独立上传至 `videos/exports/`，返回对象元数据及7天有效的 `download_url`。该对象不依赖环形录像的本地缓存保留期。
 - 回放识别框：`GET /api/streams/{id}/detections?from=&to=&limit=10000` 按流和包含端点的 Unix 毫秒范围查询历史检测；`from`、`to` 必须同时提供且 `from <= to`，可用 `type` 过滤。结果按 `wall_time_ms`、`event_id` 升序，每条包含 `session_id`、`track_id`、归一化 `bbox` 与 `confidence`，并应用当前全局置信度门槛。每页默认及最多 10000 条；`has_more=true` 时以返回的 `next_cursor` 请求下一页，其他查询条件保持一致。未提供 `from/to` 时保留原有实时窗口查询。
 - 实时预览检测框：`GET /api/streams/{id}/live-detections` 代理 Analyzer 最新完成推理的当前帧，返回 `stream_id`、`session_id`、`analysis_active`、`wall_time_ms`、服务端计算的 `frame_age_ms`、分析尺寸、`confidence_threshold` 和归一化 `detections`。预览在跟踪确认前提供 PERSON/PET/FIRE/SMOKE 框，告警事件仍保留原有确认条件。每帧替换结果；空帧、会话重建、停止或超过 3 秒时清框，禁止缓存。无首帧时两个时间字段为 null；请求须登录，BFF 仅携带服务令牌调用内部接口。
+- 同帧分析预览在该请求加上 `image=1`，返回绑定到同一推理帧的 `frame_id`、JPEG Base64 和检测框。已显示的帧 ID 可通过 `after` 回传，当前帧相同时省略图像和框。页面等对应 JPEG 解码后才更新画面和检测框。
+- 告警页通过 `GET /api/events/{id}/snapshot` 读取与 QQ 投递相同的图片。新事件只在实际触发的检测帧可用且启用标注时画框。普通抓拍仍可作无框的备用图。
 - 事件的 `clip_status` 为 `pending`（等待或正在生成）、`ready`（已就绪）、`failed`（重试后失败）；有媒体时提供 `clip_mime_type`。事件视频异步就绪时，以相同事件 ID 推送更新；前端合并已有事件，不重复弹出告警。独立视频不依赖环形录像长期保留。
 - 已验证时间范围的事件视频，在事件列表、详情和 SSE 更新中提供可选 `clip_start_wall_ms`、`clip_end_wall_ms`（Unix 毫秒），分别表示导出视频首帧和区间终点的实际时间。回放识别框以首帧时间加视频播放进度定位。旧事件视频或无法验证时间范围的片段省略这两个字段，不能用 `occurred_at - 25000` 推断首帧时间。
 - 旧全量事件清空：`POST /api/events/clear` 认证后返回 410 和 `/api/database/cleanup/preview` 指引，不删除数据。事件页链接到 `/cleanup`。

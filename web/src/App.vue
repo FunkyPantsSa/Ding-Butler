@@ -59,17 +59,21 @@
         </svg>
       </button>
       <nav id="primary-navigation" class="nav" aria-label="主导航">
-        <div v-for="group in navigation" :key="group.label" class="nav-group">
-          <span class="nav-group-label">{{ group.label }}</span>
-          <RouterLink v-for="item in group.links" :key="item.to" :to="item.to" :aria-label="item.label"
-            :class="{ 'section-active': route.matched.some(record => record.path === item.to) }">
-            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path :d="item.icon" />
-            </svg>
-            <span class="nav-label">{{ item.label }}</span>
-            <span class="nav-label-compact">{{ item.short }}</span>
-          </RouterLink>
+        <div v-for="group in navigation" :key="group.id" class="nav-group">
+          <div :id="group.id" class="nav-group-label">{{ group.label }}</div>
+          <ul class="nav-group-links" :aria-labelledby="group.id">
+            <li v-for="item in group.links" :key="item.to">
+              <RouterLink :to="item.to" :aria-label="item.label"
+                :class="{ 'section-active': route.matched.some(record => record.path === item.to) }">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path :d="item.icon" />
+                </svg>
+                <span class="nav-label">{{ item.label }}</span>
+                <span class="nav-label-compact">{{ item.short }}</span>
+              </RouterLink>
+            </li>
+          </ul>
         </div>
       </nav>
       <div class="sse-pill">
@@ -101,13 +105,14 @@ const store = useButlerStore()
 const route = useRoute()
 const sidebarCollapsed = ref(false)
 const navigation = [
-  { label: '日常看护', links: [
+  { id: 'nav-care', label: '日常看护', links: [
     { to: '/', label: '实时看护', short: '看护', icon: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z' },
+    { to: '/patrol', label: '智能巡视', short: '巡视', icon: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m5-3a3 3 0 1 0 6 0 3 3 0 1 0-6 0Z' },
     { to: '/events', label: '事件时间线', short: '事件', icon: 'M5 3v18 M9 6h10 M9 12h7 M9 18h10' },
     { to: '/playback', label: '录像回放', short: '回放', icon: 'M3 5h18v14H3Z M10 9l5 3-5 3Z' },
     { to: '/report', label: '看护日报', short: '日报', icon: 'M4 4v16h16 M8 16v-4 M13 16V8 M18 16V5' },
   ] },
-  { label: '设备与配置', links: [
+  { id: 'nav-configuration', label: '设备与配置', links: [
     { to: '/cameras', label: '摄像头管理', short: '摄像头', icon: 'M3 7h12v10H3Z M15 10l6-3v10l-6-3' },
     { to: '/intelligence', label: '智能配置', short: '智能', icon: 'M12 2 4 6v6c0 4 3.5 7 8 10 4.5-3 8-6 8-10V6l-8-4Z M9 12l2 2 4-4' },
     { to: '/data', label: '数据与存储', short: '数据', icon: 'M20 6c0 1.7-3.6 3-8 3S4 7.7 4 6s3.6-3 8-3 8 1.3 8 3Z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6 M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3' },
@@ -262,10 +267,14 @@ onUnmounted(() => {
 .sidebar-toggle { display: none; }
 .logo { width: 36px; height: 36px; object-fit: contain; }
 .title { font-weight: 700; font-size: 17px; letter-spacing: -.025em; }
-.sub, .nav-group-label { font-size: 12px; color: var(--muted); }
-.nav { display: grid; gap: 22px; align-content: start; }
-.nav-group { display: grid; gap: 3px; }
-.nav-group-label { padding: 0 12px 6px; }
+.sub { font-size: 12px; color: var(--muted); }
+.nav { display: grid; gap: 24px; align-content: start; }
+.nav-group-label {
+  display: flex; align-items: center; gap: 10px; margin: 0 8px 7px;
+  color: #91a6bf; font-size: 11px; font-weight: 650; letter-spacing: .08em;
+}
+.nav-group-label::after { content: ''; flex: 1; border-top: 1px solid var(--border); }
+.nav-group-links { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0 0 0 4px; }
 .nav a { display: flex; align-items: center; gap: 10px; padding: 9px 12px; min-height: 40px; border-radius: 6px; color: #bdcadd; font-size: 14px; }
 .nav-icon { width: 18px; height: 18px; flex: none; }
 .nav-label-compact { display: none; }
@@ -325,7 +334,7 @@ onUnmounted(() => {
   .sidebar-collapsed :is(.nav, .sse-pill) { display: none; }
   .sidebar-collapsed .content { padding-left: max(8px, env(safe-area-inset-left)); padding-bottom: max(68px, calc(env(safe-area-inset-bottom) + 56px)); }
   .nav { gap: 8px; }
-  .nav-group { gap: 2px; }
+  .nav-group-links { gap: 2px; padding: 0; }
   .nav-group + .nav-group { border-top: 1px solid var(--border); padding-top: 8px; }
   .nav a { flex-direction: column; justify-content: center; min-height: 47px; gap: 2px; padding: 4px 0; }
   .nav a:focus-visible { outline-offset: -2px; }

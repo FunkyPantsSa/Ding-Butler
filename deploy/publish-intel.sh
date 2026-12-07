@@ -6,6 +6,11 @@ if [[ $# != 1 || $1 == -* ]]; then
     exit 2
 fi
 target=$1
+refresh=${BUTLER_REFRESH_BASE_IMAGES:-0}
+if [[ $refresh != 0 && $refresh != 1 ]]; then
+    printf 'BUTLER_REFRESH_BASE_IMAGES 必须是 0 或 1。\n' >&2
+    exit 2
+fi
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 socket_dir=$(mktemp -d /tmp/ding-publish.XXXXXX)
 socket=$socket_dir/ssh
@@ -40,28 +45,25 @@ git ls-files -z --cached --others --exclude-standard -- .dockerignore go.work go
     COPYFILE_DISABLE=1 LC_ALL=C tar --format ustar --null -cf - -T - |
     "${ssh_cmd[@]}" "tar -xf - -C $release"
 
-"${ssh_cmd[@]}" "flock /data/ding-butler/.publish.lock bash -s -- $release $proxy_mode" <<'REMOTE'
+"${ssh_cmd[@]}" "flock /data/ding-butler/.publish.lock bash -s -- $release $proxy_mode $refresh" <<'REMOTE'
 set -euo pipefail
 release=$1
+proxy_mode=$2
+refresh=$3
+current=$(readlink -f /data/ding-butler/current || true)
 cd "$release"
 compose=./deploy/compose-intel.sh
-build_args=()
-if [[ $2 == tunnel ]]; then
-    proxy_url=http://127.0.0.1:28431
-    export HTTP_PROXY=$proxy_url HTTPS_PROXY=$proxy_url
-    export BUTLER_GOPROXY=https://proxy.golang.org,direct
-    if ! docker buildx inspect ding-butler-proxy >/dev/null 2>&1; then
-        docker buildx create --name ding-butler-proxy --driver docker-container --driver-opt network=host \
-            --driver-opt "env.HTTP_PROXY=$proxy_url" --driver-opt "env.HTTPS_PROXY=$proxy_url" >/dev/null
-    fi
-    build_args=(--builder ding-butler-proxy --build-arg "HTTP_PROXY=$proxy_url" --build-arg "HTTPS_PROXY=$proxy_url")
-elif docker buildx inspect ding-butler >/dev/null 2>&1; then
-    build_args=(--builder ding-butler)
+source ./deploy/build-intel-images.sh
+plan_release_images
+build_release_images
+if [[ " ${build_services[*]-} " == *" analyzer "* ]]; then
+    "$compose" run --rm --no-deps --pull never -T analyzer python -m analyzer.gpu_check </dev/null
 fi
-
-"$compose" --progress plain build "${build_args[@]}" </dev/null
-"$compose" run --rm --no-deps -T analyzer python -m analyzer.gpu_check </dev/null
-"$compose" up -d --no-build --wait --wait-timeout 180 </dev/null
+"$compose" up -d --no-build --pull never --wait --wait-timeout 180 </dev/null
+"$compose" exec -T web wget -qO /dev/null http://127.0.0.1/api/health </dev/null
 ln -sfnT "$release" /data/ding-butler/current
-"$compose" ps
+"$compose" ps </dev/null
+if ! "$compose" exec -T bff bff --notify-update "${release##*/}" </dev/null; then
+    printf '发布已生效，QQ 更新成功通知未得到确认。\n' >&2
+fi
 REMOTE

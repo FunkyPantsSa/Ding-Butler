@@ -228,7 +228,8 @@ func protectedMediaReference(alias string) string {
 		OR EXISTS (SELECT 1 FROM calibrations c WHERE c.snapshot_ref = %[1]s.ref_id
 			OR c.snapshot_ref = '/api/media/' || %[1]s.ref_id
 			OR (COALESCE(%[1]s.path, '') <> '' AND c.snapshot_ref = %[1]s.path))
-		OR EXISTS (SELECT 1 FROM segments g WHERE g.path = %[1]s.path))`, alias)
+		OR EXISTS (SELECT 1 FROM segments g WHERE g.path = %[1]s.path)
+		OR EXISTS (SELECT 1 FROM media_archive_jobs j WHERE j.path = %[1]s.path))`, alias)
 }
 
 func expiredTemporaryMediaReferences() string {

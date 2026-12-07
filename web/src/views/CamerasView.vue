@@ -3,7 +3,7 @@
     <div class="card">
       <div class="top-bar">
         <div>
-          <h2 style="margin:0">摄像头管理</h2>
+          <h1 class="page-title">摄像头管理</h1>
           <span class="muted">已接入 {{ store.streams.length }} 台摄像头</span>
         </div>
         <div class="row page-actions">
@@ -29,7 +29,7 @@
 
             <div class="cam-info">
               <div class="cam-title-row">
-                <h3>{{ cam.name }}</h3>
+                <h2>{{ cam.name }}</h2>
                 <span class="badge badge-low">{{ protocolTag(cam.internal_rtsp_url) }}</span>
                 <span :class="['badge', cam.enabled ? 'badge-ok' : 'badge-medium']">{{ cam.enabled ? '已启用' : '已停用' }}</span>
                 <span :class="['badge', cam.analysis_active ? 'badge-ok' : 'badge-low']">{{ cam.analysis_active ? '分析运行中' : '分析已停止' }}</span>
@@ -55,7 +55,7 @@
             </summary>
             <div v-if="cameraSettingsOpen[cam.id] === true" class="camera-settings-content">
               <section class="connection-settings" :aria-label="`${cam.name}设备与连接`">
-                <div class="settings-group-heading"><h4>设备与连接</h4><span class="muted">接入配置、值守模式与云台管理</span></div>
+                <div class="settings-group-heading"><h3>设备与连接</h3><span class="muted">接入配置、值守模式与云台管理</span></div>
                 <dl class="connection-details">
                   <div><dt>视频源</dt><dd><code>{{ sourceSummary(cam) }}</code></dd></div>
                   <div v-if="cam.mi_device_id"><dt>米家设备 DID</dt><dd><code>{{ cam.mi_device_id }}</code></dd></div>
@@ -75,7 +75,7 @@
               </section>
               <CameraAnalysisSettings :stream="cam" @changed="onCameraSettingsChanged" />
               <section v-if="isXiaomi(cam)" class="relay-settings-link">
-                <div><h4>小米拉流与中转</h4><p class="muted">查看 go2rtc 转换详情，调整源流清晰度、镜头通道与 Hub 子设备。</p></div>
+                <div><h3>小米拉流与中转</h3><p class="muted">查看 go2rtc 转换详情，调整源流清晰度、镜头通道与 Hub 子设备。</p></div>
                 <RouterLink to="/settings/stream-relay" class="btn mini-btn" @click="store.activeStreamId = cam.id">打开中转设置 →</RouterLink>
               </section>
             </div>
@@ -214,7 +214,11 @@
               <img v-if="presetSnap" :src="presetSnap" alt="preset preview" style="width:100%;border-radius:8px;display:block" />
               <div v-else class="muted">加载画面中...</div>
             </div>
-            <div class="ptz-mini">
+            <div v-if="isXiaomi(presetCam)" class="ptz-mini">
+              <button class="btn mini-btn" @click="refreshPresetSnap">刷新画面</button>
+              <button class="btn mini-btn" @click="goCalibrate(presetCam.id)">区域标定</button>
+            </div>
+            <div v-else class="ptz-mini">
               <button class="btn mini-btn" @click="presetPTZ('up')">▲ 上</button>
               <button class="btn mini-btn" @click="presetPTZ('left')">◀ 左</button>
               <button class="btn mini-btn" @click="presetPTZ('home')">⌖ 归位</button>
@@ -225,7 +229,8 @@
             <div v-if="presetMsg" class="muted" style="font-size:12px;margin-top:6px">{{ presetMsg }}</div>
           </div>
 
-          <div class="preset-right">
+          <XiaomiPresetManager v-if="isXiaomi(presetCam)" :camera="presetCam" @pointing-changed="xiaomiPointingChanged" />
+          <div v-else class="preset-right">
             <div class="preset-add">
               <input type="number" v-model.number="presetForm.preset_id" min="1" placeholder="编号" class="input" style="width:76px" />
               <input v-model="presetForm.name" placeholder="预置位名称（如 客厅全景）" class="input" style="flex:1" />
@@ -267,6 +272,7 @@ import { RouterLink, useRouter } from 'vue-router'
 import { api, type StreamItem, type StreamPreset } from '../api/client'
 import { useButlerStore } from '../stores/butler'
 import CameraAnalysisSettings from '../components/CameraAnalysisSettings.vue'
+import XiaomiPresetManager from '../components/XiaomiPresetManager.vue'
 
 const router = useRouter()
 const store = useButlerStore()
@@ -541,19 +547,35 @@ async function runBatchImport() {
 async function openPresets(cam: StreamItem) {
   presetCam.value = cam
   presetMsg.value = ''
-  const res = await api.getPresets(cam.id)
-  presets.value = res.presets || []
-  const nextId = presets.value.reduce((m, p) => Math.max(m, p.preset_id), 0) + 1
-  presetForm.value = { preset_id: nextId, name: `预置位 ${nextId}`, capture_onvif: true }
+  presetSnap.value = ''
+  if (!isXiaomi(cam)) {
+    presets.value = []
+    const res = await api.getPresets(cam.id)
+    if (presetCam.value !== cam) return
+    presets.value = res.presets || []
+    const nextId = presets.value.reduce((m, p) => Math.max(m, p.preset_id), 0) + 1
+    presetForm.value = { preset_id: nextId, name: `预置位 ${nextId}`, capture_onvif: true }
+  }
   await refreshPresetSnap()
 }
 
 async function refreshPresetSnap() {
-  if (!presetCam.value) return
+  const camera = presetCam.value
+  if (!camera) return
   try {
-    const s = await api.getSnapshot(presetCam.value.id)
-    presetSnap.value = s.snapshot_url
+    const s = await api.getSnapshot(camera.id)
+    if (presetCam.value === camera) presetSnap.value = s.snapshot_url
   } catch {}
+}
+
+function xiaomiPointingChanged() {
+  const camera = presetCam.value
+  if (!camera) return
+  camera.calibration_stale = true
+  void store.loadStreams()
+  setTimeout(() => {
+    if (presetCam.value === camera) void refreshPresetSnap()
+  }, 900)
 }
 
 async function presetPTZ(cmd: string) {
@@ -619,7 +641,7 @@ onMounted(refreshAll)
 .cam-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .cam-info { min-width: 0; }
 .cam-title-row, .cam-summary, .cam-quick-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
-.cam-title-row h3 { margin: 0 5px 0 0; font-size: 17px; min-width: 0; }
+.cam-title-row h2 { margin: 0 5px 0 0; font-size: 17px; min-width: 0; }
 .cam-meta { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
 .cam-summary { margin-top: 8px; gap: 5px 16px; font-size: 12px; }
 .calibration-warning { color: #fcd34d; }
@@ -633,7 +655,7 @@ onMounted(refreshAll)
 .camera-settings-content { display: grid; gap: 14px; margin-top: 16px; }
 .connection-settings, .relay-settings-link { min-width: 0; padding: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
 .settings-group-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; }
-.settings-group-heading h4, .relay-settings-link h4 { margin: 0; font-size: 15px; }
+.settings-group-heading h3, .relay-settings-link h3 { margin: 0; font-size: 15px; }
 .settings-group-heading .muted, .relay-settings-link p { font-size: 12px; }
 .connection-details { display: grid; gap: 10px; margin: 14px 0; font-size: 12px; }
 .connection-details > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; }

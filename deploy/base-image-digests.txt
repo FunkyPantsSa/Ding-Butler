@@ -1,0 +1,7 @@
+# Official multi-platform manifest digests. Used on cache misses.
+docker.io/library/alpine:3.21 sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+docker.io/library/golang:1.26-alpine sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab
+docker.io/library/node:22-alpine sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+docker.io/library/nginx:1.27-alpine sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+docker.io/library/python:3.11-slim-bookworm sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
+ghcr.io/alexxit/go2rtc:1.10.0 sha256:1908d097d1747e52abc5d17b337869d8bc7c3929938b7d26606550b23287752f

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -17,20 +18,37 @@ type recordingTracks struct {
 	aac   bool
 }
 
-func (r *Recorder) probeRecordingTracks(ctx context.Context, source string) recordingTracks {
+func (r *Recorder) ffprobePath() string {
+	if r.ffmpegBin == "" {
+		probe, _ := exec.LookPath("ffprobe")
+		return probe
+	}
 	probe := filepath.Join(filepath.Dir(r.ffmpegBin), "ffprobe")
 	if filepath.Ext(r.ffmpegBin) == ".exe" {
 		probe += ".exe"
 	}
 	if info, err := os.Stat(probe); err != nil || !info.Mode().IsRegular() {
-		var err error
-		probe, err = exec.LookPath("ffprobe")
-		if err != nil {
-			return recordingTracks{}
-		}
+		probe, _ = exec.LookPath("ffprobe")
 	}
+	return probe
+}
+
+func (r *Recorder) HasFFprobe() bool { return r.ffprobePath() != "" }
+
+func (r *Recorder) H264Encoder() string {
+	if !r.hasFFmpeg {
+		return ""
+	}
+	return r.h264Encoder
+}
+
+func (r *Recorder) probeRecordingTracks(ctx context.Context, source string) recordingTracks {
+	probe := r.ffprobePath()
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	if probe == "" {
+		return r.probeTracksWithFFmpeg(probeCtx, source)
+	}
 	args := []string{"-v", "error"}
 	if strings.HasPrefix(source, "rtsp://") || strings.HasPrefix(source, "rtsps://") {
 		args = append(args, "-rtsp_transport", "tcp")
@@ -62,13 +80,60 @@ func (r *Recorder) probeRecordingTracks(ctx context.Context, source string) reco
 			if track.PixelFormat == "yuv420p" && track.Codec == "h264" {
 				result.video = "h264"
 			}
-			if track.Codec == "hevc" && !r.requireAVC {
+			if track.Codec == "hevc" {
 				result.video = "hevc"
 			}
 		case "audio":
 			if !audioSeen {
 				result.aac = track.Codec == "aac"
 				audioSeen = true
+			}
+		}
+	}
+	return result
+}
+
+func chooseRecordingTracks(tracks recordingTracks, mode string, tryCopy bool) recordingTracks {
+	if mode == "original" {
+		if tracks.video != "hevc" && tracks.video != "h264" {
+			tracks.video = "copy"
+		}
+	} else if tracks.video != "h264" || !tryCopy {
+		tracks.video = "transcode"
+	}
+	return tracks
+}
+
+var ffmpegInputTrack = regexp.MustCompile(`(?m)^\s*Stream #0:[^\r\n]*?\b(Video|Audio): ([A-Za-z0-9_]+)([^\r\n]*)`)
+var ffmpegYUV420 = regexp.MustCompile(`\byuv420p\b`)
+
+func (r *Recorder) probeTracksWithFFmpeg(ctx context.Context, source string) recordingTracks {
+	args := []string{"-hide_banner", "-nostdin", "-nostats"}
+	if strings.HasPrefix(source, "rtsp://") || strings.HasPrefix(source, "rtsps://") {
+		args = append(args, "-rtsp_transport", "tcp")
+	}
+	args = append(args, "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-t", "0", "-f", "null", "-")
+	out, _ := exec.CommandContext(ctx, r.ffmpegBin, args...).CombinedOutput()
+	var result recordingTracks
+	audioSeen := false
+	for _, match := range ffmpegInputTrack.FindAllSubmatch(out, -1) {
+		switch string(match[1]) {
+		case "Video":
+			if result.video == "" {
+				result.video = "transcode"
+				switch string(match[2]) {
+				case "hevc":
+					result.video = "hevc"
+				case "h264":
+					if ffmpegYUV420.Match(match[3]) {
+						result.video = "h264"
+					}
+				}
+			}
+		case "Audio":
+			if !audioSeen {
+				audioSeen = true
+				result.aac = string(match[2]) == "aac"
 			}
 		}
 	}

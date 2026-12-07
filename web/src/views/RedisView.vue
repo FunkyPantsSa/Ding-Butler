@@ -1,7 +1,7 @@
 <template>
   <div class="management-view admin-dashboard redis-dashboard">
     <header class="card admin-hero">
-      <div><h2>Redis 管理</h2><p class="muted">实例指标、键空间与项目缓存</p></div>
+      <div><h2>Redis</h2><p class="muted">实例指标、键空间与项目缓存</p></div>
       <div class="admin-refresh">
         <time v-if="loadedAt" :datetime="new Date(loadedAt).toISOString()">上次更新 {{ formatTime(loadedAt) }}</time>
         <button class="btn" :disabled="loading || keysLoading || cleaning" @click="refresh">{{ loading || keysLoading ? '刷新中…' : '刷新数据' }}</button>
@@ -29,7 +29,7 @@
       <p v-if="detailError" class="error" role="alert">{{ detailError }}</p>
       <p v-if="detailLoading" class="muted" role="status">正在读取脱敏详情…</p>
       <div v-if="detail" class="admin-detail">
-        <div class="top-bar"><div><h3>键详情</h3><code>{{ detail.key }}</code></div><button class="btn" @click="closeDetail">关闭</button></div>
+        <div class="top-bar"><div><h4 class="detail-title">键详情</h4><code>{{ detail.key }}</code></div><button class="btn" @click="closeDetail">关闭</button></div>
         <dl class="admin-facts">
           <div><dt>数据类型</dt><dd>{{ detail.type }}</dd></div><div><dt>项目分类</dt><dd>{{ categoryLabel(detail.category) }}</dd></div>
           <div><dt>剩余有效期</dt><dd>{{ detail.ttl_ms >= 0 ? `${formatCount(detail.ttl_ms)} ms` : formatTTL(detail.ttl_ms) }}</dd></div>
