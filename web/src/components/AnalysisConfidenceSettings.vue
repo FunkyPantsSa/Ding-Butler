@@ -119,9 +119,9 @@ onBeforeUnmount(() => { alive = false; ++sequence })
 .confidence-heading { justify-content: space-between; flex-wrap: wrap; }
 .confidence-heading h3 { margin: 0 0 4px; font-size: 17px; }
 .confidence-heading p { margin: 0; font-size: 12px; }
-.confidence-form { margin-top: 18px; display: grid; gap: 10px; }
+.confidence-form { margin-top: 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .confidence-form > label { font-size: 13px; font-weight: 600; }
-.confidence-controls input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); cursor: pointer; }
+.confidence-controls input[type=range] { flex: 1 1 0; min-width: 0; accent-color: var(--accent); cursor: pointer; }
 .confidence-number { gap: 7px; font-size: 13px; }
 .confidence-number input { width: 90px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); text-align: center; }
 .confidence-scale { justify-content: space-between; font-size: 11px; }
