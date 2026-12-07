@@ -196,7 +196,7 @@ test('switching cameras during export loads the new camera and hides the previou
       segments.push({ camera, from, to, signal })
       return { segments: [{
         segment_id: camera, stream_id: camera, codec: 'h264', media_url: `/${camera}.mp4`,
-        start_wall_ms: to - 60_000, end_wall_ms: to - 30_000,
+        start_wall_ms: to - (camera === 'B' ? 65_000 : 60_000), end_wall_ms: to - 30_000,
       }] }
     },
     getEvents: async ({ stream_id }) => {
@@ -210,18 +210,20 @@ test('switching cameras during export loads the new camera and hides the previou
     await flush()
     const request = form(page.tree).props.onSubmit({ preventDefault() {} })
     await flush()
-    const camera = all(page.tree, node => node.kind === 'select' && node.props['aria-label'] === '摄像头')[0]
-    assert.equal(camera.props.disabled, false)
+    const camera = button(page.tree, '玄关')
+    assert.equal(camera.props['aria-pressed'], false)
     assert.equal(submitted.stream_id, 'A')
-    camera.value = 'B'
-    camera.props.onChange({ currentTarget: camera })
+    click(camera)
     await flush()
+    assert.equal(camera.props['aria-pressed'], true)
     assert.deepEqual(segments.map(request => request.camera), ['A', 'B'])
     assert.equal(segments[0].signal.aborted, true)
     assert.equal(segments[0].from, segments[1].from)
     assert.equal(segments[0].to, segments[1].to)
     assert.deepEqual(events, ['A', 'B'])
-    assert.equal(all(page.tree, node => node.props.id === 'media')[0].props.src, '/B.mp4')
+    const media = all(page.tree, node => node.props.id === 'media')[0]
+    assert.equal(media.props.src, '/B.mp4')
+    assert.equal(media.props.startAt, 5)
     assert.match(textOf(page.tree), /告警 B/)
     assert.doesNotMatch(textOf(page.tree), /告警 A/)
     finishExport({ filename: 'joined.mp4', size_bytes: 100, download_url: 'https://example.invalid/joined.mp4', expires_at: Date.now() + 60_000 })

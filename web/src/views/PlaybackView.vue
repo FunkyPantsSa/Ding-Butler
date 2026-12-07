@@ -5,12 +5,14 @@
       <label class="playback-setting"><input v-model="autoStart" type="checkbox" /> 自动开始播放</label>
     </header>
     <div class="playback-filters" aria-label="回放筛选">
-      <label class="filter-field">
+      <div class="filter-field playback-cameras">
         <span>摄像头</span>
-        <select :value="streamId" class="select" aria-label="摄像头" :disabled="!store.streams.length" @change="changeCamera">
-          <option v-for="s in store.streams" :key="s.id" :value="s.id">{{ s.name }}</option>
-        </select>
-      </label>
+        <div v-if="store.streams.length" class="camera-options" role="group" aria-label="切换回放摄像头">
+          <button v-for="camera in store.streams" :key="camera.id" type="button" class="btn"
+            :aria-pressed="streamId === camera.id" @click="changeCamera(camera.id)">{{ camera.name }}</button>
+        </div>
+        <span v-else>暂无摄像头</span>
+      </div>
       <TimeRangePreset label="回放时间" @select-range="applyPlaybackTimeRange" />
       <div class="filter-actions">
         <button type="button" class="btn" :aria-expanded="showCustomRange" aria-controls="playback-custom-range" @click="showCustomRange = !showCustomRange">自定义时间</button>
@@ -238,6 +240,7 @@ const playheadMS = ref(0)
 const clipElapsed = ref(0)
 let slideshowTimer: number | undefined
 let loadSequence = 0
+let cameraSwitchTime: number | undefined
 let exportSequence = 0
 let routeSequence = 0
 let mounted = false
@@ -329,14 +332,14 @@ function applyPlaybackTimeRange(range: { from: string; to: string }) {
   void load()
 }
 
-function changeCamera(event: Event) {
-  const camera = (event.currentTarget as HTMLSelectElement).value
-  if (!camera || camera === streamId.value) return
+function changeCamera(camera: string) {
+  if (camera === streamId.value) return
   // A manual switch supersedes an in-flight event link, including its autoplay.
   routeSequence++
   deferAutoStart.value = false
+  const playbackTime = playheadMS.value || cameraSwitchTime
   streamId.value = camera
-  void load()
+  void load(playbackTime, true)
 }
 function snapshotBoxStyle(event: BusinessEvent) {
   const box = event.bbox!
@@ -551,8 +554,9 @@ function mergeAlertPage(events: BusinessEvent[]) {
   streamEvents.value = [...existing.values()]
 }
 
-async function load(preferredWallMS?: number) {
+async function load(preferredWallMS?: number, switchingCamera = false) {
   const sequence = ++loadSequence
+  cameraSwitchTime = switchingCamera ? preferredWallMS : undefined
   loadController?.abort()
   alertsLoading.value = false
   alertsHasMore.value = false
@@ -590,9 +594,20 @@ async function load(preferredWallMS?: number) {
     if (sequence !== loadSequence) return
     segments.value = segRes.segments || []
     loadedRecordingRange.value = { streamId: camera, start: fromMS ?? -Infinity, end: toMS ?? Infinity }
-    const preferredSeg = preferredWallMS === undefined ? null : chrono.value.find((seg) => !isImage(seg) && seg.start_wall_ms <= preferredWallMS && preferredWallMS < seg.end_wall_ms)
-    const fallbackSeg = chrono.value.find((seg) => seg.segment_id === previousId) || chrono.value[chrono.value.length - 1] || null
-    if (!selectedEvent.value) selectSeg(preferredSeg || fallbackSeg, preferredSeg && preferredWallMS !== undefined ? (preferredWallMS - preferredSeg.start_wall_ms) / 1000 : 0)
+    if (!selectedEvent.value) {
+      const preferredSeg = preferredWallMS === undefined ? undefined : chrono.value.find((seg) =>
+        (switchingCamera || !isImage(seg)) && seg.start_wall_ms <= preferredWallMS && preferredWallMS < seg.end_wall_ms)
+      const latest = chrono.value.at(-1) ?? null
+      if (preferredSeg && preferredWallMS !== undefined) {
+        selectSeg(preferredSeg, (preferredWallMS - preferredSeg.start_wall_ms) / 1000)
+      } else if (switchingCamera && preferredWallMS !== undefined && latest) {
+        const next = chrono.value.find(seg => seg.start_wall_ms >= preferredWallMS)
+        selectSeg(next ?? latest)
+        playbackMsg.value = next ? '该摄像头在原播放时刻无录像，已定位到下一段。' : '该摄像头在原播放时刻无录像，已定位到最后一段。'
+      } else {
+        selectSeg(chrono.value.find(seg => seg.segment_id === previousId) ?? latest)
+      }
+    }
     if (showExport.value && !exporting.value && !exportFromTime.value && !exportToTime.value) seedExportRange()
   } catch (error: any) {
     if (sequence === loadSequence) loadError.value = error?.message || '录像加载失败，请重试。'
@@ -758,6 +773,12 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .custom-range { display: flex; flex-wrap: wrap; gap: 10px; flex-basis: 100%; }
 .filter-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: 12px; color: var(--muted); }
 .filter-field .select { width: 100%; min-height: 40px; }
+.playback-filters > .playback-cameras { flex: 0 1 auto; max-width: 100%; }
+.camera-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.camera-options .btn { background: var(--bg); }
+.camera-options .btn[aria-pressed="true"] {
+  color: var(--accent); font-weight: 650; border-color: var(--accent); background: var(--panel-alt);
+}
 .playback-setting { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .playback-setting input { margin: 0; accent-color: var(--accent); }
 .select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
@@ -823,6 +844,7 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
   .alert-list { flex-basis: auto; min-height: 0; max-height: 154px; }
   .alert-header, .alert-actions { padding-block: 8px; }
   .playback-filters > .filter-field, .playback-filters > .time-range-preset { flex: 1 1 130px; }
+  .playback-filters > .playback-cameras { flex-basis: 100%; }
 }
 @container playback (max-width: 410px) {
   .export-fields .filter-field, .export-fields > .btn, .custom-range > .filter-field { flex: 1 1 100%; }
