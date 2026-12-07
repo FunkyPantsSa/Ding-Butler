@@ -768,12 +768,12 @@ export const api = {
     if (cursor) qs.set('cursor', cursor)
     return req<PlaybackDetectionsResp>(`/streams/${encodeURIComponent(id)}/detections?${qs}`, { signal })
   },
-  getSegments: (id: string, from?: number, to?: number) => {
+  getSegments: (id: string, from?: number, to?: number, signal?: AbortSignal) => {
     const qs = new URLSearchParams()
     if (from) qs.set('from', String(from))
     if (to) qs.set('to', String(to))
     const q = qs.toString()
-    return req<{ segments: RecordingSegment[] }>(`/streams/${id}/segments${q ? '?' + q : ''}`)
+    return req<{ segments: RecordingSegment[] }>(`/streams/${encodeURIComponent(id)}/segments${q ? '?' + q : ''}`, { signal })
   },
   getCalibration: (id: string, signal?: AbortSignal) => req<any>(`/streams/${id}/calibration`, { signal }),
   putCalibration: (id: string, body: any) =>

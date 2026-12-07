@@ -185,11 +185,25 @@ test('an export across a known recording gap shows the problem before submitting
   } finally { page.dispose() }
 })
 
-test('the camera control stays disabled until an in-flight export settles', async () => {
+test('switching cameras during export loads the new camera and hides the previous export result', async () => {
   let finishExport
   let submitted
   const pending = new Promise(resolve => { finishExport = resolve })
-  const page = mount({ exportRecordings: body => { submitted = body; return pending } })
+  const segments = [], events = []
+  const page = mount({
+    exportRecordings: body => { submitted = body; return pending },
+    getSegments: async (camera, from, to, signal) => {
+      segments.push({ camera, from, to, signal })
+      return { segments: [{
+        segment_id: camera, stream_id: camera, codec: 'h264', media_url: `/${camera}.mp4`,
+        start_wall_ms: to - 60_000, end_wall_ms: to - 30_000,
+      }] }
+    },
+    getEvents: async ({ stream_id }) => {
+      events.push(stream_id)
+      return { events: [{ id: stream_id, stream_id, occurred_at: Date.now(), event_type: `告警 ${stream_id}` }] }
+    },
+  })
   try {
     await flush()
     click(button(page.tree, '拼接录像'))
@@ -197,12 +211,23 @@ test('the camera control stays disabled until an in-flight export settles', asyn
     const request = form(page.tree).props.onSubmit({ preventDefault() {} })
     await flush()
     const camera = all(page.tree, node => node.kind === 'select' && node.props['aria-label'] === '摄像头')[0]
-    assert.equal(camera.props.disabled, true)
+    assert.equal(camera.props.disabled, false)
     assert.equal(submitted.stream_id, 'A')
+    camera.value = 'B'
+    camera.props.onChange({ currentTarget: camera })
+    await flush()
+    assert.deepEqual(segments.map(request => request.camera), ['A', 'B'])
+    assert.equal(segments[0].signal.aborted, true)
+    assert.equal(segments[0].from, segments[1].from)
+    assert.equal(segments[0].to, segments[1].to)
+    assert.deepEqual(events, ['A', 'B'])
+    assert.equal(all(page.tree, node => node.props.id === 'media')[0].props.src, '/B.mp4')
+    assert.match(textOf(page.tree), /告警 B/)
+    assert.doesNotMatch(textOf(page.tree), /告警 A/)
     finishExport({ filename: 'joined.mp4', size_bytes: 100, download_url: 'https://example.invalid/joined.mp4', expires_at: Date.now() + 60_000 })
     await request
     await flush()
-    assert.equal(camera.props.disabled, false)
+    assert.doesNotMatch(textOf(page.tree), /下载 MP4/)
   } finally { page.dispose() }
 })
 

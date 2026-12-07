@@ -38,7 +38,7 @@
     </form>
   </div>
 
-  <div v-else class="layout">
+  <div v-else class="layout" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
     <a class="skip-link" href="#workspace">跳到页面内容</a>
     <aside class="sidebar">
       <div class="brand">
@@ -48,7 +48,17 @@
           <div class="sub">家庭看护系统</div>
         </div>
       </div>
-      <nav class="nav" aria-label="主导航">
+      <button type="button" class="sidebar-toggle" aria-controls="primary-navigation"
+        :aria-expanded="!sidebarCollapsed" :aria-label="sidebarCollapsed ? '展开左侧菜单' : '收起左侧菜单'"
+        @click="sidebarCollapsed = !sidebarCollapsed">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M9 4v16" />
+          <path :d="sidebarCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'" />
+        </svg>
+      </button>
+      <nav id="primary-navigation" class="nav" aria-label="主导航">
         <div v-for="group in navigation" :key="group.label" class="nav-group">
           <span class="nav-group-label">{{ group.label }}</span>
           <RouterLink v-for="item in group.links" :key="item.to" :to="item.to" :aria-label="item.label"
@@ -89,6 +99,7 @@ import { useButlerStore } from './stores/butler'
 
 const store = useButlerStore()
 const route = useRoute()
+const sidebarCollapsed = ref(false)
 const navigation = [
   { label: '日常看护', links: [
     { to: '/', label: '实时看护', short: '看护', icon: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z' },
@@ -248,6 +259,7 @@ onUnmounted(() => {
   background: #101927; border-right: 1px solid var(--border);
 }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; }
+.sidebar-toggle { display: none; }
 .logo { width: 36px; height: 36px; object-fit: contain; }
 .title { font-weight: 700; font-size: 17px; letter-spacing: -.025em; }
 .sub, .nav-group-label { font-size: 12px; color: var(--muted); }
@@ -297,9 +309,21 @@ onUnmounted(() => {
     gap: 12px; padding: max(10px, env(safe-area-inset-top)) 4px max(8px, env(safe-area-inset-bottom)) calc(4px + env(safe-area-inset-left));
     scrollbar-width: thin; overscroll-behavior-y: contain;
   }
-  .brand { justify-content: center; padding: 0; }
-  .logo { width: 30px; height: 30px; }
-  .brand-name, .nav-group-label, .nav-label, .status-prefix { display: none; }
+  .sidebar-toggle {
+    display: grid; place-items: center; align-self: center; flex: none; width: 44px; height: 44px;
+    padding: 0; border: 1px solid var(--border); border-radius: 8px; color: var(--text);
+    background: var(--panel); cursor: pointer; touch-action: manipulation;
+  }
+  .sidebar-toggle svg { width: 21px; height: 21px; }
+  .sidebar-toggle:focus-visible { outline-offset: -2px; }
+  .brand, .nav-group-label, .nav-label, .status-prefix { display: none; }
+  .sidebar-collapsed { --sidebar-width: 0px; }
+  .sidebar-collapsed .sidebar {
+    position: fixed; inset: auto auto max(12px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    z-index: 90; width: auto; height: auto; padding: 0; border: 0; background: transparent; overflow: visible;
+  }
+  .sidebar-collapsed :is(.nav, .sse-pill) { display: none; }
+  .sidebar-collapsed .content { padding-left: max(8px, env(safe-area-inset-left)); padding-bottom: max(68px, calc(env(safe-area-inset-bottom) + 56px)); }
   .nav { gap: 8px; }
   .nav-group { gap: 2px; }
   .nav-group + .nav-group { border-top: 1px solid var(--border); padding-top: 8px; }
@@ -314,5 +338,6 @@ onUnmounted(() => {
   .layout { --sidebar-width: calc(55px + env(safe-area-inset-left)); }
   .content { padding-inline: 8px max(8px, env(safe-area-inset-right)); }
   .toast-stack { right: max(8px, env(safe-area-inset-right)); left: calc(var(--sidebar-width) + 8px); width: auto; }
+  .sidebar-collapsed .toast-stack { left: max(60px, calc(env(safe-area-inset-left) + 52px)); }
 }
 </style>

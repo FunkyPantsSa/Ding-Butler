@@ -7,7 +7,7 @@
     <div class="playback-filters" aria-label="回放筛选">
       <label class="filter-field">
         <span>摄像头</span>
-        <select v-model="streamId" class="select" aria-label="摄像头" :disabled="exporting" @change="load()">
+        <select :value="streamId" class="select" aria-label="摄像头" :disabled="!store.streams.length" @change="changeCamera">
           <option v-for="s in store.streams" :key="s.id" :value="s.id">{{ s.name }}</option>
         </select>
       </label>
@@ -54,7 +54,7 @@
                 </div>
               </MediaPreview>
             </template>
-            <div v-else class="empty-player muted">{{ loading ? '正在加载录像…' : selectedEvent ? '该告警暂无可播放的录像' : '所选时段暂无录像' }}</div>
+            <div v-else class="empty-player muted" role="status">{{ playerStatus }}</div>
           </div>
           <div v-if="activeSeg || playbackMsg" class="player-status">
             <time v-if="activeSeg" class="muted">{{ formatDateTime(playheadMS || activeSeg.start_wall_ms) }}</time>
@@ -157,7 +157,8 @@ import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
 const route = useRoute()
-const streamId = ref(store.activeStreamId || 'cam1')
+const streamId = ref(store.activeStreamId)
+const cameraName = computed(() => store.streams?.find(camera => camera.id === streamId.value)?.name || '当前摄像头')
 const fromTime = ref('')
 const toTime = ref('')
 const showCustomRange = ref(false)
@@ -214,7 +215,7 @@ const alertsLoading = ref(false)
 const alertsError = ref('')
 let alertPage = 0
 let alertParams: Record<string, string> = {}
-let alertController: AbortController | undefined
+let loadController: AbortController | undefined
 const exportDuration = computed(() => {
   const seconds = (exportEndMS.value - exportStartMS.value) / 1000
   const hours = Math.floor(seconds / 3600)
@@ -223,6 +224,13 @@ const exportDuration = computed(() => {
 })
 const loading = ref(false)
 const loadError = ref('')
+const playerStatus = computed(() => {
+  if (!streamId.value) return '请选择摄像头'
+  if (loading.value) return `正在加载「${cameraName.value}」的录像…`
+  if (loadError.value) return `「${cameraName.value}」的录像加载失败`
+  if (selectedEvent.value) return '该告警暂无可播放的录像'
+  return `「${cameraName.value}」在所选时段暂无录像`
+})
 const playbackMsg = ref('')
 const startAt = ref(0)
 const playRequest = ref(0)
@@ -318,6 +326,16 @@ function toLocalInput(d: Date) {
 function applyPlaybackTimeRange(range: { from: string; to: string }) {
   fromTime.value = range.from
   toTime.value = range.to
+  void load()
+}
+
+function changeCamera(event: Event) {
+  const camera = (event.currentTarget as HTMLSelectElement).value
+  if (!camera || camera === streamId.value) return
+  // A manual switch supersedes an in-flight event link, including its autoplay.
+  routeSequence++
+  deferAutoStart.value = false
+  streamId.value = camera
   void load()
 }
 function snapshotBoxStyle(event: BusinessEvent) {
@@ -506,8 +524,8 @@ async function exportCurrentRange() {
 }
 
 async function loadOlderAlerts() {
-  if (alertsLoading.value || !alertsHasMore.value || !alertController) return
-  await loadAlertPage(loadSequence, alertPage + 1, alertController.signal)
+  if (alertsLoading.value || !alertsHasMore.value || !loadController) return
+  await loadAlertPage(loadSequence, alertPage + 1, loadController.signal)
 }
 
 async function loadAlertPage(sequence: number, page: number, signal: AbortSignal) {
@@ -535,7 +553,7 @@ function mergeAlertPage(events: BusinessEvent[]) {
 
 async function load(preferredWallMS?: number) {
   const sequence = ++loadSequence
-  alertController?.abort()
+  loadController?.abort()
   alertsLoading.value = false
   alertsHasMore.value = false
   alertsError.value = ''
@@ -563,11 +581,12 @@ async function load(preferredWallMS?: number) {
   if (fromMS !== undefined) params.from = String(fromMS)
   if (toMS !== undefined) params.to = String(toMS)
   alertParams = params
-  alertController = new AbortController()
-  const alerts = loadAlertPage(sequence, 1, alertController.signal)
+  loadController = new AbortController()
+  const signal = loadController.signal
+  const alerts = loadAlertPage(sequence, 1, signal)
   loading.value = true
   try {
-    const segRes = await api.getSegments(camera, fromMS, toMS)
+    const segRes = await api.getSegments(camera, fromMS, toMS, signal)
     if (sequence !== loadSequence) return
     segments.value = segRes.segments || []
     loadedRecordingRange.value = { streamId: camera, start: fromMS ?? -Infinity, end: toMS ?? Infinity }
@@ -668,6 +687,12 @@ async function playSelectedVideo() {
   if (request === playRequest.value && activeSeg.value && !isImage(activeSeg.value)) void preview.value?.play()
 }
 
+function setInitialTimeRange(time?: number) {
+  const now = Date.now()
+  fromTime.value = toLocalInput(new Date(time ? time - 2 * 60_000 : now - 60 * 60_000))
+  toTime.value = toLocalInput(new Date(time ? time + 2 * 60_000 : now))
+}
+
 async function initializeFromRoute() {
   const sequence = ++routeSequence
   deferAutoStart.value = false
@@ -675,6 +700,8 @@ async function initializeFromRoute() {
   const query = route.query
   const id = typeof query.event_id === 'string' ? query.event_id : ''
   const queryTime = Number(query.time)
+  const linkedTime = Number.isFinite(queryTime) && queryTime > 0 ? queryTime : undefined
+  setInitialTimeRange(linkedTime)
   const playOnOpen = query.autoplay === '1'
   let event: BusinessEvent | undefined
   if (id) {
@@ -683,9 +710,8 @@ async function initializeFromRoute() {
   }
   if (event?.stream_id) streamId.value = event.stream_id
   else if (typeof query.stream_id === 'string') streamId.value = query.stream_id
-  const time = event?.occurred_at || (Number.isFinite(queryTime) && queryTime > 0 ? queryTime : undefined)
-  fromTime.value = toLocalInput(new Date(time ? time - 2 * 60000 : Date.now() - 24 * 3600 * 1000))
-  toTime.value = toLocalInput(new Date(time ? time + 2 * 60000 : Date.now()))
+  const time = event?.occurred_at || linkedTime
+  if (time !== linkedTime) setInitialTimeRange(time)
   deferAutoStart.value = Boolean(time)
   const expectedLoadSequence = loadSequence + 1
   await load(time)
@@ -706,7 +732,8 @@ async function initializeFromRoute() {
 }
 
 onMounted(async () => { mounted = true; await initializeFromRoute() })
-watch(() => route.fullPath, () => { if (mounted) void initializeFromRoute() })
+watch([() => route.query.event_id, () => route.query.stream_id, () => route.query.time, () => route.query.autoplay],
+  () => { if (mounted) void initializeFromRoute() })
 watch(() => store.events, (events) => {
   const updates = new Map((events || []).map((event) => [event.id, event]))
   streamEvents.value = streamEvents.value.map((event) => ({ ...event, ...updates.get(event.id) }))
@@ -718,7 +745,7 @@ watch(() => store.events, (events) => {
     if (!wasReady && updated.clip_url) playbackMsg.value = '事件片段已生成'
   }
 }, { deep: true })
-onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequence++; alertController?.abort(); stopSlideshow() })
+onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequence++; loadController?.abort(); stopSlideshow() })
 </script>
 
 <style scoped>
