@@ -6,6 +6,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
+import { requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 const deferred = () => {
@@ -31,7 +32,7 @@ function mount(getDailyReport) {
         charts.push(chart)
         return chart
       } }
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const scope = vue.effectScope()

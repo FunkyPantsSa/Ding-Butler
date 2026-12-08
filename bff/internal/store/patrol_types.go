@@ -6,6 +6,7 @@ type PatrolPlan struct {
 	Enabled         bool             `json:"enabled"`
 	Interval        int              `json:"interval_seconds"`
 	Settle          int              `json:"settle_seconds"`
+	ComparisonMode  string           `json:"comparison_mode,omitempty"`
 	NextAt          int64            `json:"next_at"`
 	Home            PatrolPosition   `json:"home"`
 	Points          []PatrolPosition `json:"points"`
@@ -13,6 +14,8 @@ type PatrolPlan struct {
 	ProviderBinding string           `json:"provider_binding"`
 	SourceHash      string           `json:"source_binding"`
 }
+
+func (p PatrolPlan) FixedReference() bool { return p.ComparisonMode == "fixed" }
 
 type PatrolPosition struct {
 	Provider string `json:"provider"`

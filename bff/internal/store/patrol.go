@@ -139,6 +139,10 @@ func (s *Store) SavePatrolPlan(ctx context.Context, p PatrolPlan) (PatrolPlan, e
 		 SELECT stream_id,?,view_ref,'',0 FROM patrol_references WHERE stream_id=? AND version=?`, version, p.StreamID, prior); err != nil {
 			return p, err
 		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO patrol_alternate_views(stream_id,version,view_ref,captured_at)
+		 SELECT stream_id,?,view_ref,captured_at FROM patrol_alternate_views WHERE stream_id=? AND version=?`, version, p.StreamID, prior); err != nil {
+			return p, err
+		}
 	}
 	if old.Enabled && !p.Enabled {
 		if _, err := tx.ExecContext(ctx, `UPDATE patrol_runs SET stop_requested=1 WHERE stream_id=? AND phase<>'done'`, p.StreamID); err != nil {

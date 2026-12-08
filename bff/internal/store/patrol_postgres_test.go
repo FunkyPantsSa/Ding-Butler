@@ -20,13 +20,15 @@ func TestPostgresPatrolPipeline(t *testing.T) {
 	device, binding := store.PatrolBinding(camera.InternalRTSPURL)
 	p, err := s.SavePatrolPlan(ctx, store.PatrolPlan{
 		StreamID: camera.ID, DeviceKey: device, SourceHash: binding, ProviderBinding: "provider",
-		Enabled: true, Settle: 1, Interval: 60, Home: store.PatrolPosition{Provider: "onvif", Token: "test-home"},
+		Enabled: true, Settle: 1, Interval: 60, ComparisonMode: "fixed",
+		Home:   store.PatrolPosition{Provider: "onvif", Token: "test-home"},
 		Points: []store.PatrolPosition{{Provider: "onvif", Token: "test-door"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for n, request := range []string{"manual-01", "manual-02"} {
+	var standard string
+	for n, request := range []string{"manual-01", "manual-02", "manual-03"} {
 		now := time.Now().UnixMilli()
 		id, err := s.QueuePatrol(ctx, camera.ID, request, now)
 		if err != nil {
@@ -69,6 +71,7 @@ func TestPostgresPatrolPipeline(t *testing.T) {
 			if err := s.ConfirmPatrolView(ctx, camera.ID, id, 0); err != nil {
 				t.Fatal(err)
 			}
+			standard = ref
 			continue
 		}
 		task, err := s.ClaimPatrolAnalysis(ctx, "compare", false)
@@ -79,13 +82,16 @@ func TestPostgresPatrolPipeline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		task.Point.PreviousRef, task.Point.PreviousAt = prev.Latest, prev.CapturedAt
+		if n == 2 && prev.Latest == standard {
+			t.Fatal("previous successful photo should be distinct from the fixed standard")
+		}
+		task.Point.PreviousRef, task.Point.PreviousAt = standard, prev.ViewCapturedAt
 		task.Point.Vision, task.Point.ModelState = "changed", "pending"
 		if err := s.CompletePatrolAnalysis(ctx, task, "compare", true, false); err != nil {
 			t.Fatal(err)
 		}
 		review, err := s.ClaimPatrolAnalysis(ctx, "model", true)
-		if err != nil || review.Point.PreviousRef != prev.Latest {
+		if err != nil || review.Point.PreviousRef != standard {
 			t.Fatalf("review lost evidence: %+v %v", review, err)
 		}
 		review.Point.ModelState = "done"
@@ -93,14 +99,14 @@ func TestPostgresPatrolPipeline(t *testing.T) {
 			t.Fatal(err)
 		}
 		runs, cursor, err := s.PatrolHistory(ctx, camera.ID, "", "changed", 1)
-		if err != nil || len(runs) != 1 || runs[0].ID != id || cursor != "" {
+		if err != nil || len(runs) != 1 || runs[0].ID != id || (cursor == "") != (n == 1) {
 			t.Fatalf("change history: %v %q %v", runs, cursor, err)
 		}
-		if err := s.DeleteStream(ctx, camera.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.PatrolPlan(ctx, camera.ID); !errors.Is(err, sql.ErrNoRows) {
-			t.Fatalf("stream deletion retained plan: %v", err)
-		}
+	}
+	if err := s.DeleteStream(ctx, camera.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PatrolPlan(ctx, camera.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stream deletion retained plan: %v", err)
 	}
 }

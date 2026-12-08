@@ -151,17 +151,12 @@ func (h *Handler) handlePresetProbe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "检测请求仅接受空对象，不接受设备地址、凭据或控制指令"})
 		return
 	}
-	base := strings.TrimRight(h.cfg.MediaInternalBase, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8091"
-	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") || h.cfg.MediaServiceTokenValue() == "" {
+	token := h.cfg.MediaServiceTokenValue()
+	target := h.internalMediaURL("/streams/preset-probe", "")
+	if target == nil || token == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "媒体服务尚未配置，暂时无法检测"})
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + "/streams/preset-probe"
-	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	hash := sha256.Sum256([]byte(stream.InternalRTSPURL))
 	payload, _ := json.Marshal(map[string]string{"stream_id": id, "source_hash": hex.EncodeToString(hash[:])})
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.String(), bytes.NewReader(payload))
@@ -169,9 +164,9 @@ func (h *Handler) handlePresetProbe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "无法创建媒体检测请求"})
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaServiceTokenValue())
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := serviceHTTPClient(12 * time.Second)
 	resp, err := doServiceRequest(client, req, "media")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "媒体检测服务暂不可达或超时，本次未取得设备能力结论"})

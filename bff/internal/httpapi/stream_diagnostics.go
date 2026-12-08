@@ -34,25 +34,19 @@ func (h *Handler) handleStreamDiagnostics(w http.ResponseWriter, r *http.Request
 		writeJSON(w, status, map[string]string{"error": "stream unavailable"})
 		return
 	}
-	base := strings.TrimRight(h.cfg.MediaInternalBase, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8091"
-	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") || h.cfg.MediaServiceTokenValue() == "" {
+	token := h.cfg.MediaServiceTokenValue()
+	target := h.internalMediaURL("/streams/diagnostics", url.Values{"stream_id": {id}}.Encode())
+	if target == nil || token == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media service is not configured"})
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + "/streams/diagnostics"
-	target.RawPath, target.Fragment = "", ""
-	target.RawQuery = url.Values{"stream_id": {id}}.Encode()
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.String(), nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not prepare diagnostic request"})
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaServiceTokenValue())
-	client := &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := serviceHTTPClient(12 * time.Second)
 	resp, err := doServiceRequest(client, req, "media")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media stream diagnostics unavailable"})
@@ -96,12 +90,9 @@ func (h *Handler) handleStreamQuality(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "subtype is required"})
 		return
 	}
-	validSubtype := *body.Subtype == "" || *body.Subtype == "hd" || *body.Subtype == "sd" || *body.Subtype == "auto"
-	if !validSubtype {
-		if len(*body.Subtype) != 1 || (*body.Subtype)[0] < '0' || (*body.Subtype)[0] > '5' {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "subtype must be empty, hd, sd, auto or 0..5"})
-			return
-		}
+	if !validQualitySubtype(*body.Subtype) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "subtype must be empty, hd, sd, auto or 0..5"})
+		return
 	}
 	for _, value := range []*string{body.Channel, body.Subdid} {
 		if value != nil && (len(*value) > 128 || strings.ContainsAny(*value, "\r\n\x00")) {

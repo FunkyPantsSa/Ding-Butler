@@ -212,7 +212,7 @@ func (h *Handler) callXiaomiPresets(ctx context.Context, id, source string, acti
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+serviceToken)
-	client := &http.Client{Timeout: 26 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := serviceHTTPClient(26 * time.Second)
 	resp, err := doServiceRequest(client, req, "media")
 	if err != nil {
 		return result, &presetCallError{http.StatusBadGateway, "media_unavailable", true}

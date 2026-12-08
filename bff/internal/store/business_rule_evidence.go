@@ -19,23 +19,7 @@ func (s *Store) ensureBusinessEventRuleEvidence(ctx context.Context) error {
 		}
 		return nil
 	}
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(business_events)`)
-	if err != nil {
-		return err
-	}
-	existing := map[string]bool{}
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, kind string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &kind, &notnull, &defaultValue, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		existing[name] = true
-	}
-	err = rows.Err()
-	_ = rows.Close()
+	existing, err := s.db.sqliteTableColumns(ctx, "business_events")
 	if err != nil {
 		return err
 	}

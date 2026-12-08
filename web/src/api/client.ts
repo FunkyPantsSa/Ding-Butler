@@ -111,6 +111,9 @@ export interface DailyReport {
   total_events: number
   by_type: Record<string, number>
   hourly_active: number[]
+  hourly_alerts?: number[]
+  detection_count?: number
+  event_breakdown?: { event_type: string; rule_name?: string; severity: string; count: number }[]
   heatmap: number[][]
   routine_insights: string[]
   recent_events?: RecentReportEvent[]

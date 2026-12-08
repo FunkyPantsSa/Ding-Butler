@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,11 +17,21 @@ type DailyReport struct {
 	TotalEvents     int            `json:"total_events"`
 	ByType          map[string]int `json:"by_type"`
 	HourlyActive    [24]int        `json:"hourly_active"`
+	HourlyAlerts    [24]int        `json:"hourly_alerts"`
+	DetectionCount  int            `json:"detection_count"`
+	EventBreakdown  []EventCount   `json:"event_breakdown"`
 	Heatmap         [8][12]int     `json:"heatmap"`
 	RoutineInsights []string       `json:"routine_insights"`
 	RecentEvents    []RecentEvent  `json:"recent_events"`
 	Markdown        string         `json:"markdown"`
 	GeneratedAtMS   int64          `json:"generated_at_ms"`
+}
+
+type EventCount struct {
+	Type     string `json:"event_type"`
+	RuleName string `json:"rule_name,omitempty"`
+	Severity string `json:"severity"`
+	Count    int    `json:"count"`
 }
 
 type RecentEvent struct {
@@ -81,30 +92,49 @@ func (g *Generator) Generate(ctx context.Context, dateStr string) (*DailyReport,
 	rep := &DailyReport{
 		Date:            dateStr,
 		ByType:          make(map[string]int),
+		EventBreakdown:  []EventCount{},
 		RoutineInsights: []string{},
 		RecentEvents:    make([]RecentEvent, 0, len(events)),
 		GeneratedAtMS:   time.Now().UnixMilli(),
 	}
 	counts, err := g.st.DB().QueryContext(ctx,
-		`SELECT event_type, COUNT(*) FROM business_events WHERE occurred_at >= ? AND occurred_at <= ? GROUP BY event_type`, fromMS, toMS)
+		`SELECT event_type, COALESCE(rule_name,''), severity, occurred_at
+		 FROM business_events WHERE occurred_at >= ? AND occurred_at <= ?`, fromMS, toMS)
 	if err != nil {
 		return nil, err
 	}
+	breakdown := make(map[EventCount]int)
 	for counts.Next() {
-		var kind string
-		var count int
-		if err := counts.Scan(&kind, &count); err != nil {
+		var entry EventCount
+		var at int64
+		if err := counts.Scan(&entry.Type, &entry.RuleName, &entry.Severity, &at); err != nil {
 			counts.Close()
 			return nil, err
 		}
-		rep.ByType[kind] = count
-		rep.TotalEvents += count
+		rep.ByType[entry.Type]++
+		rep.TotalEvents++
+		rep.HourlyAlerts[time.UnixMilli(at).In(time.Local).Hour()]++
+		breakdown[entry]++
 	}
 	err = counts.Err()
 	counts.Close()
 	if err != nil {
 		return nil, err
 	}
+	for entry, count := range breakdown {
+		entry.Count = count
+		rep.EventBreakdown = append(rep.EventBreakdown, entry)
+	}
+	sort.Slice(rep.EventBreakdown, func(i, j int) bool {
+		a, b := rep.EventBreakdown[i], rep.EventBreakdown[j]
+		if a.Type != b.Type {
+			return a.Type < b.Type
+		}
+		if a.RuleName != b.RuleName {
+			return a.RuleName < b.RuleName
+		}
+		return a.Severity < b.Severity
+	})
 	// Read every detection without the API's row cap, retaining only aggregates.
 	dets, err := g.st.DB().QueryContext(ctx,
 		`SELECT wall_time_ms, COALESCE(bbox_json,'') FROM detection_events WHERE wall_time_ms >= ? AND wall_time_ms <= ?`, fromMS, toMS)
@@ -151,6 +181,7 @@ func (g *Generator) Generate(ctx context.Context, dateStr string) (*DailyReport,
 	if err != nil {
 		return nil, err
 	}
+	rep.DetectionCount = detectionCount
 
 	// Compare against trailing 7 days for routine insights
 	baselineActive := 0
@@ -171,14 +202,14 @@ func (g *Generator) Generate(ctx context.Context, dateStr string) (*DailyReport,
 	if histDays >= 3 {
 		avg := float64(baselineActive) / float64(histDays)
 		if avg > 0 && float64(detectionCount) < avg*0.35 {
-			rep.RoutineInsights = append(rep.RoutineInsights, fmt.Sprintf("今日活动量（%d）显著低于近 %d 天均值（%.0f）", detectionCount, histDays, avg))
+			rep.RoutineInsights = append(rep.RoutineInsights, fmt.Sprintf("当日检测记录 %d 条，低于近 %d 个有检测记录的日期均值 %.0f 条", detectionCount, histDays, avg))
 		}
 		nightCount := 0
 		for h := 0; h < 5; h++ {
 			nightCount += rep.HourlyActive[h]
 		}
 		if nightCount > 15 {
-			rep.RoutineInsights = append(rep.RoutineInsights, fmt.Sprintf("凌晨 0:00-05:00 检测到 %d 次活动，夜间活动偏多", nightCount))
+			rep.RoutineInsights = append(rep.RoutineInsights, fmt.Sprintf("凌晨 00:00–05:00 共保存 %d 条检测记录", nightCount))
 		}
 	} else {
 		rep.RoutineInsights = append(rep.RoutineInsights, fmt.Sprintf("作息基线积累中（已收集 %d/3 天历史数据）", histDays))

@@ -318,8 +318,19 @@ func (s *Service) visit(ctx context.Context, run store.PatrolRun, ordinal int, c
 		if err != nil {
 			return failed(ordinal, "analyzer_unavailable")
 		}
+		if view.Status != "verified" && reference.Alternate != "" {
+			if alternate, err := s.IO.image(ctx, run.StreamID, reference.Alternate); err == nil {
+				match, err := s.IO.compare(ctx, compareRequest{Mode: mode, Before: alternate, After: frame.JPEG})
+				if err != nil {
+					return failed(ordinal, "analyzer_unavailable")
+				}
+				if match.Status == "verified" {
+					view = match
+				}
+			}
+		}
 		if view.Status != "verified" {
-			if ordinal == -1 {
+			if observeOnly {
 				return failed(ordinal, "position_unconfirmed")
 			}
 			// Keep stable evidence for investigation without queuing a
@@ -351,7 +362,11 @@ func (s *Service) visit(ctx context.Context, run store.PatrolRun, ordinal int, c
 
 func (s *Service) stableFrames(ctx context.Context, run store.PatrolRun, ordinal int, boundary int64) ([]store.PatrolFrame, string) {
 	reason := "frame_timeout"
-	for attempt := 0; attempt < 2; attempt++ {
+	retryDelays := [...]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return nil, "interrupted"
+		}
 		if err := s.Store.RenewPatrol(ctx, run); err != nil {
 			return nil, "control_lost"
 		}
@@ -362,7 +377,6 @@ func (s *Service) stableFrames(ctx context.Context, run store.PatrolRun, ordinal
 		case err != nil || !fresh(frames, boundary):
 			// Never mix samples across decoder sessions. Start a new window
 			// after a dropped relay connection or incomplete sample.
-			reason = "frame_timeout"
 		default:
 			stable, err := s.IO.compare(ctx, compareRequest{Mode: "stable", Samples: [][]byte{frames[0].JPEG, frames[1].JPEG, frames[2].JPEG}})
 			if err != nil {
@@ -373,11 +387,13 @@ func (s *Service) stableFrames(ctx context.Context, run store.PatrolRun, ordinal
 			}
 			reason = nonempty(stable.Reason, "frame_unstable")
 		}
-		if attempt == 0 && !sleep(ctx, 300*time.Millisecond) {
+		if attempt == len(retryDelays) {
+			return nil, reason
+		}
+		if !sleep(ctx, retryDelays[attempt]) {
 			return nil, "interrupted"
 		}
 	}
-	return nil, reason
 }
 
 func nonempty(value, fallback string) string {

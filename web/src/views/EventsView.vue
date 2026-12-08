@@ -79,7 +79,7 @@
 
           <div class="ev-content">
             <div class="ev-heading">
-              <h2>{{ ev.rule_name || eventTypes.get(ev.event_type) || ev.event_type }}</h2>
+              <h2>{{ ev.rule_name || eventTypeName(ev.event_type) }}</h2>
               <span :class="['badge', `badge-${ev.severity}`]">{{ severityLabels[ev.severity] }}</span>
               <span v-if="ev.status === 'acked' || ev.status === 'confirmed'" class="badge badge-ok">已确认</span>
               <span v-else-if="ev.status === 'false_positive'" class="badge badge-low">已标误报</span>
@@ -177,17 +177,12 @@ import { api, type BusinessEvent, type EventStats } from '../api/client'
 import MediaPreview from '../components/MediaPreview.vue'
 import TimeRangePreset from '../components/TimeRangePreset.vue'
 import { useButlerStore } from '../stores/butler'
+import { eventTypeName, eventTypes, severityLabels } from '../utils/eventLabels'
 
 const store = useButlerStore()
 const streamFilter = ref('')
 const typeFilter = ref('')
 const highRiskOnly = ref(false)
-const eventTypes = new Map([
-  ['fall', '跌倒'], ['illness', '突发不适'], ['intrusion', '入侵'], ['fire', '火情'], ['smoke', '烟雾'],
-  ['cry', '哭声'], ['child_danger', '儿童危险'], ['cat_zone', '宠物禁区'], ['zone_enter', '区域进入'],
-  ['zone_exit', '区域离开'], ['zone_dwell', '区域驻留'],
-])
-const severityLabels = { low: '低风险', medium: '中风险', high: '高风险' }
 const cameraNames = computed(() => new Map(store.streams.map(camera => [camera.id, camera.name])))
 const fromTime = ref('')
 const toTime = ref('')

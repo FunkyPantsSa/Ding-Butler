@@ -12,9 +12,7 @@ import (
 )
 
 func (s *Server) handleRecordingCleanupJobs(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
-		storageJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	if !storageMethod(w, r, http.MethodGet, http.MethodPost) {
 		return
 	}
 	if s.rec == nil {

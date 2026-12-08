@@ -8,7 +8,7 @@ import "context"
 // determine whether another page is available.
 func (s *Store) ListStreamDetectionsBetween(ctx context.Context, streamID, detType string, fromMS, toMS, afterTimeMS int64, afterEventID string, limit int, minConfidence float64) ([]DetectionEventRow, error) {
 	limit = max(1, min(limit, 10001))
-	query := `SELECT event_id, session_id, stream_id, type, confidence, COALESCE(bbox_json,''), COALESCE(track_id,''), pts, wall_time_ms, calibration_version, COALESCE(model_version,''), COALESCE(payload_json,'{}'), created_at
+	query := `SELECT ` + detectionEventColumns + `
 		FROM detection_events WHERE stream_id = ? AND wall_time_ms >= ? AND wall_time_ms <= ? AND confidence >= ? AND confidence <= 1`
 	args := []any{streamID, fromMS, toMS, minConfidence}
 	if detType != "" {
@@ -25,14 +25,5 @@ func (s *Store) ListStreamDetectionsBetween(ctx context.Context, streamID, detTy
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []DetectionEventRow
-	for rows.Next() {
-		var row DetectionEventRow
-		if err := rows.Scan(&row.EventID, &row.SessionID, &row.StreamID, &row.Type, &row.Confidence, &row.BBoxJSON, &row.TrackID, &row.PTS, &row.WallTimeMS, &row.CalibrationVersion, &row.ModelVersion, &row.PayloadJSON, &row.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
+	return collectDetectionEvents(rows, nil)
 }

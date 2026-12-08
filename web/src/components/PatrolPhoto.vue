@@ -5,6 +5,8 @@
       @load="ready = true" />
     <span v-for="(box, i) in boxes" :key="i" class="change-box" :style="geometry(box)" aria-hidden="true" />
     <span v-if="preview || region" class="region-box" :style="geometry((preview || region)!)" aria-hidden="true" />
+    <button v-if="zoomLabel && !editable && ready" class="photo-open" type="button" aria-haspopup="dialog"
+      :aria-label="`${zoomLabel} · ${description}`" @click="emit('open')">{{ zoomLabel }}</button>
   </div>
   <div v-else class="photo-placeholder">{{ expired ? '图片已过期' : broken ? '图片暂不可用' : '暂无图片' }}</div>
 </template>
@@ -20,8 +22,9 @@ const props = defineProps<{
   boxes?: PatrolBox[]
   region?: PatrolBox
   editable?: boolean
+  zoomLabel?: string
 }>()
-const emit = defineEmits<{ region: [box: PatrolBox] }>()
+const emit = defineEmits<{ region: [box: PatrolBox]; open: [] }>()
 const broken = ref(false)
 const ready = ref(false)
 const preview = ref<PatrolBox>()
@@ -70,5 +73,7 @@ img { display: block; width: 100%; }
 .change-box, .region-box { position: absolute; pointer-events: none; box-sizing: border-box; }
 .change-box { border: 2px solid #ffb957; background: #ffb95725; }
 .region-box { border: 2px solid #38bdf8; background: #38bdf820; }
+.photo-open { position: absolute; inset: 0; display: grid; align-items: end; justify-items: end; padding: 8px; background: transparent; border: 0; color: white; text-shadow: 0 1px 4px black; cursor: zoom-in; }
+.photo-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
 .photo-placeholder { min-height: 90px; display: grid; place-items: center; opacity: .68; border: 1px dashed var(--border, #384258); border-radius: 8px; }
 </style>

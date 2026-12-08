@@ -153,6 +153,7 @@ import MediaPreview from '../components/MediaPreview.vue'
 import PlaybackTimeline from '../components/PlaybackTimeline.vue'
 import TimeRangePreset from '../components/TimeRangePreset.vue'
 import { useButlerStore } from '../stores/butler'
+import { formatLocalDateTime as formatDateTime, formatRecordingBytes as formatBytes, toLocalInput } from '../utils/format'
 
 const store = useButlerStore()
 const route = useRoute()
@@ -309,19 +310,6 @@ function formatAlertTime(ms: number) {
   const date = new Date(ms)
   const time = date.toLocaleTimeString('zh-CN', { hour12: false })
   return date.toDateString() === new Date(timelineRange.value.end).toDateString() ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`
-}
-function formatDateTime(ms: number) { return new Date(ms).toLocaleString('zh-CN', { hour12: false }) }
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  const units = ['KB', 'MB', 'GB', 'TB']
-  let value = bytes / 1024, unit = 0
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
-  return `${value.toFixed(1)} ${units[unit]}`
-}
-function toLocalInput(d: Date) {
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 function applyPlaybackTimeRange(range: { from: string; to: string }) {
   fromTime.value = range.from

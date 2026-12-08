@@ -73,6 +73,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type StorageCleanupPreview, type StorageObject, type StorageObjectPage, type StorageOverview } from '../api/client'
 import RecordingManagementPanel from '../components/RecordingManagementPanel.vue'
+import { formatBytes as formatByteCount } from '../utils/format'
 
 const overview = ref<StorageOverview | null>(null)
 const loadedAt = ref(0)
@@ -112,7 +113,7 @@ const pageRead = new AbortController()
 const validRetention = computed(() => Number.isInteger(retainDays.value) && retainDays.value >= 1 && retainDays.value <= 3650)
 const canCleanup = computed(() => !!overview.value?.cleanup_supported && !overviewError.value)
 function formatCount(value: number) { return Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—' }
-function formatBytes(value: number) { if (!Number.isFinite(value) || value < 0) return '暂不可用'; if (value < 1024) return `${value} B`; const exponent = Math.min(4, Math.floor(Math.log(value) / Math.log(1024))); return `${(value / 1024 ** exponent).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][exponent]}` }
+function formatBytes(value: number) { return formatByteCount(value, '暂不可用') }
 function formatTime(value: number) { return value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）' : '—' }
 function folderSizeDetail(folder: StorageObjectPage['directories'][number]) { if (folder.size_error) return '读取失败，检查存储连接或权限'; if (folder.size_partial) return `已统计 ${formatCount(folder.objects_count)} 个文件，大小未完整`; return `共 ${formatCount(folder.objects_count)} 个文件` }
 function fileName(key: string) { return key.slice(key.lastIndexOf('/') + 1) || key }

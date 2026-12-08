@@ -16,6 +16,7 @@ export interface PatrolPlan {
   enabled: boolean
   interval_seconds: number
   settle_seconds: number
+  comparison_mode?: 'latest' | 'fixed'
   next_at: number
   provider_binding?: string
   home: PatrolPosition

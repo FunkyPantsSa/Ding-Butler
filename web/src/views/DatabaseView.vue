@@ -119,6 +119,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type DatabaseCleanupPreview, type DatabaseCleanupScope, type DatabaseOverview, type DatabaseTablePage } from '../api/client'
+import { formatBytes as formatByteCount } from '../utils/format'
 
 const overview = ref<DatabaseOverview | null>(null)
 const overviewLoading = ref(false)
@@ -173,12 +174,7 @@ const blockHitRate = computed(() => {
 })
 
 function formatCount(count: number) { return count.toLocaleString('zh-CN') }
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '暂不可用'
-  if (bytes < 1024) return `${bytes} B`
-  const exponent = Math.min(4, Math.floor(Math.log(bytes) / Math.log(1024)))
-  return `${(bytes / 1024 ** exponent).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][exponent]}`
-}
+function formatBytes(value: number) { return formatByteCount(value, '暂不可用') }
 function formatTime(ms: number | null, showZone = true) { return ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + (showZone ? '（北京时间）' : '') : '—' }
 function formatCell(value: unknown) { return value === null || value === undefined ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value) }
 function formatRecordCell(row: Record<string, unknown>, column: string) {

@@ -65,7 +65,7 @@ make dev
 | **摄像头管理** · `/cameras` | 添加和重连设备、局域网发现、导入导出配置，按路设置分析采样率与分辨率。 |
 | **事件时间线** · `/events` | 通过 SSE 接收新告警，查看快照、录像、规则版本与触发证据，确认告警或标记误报。 |
 | **录像回放** · `/playback` | 按摄像头、时段和告警定位录像，跨分段连续播放、显示历史检测框，选取时段拼接导出 MP4。 |
-| **看护日报** · `/report` | 按日期和摄像头查看告警概况、活动分布和热力图。 |
+| **看护日报** · `/report` | 按日期查看告警概况、活动分布和热力图，并从最近事件定位录像。 |
 | **智能配置** · `/intelligence` | 管理自定义规则、内置告警、区域标定和模型权重。 |
 | **数据与存储** · `/data` | 使用清理中心，浏览数据库、媒体对象和 Redis，查看归档、上传与回收进度。 |
 | **设置与状态** · `/settings` | 配置通知和登录安全，查看分析会话状态，管理米家接入、摄像头中转和实测档位。 |
@@ -73,23 +73,23 @@ make dev
 ### 接入摄像头与区域标定
 
 1. **接入画面。** 本地运行需安装 go2rtc 和 ffmpeg，可用 `MEDIA_GO2RTC_BIN`、`MEDIA_FFMPEG_BIN` 指定路径。RTSP 地址在「摄像头管理」添加。米家设备在「设置与状态 → 系统设置 → 米家接入」登录并添加，也可在「摄像头管理」批量导入。米家兼容性取决于型号和固件。
-2. **确认流参数。** 米家中转支持设备默认档、HD、SD、自动及数字 `subtype=0–5`，也可设置双镜头 `channel` 与 Hub 子设备 `subdid`。「检测可用档位」会尝试候选档并显示实测分辨率、帧率、编码和接收速率，点击「应用此档」才会修改正式配置。每路摄像头的分析画质和帧率单独设置，直播与录像沿用接入画质。[档位实测与验收说明](docs/xiaomi-stream-probe-implementation.md)
+2. **确认流参数。** 米家中转支持设备默认档、HD、SD、自动及数字 `subtype=0–5`，也可设置双镜头 `channel` 与 Hub 子设备 `subdid`。「检测可用档位」会尝试候选档并显示实测分辨率、帧率、编码和接收速率，点击「应用此档」才会修改正式配置。每路摄像头的分析画质和帧率单独设置，直播与录像沿用接入画质。[档位实测与验收说明](docs/features/cameras/xiaomi-stream-probe-implementation.md)
 3. **标定看护区域。** 到「智能配置 → 区域标定」保存参考底图、预置位和区域多边形。云台控制需要可达的 ONVIF 服务（`MEDIA_ONVIF_BASE`），移动后按提示更新标定。标定历史支持预览、与当前配置对比、将旧版发布为新版本，以及清理历史版本。页面会区分已生效与已保存、待自动重试的标定。
 
-米家登录态加密写入共享数据库。备份和恢复时需一并保管有效的 `MEDIA_MI_CREDS_KEY`，未配置独立密钥时需保管用于派生的 `MEDIA_SIGN_SECRET`。数据库中尚无米家凭据时，服务启动会尝试导入旧 JSON 登录态。摄像头导出及运行时 `go2rtc.yaml` 可能含设备凭据。[米家接入与凭据迁移](docs/runbook.md#22-接入真实米家rtsp-摄像头与-go2rtc--ffmpeg)
+米家登录态加密写入共享数据库。备份和恢复时需一并保管有效的 `MEDIA_MI_CREDS_KEY`，未配置独立密钥时需保管用于派生的 `MEDIA_SIGN_SECRET`。数据库中尚无米家凭据时，服务启动会尝试导入旧 JSON 登录态。摄像头导出及运行时 `go2rtc.yaml` 可能含设备凭据。[米家接入与凭据迁移](docs/operations/runbook.md#22-接入真实米家rtsp-摄像头与-go2rtc--ffmpeg)
 
 ### 智能巡视
 
 1. 打开侧栏「智能巡视」，选择支持预置位转动的摄像头，设置巡视点位、停稳时间和看护位。
-2. 点击「立即巡视」，在记录里核对并确认首次拍到的视角。后续巡视会用该点位最近一张有效照片做对比，可筛选有变化的轮次并并排查看照片和变化框。
+2. 点击「立即巡视」，在记录里核对并确认首次拍到的视角。后续巡视按计划使用固定标准图或该点位最近一张有效照片做对比，可筛选有变化的轮次并并排查看照片和变化框。
 3. 确认点位、归位和对比结果后，可按需启用定时巡视。看护位需通过视角核验，取景与旧标定底图不匹配时，区域规则会暂停应用。
 
-基础巡视使用 CPU 和 OpenCV 完成画面对齐与差分。可选视觉模型复核默认关闭，可在确实需要判断新增物品等情况时单独配置。[巡视配置与模型复核](docs/runbook.md#智能巡视)
+基础巡视使用 CPU 和 OpenCV 完成画面对齐与差分。可选视觉模型复核默认关闭，可在确实需要判断新增物品等情况时单独配置。[巡视配置与模型复核](docs/operations/runbook.md#智能巡视)
 
 ### 检测与告警
 
 - **内置告警**覆盖跌倒、久卧、长时间静止、区域入侵等场景，可调告警级别、阈值和冷却时间。启用相应模型后可使用烟火、声音等检测能力。
-- **自定义规则**支持按人或猫狗、姿态属性、区域进入／离开／连续驻留、时间窗口内命中次数及生效时段配置。规则页呈现依赖能力、暂停原因和版本，支持用已保存的历史检测只读试运行。试运行的结果取决于查询区间内可用的检测记录。[规则语义与实现](docs/custom-alert-rules-implementation.md)
+- **自定义规则**支持按人或猫狗、姿态属性、区域进入／离开／连续驻留、时间窗口内命中次数及生效时段配置。规则页呈现依赖能力、暂停原因和版本，支持用已保存的历史检测只读试运行。试运行的结果取决于查询区间内可用的检测记录。[规则语义与实现](docs/features/alerts/custom-alert-rules-implementation.md)
 - **通知投递**支持控制台日志、通用 Webhook、飞书和 QQ 官方机器人。外部通知可发送测试消息、查看投递记录，告警通知通过数据库队列投递并重试。
 
 #### 配置 QQ 机器人
@@ -114,7 +114,7 @@ make dev
 | `fire-smoke-yolov8n.onnx` | 火焰、烟雾 | 手动准备 |
 | `yamnet.onnx` 与 `yamnet_class_map.csv` | 哭声、尖叫、报警声、玻璃破碎等声音 | 手动准备，同时需要音轨和 ffmpeg |
 
-本地默认模型目录为 `./models`，可用 `ANALYZER_MODEL_DIR` 覆盖。默认使用 ONNX Runtime，macOS 在可用时优先 CoreML，其他平台默认用 CPU。Linux Intel 核显可用下文的 OpenVINO 部署。模型加载状态见「设置与状态 → 分析服务」。[模型来源、兼容性与许可证](models/README.md)
+本地默认模型目录为 `./models`，可用 `ANALYZER_MODEL_DIR` 覆盖。默认使用 ONNX Runtime，macOS 在可用时优先 CoreML，其他平台默认用 CPU。Linux Intel 核显可用下文的 OpenVINO 部署。模型加载状态见「设置与状态 → 分析服务」。[模型来源、兼容性与许可证](docs/reference/models.md)
 
 ## 配置与部署
 
@@ -131,7 +131,7 @@ make dev
 | **分析输入** | `ANALYZER_TARGET_FPS` 默认 5 FPS，可按路配置分析帧率和分辨率。摄像头上线验收时可将 `MEDIA_MOCK_FALLBACK`、`ANALYZER_MOCK_FALLBACK` 设为 `false`，便于区分实际断流与演示画面。 |
 | **登录与服务认证** | 登录默认有效 30 分钟，可在「登录安全」设为 1～1440 分钟。内部服务令牌默认从密钥派生，拆分部署时也可显式配置。BFF 与 media 的媒体签名密钥、直播令牌密钥两组分别要一致。 |
 
-标准 Compose 默认将网页、BFF HTTP（8080）、media HTTP（8091）和 WebRTC（8555 TCP/UDP）绑定到 `127.0.0.1`。需要局域网访问时设置 `BUTLER_BIND_HOST`，同步检查浏览器可达的媒体地址。HTTPS 终止反代部署设置 `BFF_COOKIE_SECURE=true`、保留请求 Host，并为 SSE 关闭缓冲。内部 gRPC 使用明文，部署在受信任网络内。[网络、凭据和部署说明](docs/runbook.md)
+标准 Compose 默认将网页、BFF HTTP（8080）、media HTTP（8091）和 WebRTC（8555 TCP/UDP）绑定到 `127.0.0.1`。需要局域网访问时设置 `BUTLER_BIND_HOST`，同步检查浏览器可达的媒体地址。HTTPS 终止反代部署设置 `BFF_COOKIE_SECURE=true`、保留请求 Host，并为 SSE 关闭缓冲。内部 gRPC 使用明文，部署在受信任网络内。[网络、凭据和部署说明](docs/operations/runbook.md)
 
 ### Linux Intel 核显
 
@@ -147,7 +147,7 @@ media 使用宿主机网络接入米家摄像头，内部 RTSP 绑定 Docker 网
 ./deploy/compose-intel.sh exec -T analyzer python -m analyzer.gpu_check
 ```
 
-核显检查会打印 GPU 设备名并试跑已安装的模型，缺少的模型会逐项提示。已有远端部署可从源码目录执行 `./deploy/publish-intel.sh user@host`。发布按服务复用本地镜像，缺少基础镜像时才通过加速器或原仓库拉取，服务就绪后切换发布目录。[Intel 部署与更新说明](docs/runbook.md#intel-核显与外部中间件)
+核显检查会打印 GPU 设备名并试跑已安装的模型，缺少的模型会逐项提示。已有远端部署可从源码目录执行 `./deploy/publish-intel.sh user@host`。发布按服务复用本地镜像，缺少基础镜像时才通过加速器或原仓库拉取，服务就绪后切换发布目录。[Intel 部署与更新说明](docs/operations/runbook.md#intel-核显与外部中间件)
 
 ## 数据保留与清理
 
@@ -158,7 +158,7 @@ media 使用宿主机网络接入米家摄像头，内部 RTSP 绑定 Docker 网
 - **每日静默**在「告警规则」中设置，按北京时间执行。选择暂停分析可释放推理资源，也可仅暂停告警并保留检测记录。两种方式均继续录像。
 - **独立保留期**默认本地 120 分钟（`MEDIA_RECORD_RETAIN_MIN`），S3 连续录像归档 7 天（`MEDIA_RECORD_ARCHIVE_RETAIN_DAYS`）。可在「录像管理与上传」调整本地时间，保存值优先。S3 模式的独立本地缓存回收只处理已确认归档的副本，上传失败的录像留待重试。
 
-[录像合并与资源评估](docs/recording-consolidation.md)
+[录像合并与资源评估](docs/features/storage/recording-consolidation.md)
 
 ### 清理中心
 
@@ -172,7 +172,7 @@ media 使用宿主机网络接入米家摄像头，内部 RTSP 绑定 Docker 网
 | **对象存储** | 按目录浏览对象、占用及保护原因，预览后回收过期且无引用的项目媒体。连续录像通过专门入口处理，版本化对象的历史版本由存储端管理。 |
 | **Redis** | 查看键空间、类型和 TTL，按批预览清理规则时间窗、冷却与近期检测缓存。租约、运行锁和检测 Stream 受保护。 |
 
-**统一自动清理默认关闭。** 启用后由 media 每 5 分钟按统一保留期运行，并接管数据库历史、录像缓存和连续归档的独立回收。进行中的通知与剪辑、仍有引用的媒体、标定底图等受保护。统一策略按同一窗口回收符合条件的本地媒体，因此未归档的过期录像也可能进入清理范围。关闭后恢复各模块的独立保留设置。[数据保留与统一清理手册](docs/runbook.md#统一手动和自动清理) · [录像后台任务说明](docs/cleanup-redesign.md)
+**统一自动清理默认关闭。** 启用后由 media 每 5 分钟按统一保留期运行，并接管数据库历史、录像缓存和连续归档的独立回收。进行中的通知与剪辑、仍有引用的媒体、标定底图等受保护。统一策略按同一窗口回收符合条件的本地媒体，因此未归档的过期录像也可能进入清理范围。关闭后恢复各模块的独立保留设置。[数据保留与统一清理手册](docs/operations/runbook.md#统一手动和自动清理) · [录像后台任务说明](docs/features/storage/cleanup-redesign.md)
 
 ## 架构与目录
 
@@ -239,9 +239,7 @@ python3 scripts/check_release.py --staged
 
 ## 文档与许可
 
-- [运维手册](docs/runbook.md) · [架构设计](docs/architecture.md) · [接口契约](docs/contracts.md) · [智能巡视设计](docs/smart-patrol-design.md)
-- [BFF OpenAPI](api/openapi/bff.yaml) · [前端入口与接口映射](docs/frontend-api-coverage.md) · [开发文档](开发文档.md)
-- [模型安装与授权](models/README.md) · [自定义规则](docs/custom-alert-rules-implementation.md) · [录像归档与事件回放](docs/runbook.md#25-环形录像与事件前后回放)
+从[文档索引](docs/README.md)进入开发、运维、配置、功能与历史资料。浏览器 API 见 [BFF OpenAPI](api/openapi/bff.yaml) 和[控制台接口索引](docs/reference/frontend-api-coverage.md)。
 
 项目源码采用 [MIT License](LICENSE)。第三方依赖、工具、模型与训练数据适用各自的许可证。
 

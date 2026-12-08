@@ -16,19 +16,41 @@ func TestMediaProxyUsesInternalAddressAndServiceCredential(t *testing.T) {
 	called := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
-		if r.URL.Path != "/mi/creds" || r.Header.Get("Authorization") != "Bearer service-secret" {
+		if r.URL.Path != "/relay/mi/creds" || r.URL.RawQuery != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "Bearer service-secret" {
 			t.Errorf("incorrect media request: path=%s auth=%s", r.URL.Path, r.Header.Get("Authorization"))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"configured":true}`)
 	}))
 	defer srv.Close()
-	h := &Handler{cfg: config.Config{MediaInternalBase: srv.URL, MediaPublicBase: "auto", MediaSignSecret: "service-secret", MediaServiceToken: "service-secret"}}
+	h := &Handler{cfg: config.Config{MediaInternalBase: srv.URL + "/relay/?old=value#unused", MediaPublicBase: "auto", MediaSignSecret: "service-secret", MediaServiceToken: "service-secret"}}
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/api/mi/creds", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/mi/creds?unexpected=value", nil)
+	r.Header.Set("Cookie", "mb_session=browser-session")
+	r.Header.Set("Authorization", "Bearer browser-token")
 	h.proxyMediaJSON(w, r, http.MethodGet, "/mi/creds")
 	if !called || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"configured":true`) {
 		t.Fatalf("proxy failed: called=%v code=%d body=%s", called, w.Code, w.Body.String())
+	}
+}
+
+func TestMediaJSONProxyRejectsInternalRedirect(t *testing.T) {
+	upstream := http.NewServeMux()
+	upstream.HandleFunc("/mi/creds", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/another-route", http.StatusFound)
+	})
+	upstream.HandleFunc("/another-route", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("media JSON proxy followed a redirect")
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(upstream)
+	defer server.Close()
+
+	h := &Handler{cfg: config.Config{MediaInternalBase: server.URL}}
+	w := httptest.NewRecorder()
+	h.proxyMediaJSON(w, httptest.NewRequest(http.MethodGet, "/api/mi/creds", nil), http.MethodGet, "/mi/creds")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for media redirect, got %d", w.Code)
 	}
 }
 

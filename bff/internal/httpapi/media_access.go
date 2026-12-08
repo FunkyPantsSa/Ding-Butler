@@ -78,7 +78,11 @@ func (h *Handler) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media access settings unavailable"})
 		return
 	}
-	ref, err := h.st.GetMediaRef(r.Context(), chi.URLParam(r, "ref"))
+	h.serveMediaRef(w, r, chi.URLParam(r, "ref"), settings.ProxyEnabled)
+}
+
+func (h *Handler) serveMediaRef(w http.ResponseWriter, r *http.Request, refID string, proxyEnabled bool) {
+	ref, err := h.st.GetMediaRef(r.Context(), refID)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "media ref not found"})
 		return
@@ -102,15 +106,17 @@ func (h *Handler) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	objectStore := target.Query().Get("X-Amz-Signature") != ""
-	if (objectStore && !validMediaHTTPURL(target)) || (!objectStore && target.Path != "/files/"+ref.Path) {
+	if (objectStore && !validHTTPURL(target)) || (!objectStore && target.Path != "/files/"+ref.Path) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid media URL"})
 		return
 	}
-	if !settings.ProxyEnabled {
+	if !proxyEnabled {
 		location := signed.GetUrl()
 		if !objectStore {
 			location = h.mediaPublicBaseForRequest(r) + target.RequestURI()
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Media-Delivery", "direct")
 		http.Redirect(w, r, location, http.StatusFound)
 		return
 	}
@@ -131,6 +137,7 @@ func (h *Handler) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unsupported media type"})
 		return
 	}
+	w.Header().Set("X-Media-Delivery", "bff-proxy")
 	proxyMediaContent(w, r, target, service, contentType, false)
 }
 
@@ -154,7 +161,15 @@ func (h *Handler) handleProxiedLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !settings.ProxyEnabled {
-		http.NotFound(w, r)
+		query := r.URL.Query()
+		if query.Get("stream_id") == "" || query.Get("token") == "" {
+			http.NotFound(w, r)
+			return
+		}
+		target := url.Values{"stream_id": {query.Get("stream_id")}, "token": {query.Get("token")}}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Media-Delivery", "direct")
+		http.Redirect(w, r, h.mediaPublicBaseForRequest(r)+"/live/"+format+"?"+target.Encode(), http.StatusFound)
 		return
 	}
 	query := url.Values{"stream_id": {r.URL.Query().Get("stream_id")}, "token": {r.URL.Query().Get("token")}}
@@ -162,33 +177,13 @@ func (h *Handler) handleProxiedLive(w http.ResponseWriter, r *http.Request) {
 	proxyMediaContent(w, r, target, "media", contentType, format != "frame")
 }
 
-func validMediaHTTPURL(target *url.URL) bool {
-	return target != nil && target.Hostname() != "" && target.User == nil && (target.Scheme == "http" || target.Scheme == "https")
-}
-
-func (h *Handler) internalMediaURL(resource, query string) *url.URL {
-	base := h.cfg.MediaInternalBase
-	if base == "" {
-		base = "http://127.0.0.1:8091"
-	}
-	target, err := url.Parse(base)
-	if err != nil || !validMediaHTTPURL(target) {
-		return nil
-	}
-	target.Path = strings.TrimRight(target.Path, "/") + resource
-	target.RawPath, target.RawQuery, target.Fragment = "", query, ""
-	return target
-}
-
 var mediaContentClient = func() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 15 * time.Second
 	transport.DisableCompression = true
 	return &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     transport,
+		CheckRedirect: noServiceRedirect,
 	}
 }()
 

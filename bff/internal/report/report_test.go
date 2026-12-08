@@ -45,6 +45,12 @@ func TestDailyReportCountsBeyondAPIPageLimits(t *testing.T) {
 	if rep.TotalEvents != 205 || rep.ByType["fire"] != 205 {
 		t.Fatalf("event totals were truncated: %+v", rep.ByType)
 	}
+	if rep.HourlyAlerts[0] != 204 || rep.HourlyAlerts[1] != 0 || rep.HourlyAlerts[2] != 1 || rep.DetectionCount != 10005 {
+		t.Fatalf("hourly alerts and detection records must be separate: %+v", rep.HourlyAlerts)
+	}
+	if len(rep.EventBreakdown) != 1 || rep.EventBreakdown[0] != (EventCount{Type: "fire", Severity: "high", Count: 205}) {
+		t.Fatalf("incorrect event breakdown: %+v", rep.EventBreakdown)
+	}
 	if rep.HourlyActive[1] != 10005 || rep.Heatmap[0][0] != 10005 {
 		t.Fatalf("detection totals were truncated: hourly=%d heatmap=%d", rep.HourlyActive[1], rep.Heatmap[0][0])
 	}

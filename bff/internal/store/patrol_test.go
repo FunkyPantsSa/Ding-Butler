@@ -207,7 +207,8 @@ func TestPatrolReferenceVersionsAndMediaPins(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.SavePatrolCapture(ctx, mismatch, PatrolPoint{Ordinal: 0, ImageRef: mismatchRef, PreviousRef: ref,
-		Capture: "captured", Vision: "unclear", ModelState: "off", Reason: "position_unconfirmed"}); err != nil {
+		Capture: "captured", Vision: "unclear", ModelState: "off", Reason: "position_unconfirmed",
+		Frame: PatrolFrame{CapturedAt: 456}, Comparison: PatrolComparison{Reason: "infrared_switch"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.FinishPatrol(ctx, mismatch, "verified", "", ""); err != nil {
@@ -223,6 +224,13 @@ func TestPatrolReferenceVersionsAndMediaPins(t *testing.T) {
 	}
 	if baseline, err := s.PatrolReference(ctx, plan.StreamID, originalVersion); err != nil || baseline.Latest != ref {
 		t.Fatalf("unmatched photo changed the baseline: %+v, %v", baseline, err)
+	}
+	if err := s.ConfirmPatrolView(ctx, plan.StreamID, mismatchID, 0); err != nil {
+		t.Fatal(err)
+	}
+	reference, err := s.PatrolReference(ctx, plan.StreamID, originalVersion)
+	if err != nil || reference.View != ref || reference.Alternate != mismatchRef || reference.Latest != mismatchRef {
+		t.Fatalf("alternate replaced the standard or was not adopted as the latest: %+v %v", reference, err)
 	}
 	plan.Points[0].Region = &BBox{X: .1, Y: .1, W: .5, H: .5}
 	edited, err := s.SavePatrolPlan(ctx, plan)

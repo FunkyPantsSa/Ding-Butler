@@ -46,18 +46,22 @@ func (s *Service) compare(ctx context.Context, task *store.PatrolTask) bool {
 		}
 		return false
 	}
-	if reference.Latest == "" {
+	baseline, baselineAt := reference.Latest, reference.CapturedAt
+	if r.Plan.FixedReference() {
+		baseline, baselineAt = reference.View, reference.ViewCapturedAt
+	}
+	if baseline == "" {
 		p.Vision, p.Reason = "reference", ""
 		if position.Question != "" {
 			p.ModelState, p.Model = "skipped", store.PatrolModel{State: "skipped", Reason: "no_reference"}
 		}
 		return true
 	}
-	if reference.CapturedAt >= p.Frame.CapturedAt {
+	if baselineAt >= p.Frame.CapturedAt {
 		p.Vision, p.Reason = "unclear", "reference_newer"
 		return false
 	}
-	p.PreviousRef, p.PreviousAt = reference.Latest, reference.CapturedAt
+	p.PreviousRef, p.PreviousAt = baseline, baselineAt
 	before, after, reason := s.evidence(ctx, r.StreamID, *p)
 	if reason != "" {
 		p.Vision, p.Reason = "unclear", reason
@@ -85,7 +89,7 @@ func (s *Service) compare(ctx context.Context, task *store.PatrolTask) bool {
 		if position.Question != "" {
 			p.ModelState, p.Model = "skipped", store.PatrolModel{State: "skipped", Reason: nonempty(p.Reason, "incomparable")}
 		}
-		return false
+		return !r.Plan.FixedReference() && comparison.Reason == "infrared_switch"
 	}
 }
 

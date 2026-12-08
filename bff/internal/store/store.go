@@ -294,23 +294,7 @@ func OpenWithOptions(opts Options, migrationSQL string) (*Store, error) {
 }
 
 func (s *Store) ensureStreamAnalysisSettings(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(streams)`)
-	if err != nil {
-		return err
-	}
-	columns := make(map[string]bool)
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt any
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		columns[name] = true
-	}
-	err = rows.Err()
-	_ = rows.Close()
+	columns, err := s.db.sqliteTableColumns(ctx, "streams")
 	if err != nil {
 		return err
 	}
@@ -347,26 +331,8 @@ func (s *Store) DBPath() string { return s.dbPath }
 // database may be read-only; callers tolerate a missing snapshot_ref by
 // defaulting to an empty string via COALESCE in SELECTs.
 func (s *Store) ensureCalibrationSnapshotRef(ctx context.Context) {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(calibrations)`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	has := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt any
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return
-		}
-		if name == "snapshot_ref" {
-			has = true
-			break
-		}
-	}
-	_ = rows.Close()
-	if !has {
+	columns, err := s.db.sqliteTableColumns(ctx, "calibrations")
+	if err == nil && !columns["snapshot_ref"] {
 		_, _ = s.db.ExecContext(ctx, `ALTER TABLE calibrations ADD COLUMN snapshot_ref TEXT DEFAULT ''`)
 	}
 }
@@ -378,23 +344,7 @@ func (s *Store) Close() error {
 // Older media refs stored the requested event window in start_pts/end_pts.
 // Nullable wall-time columns keep those estimates distinct from actual exports.
 func (s *Store) ensureMediaRefWallTimes(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(media_refs)`)
-	if err != nil {
-		return err
-	}
-	columns := make(map[string]bool)
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt any
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		columns[name] = true
-	}
-	err = rows.Err()
-	_ = rows.Close()
+	columns, err := s.db.sqliteTableColumns(ctx, "media_refs")
 	if err != nil {
 		return err
 	}
@@ -832,16 +782,9 @@ func (s *Store) CountRecentFalsePositives(ctx context.Context, streamID, eventTy
 	return cnt
 }
 
-func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 50
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, business_event_id, channel, payload_json, status, attempts, COALESCE(next_attempt_at,0), COALESCE(last_error,''), created_at
-		 FROM notification_outbox ORDER BY created_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
+const outboxColumns = `id, business_event_id, channel, payload_json, status, attempts, COALESCE(next_attempt_at,0), COALESCE(last_error,''), created_at`
+
+func collectOutboxItems(rows *sql.Rows) []OutboxItem {
 	defer rows.Close()
 	var items []OutboxItem
 	for rows.Next() {
@@ -850,7 +793,20 @@ func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error)
 			items = append(items, it)
 		}
 	}
-	return items, nil
+	return items
+}
+
+func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+outboxColumns+`
+		 FROM notification_outbox ORDER BY created_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return collectOutboxItems(rows), nil
 }
 
 func (s *Store) RetryOutboxItem(ctx context.Context, id string) error {
@@ -1020,22 +976,14 @@ func (s *Store) EnqueueOutbox(ctx context.Context, item OutboxItem) error {
 
 func (s *Store) FetchDueOutbox(ctx context.Context, nowMS int64, limit int) ([]OutboxItem, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, business_event_id, channel, payload_json, status, attempts, COALESCE(next_attempt_at,0), COALESCE(last_error,''), created_at
+		`SELECT `+outboxColumns+`
 		 FROM notification_outbox
 		 WHERE status = 'pending' AND COALESCE(next_attempt_at, 0) <= ?
 		 ORDER BY created_at ASC LIMIT ?`, nowMS, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var items []OutboxItem
-	for rows.Next() {
-		var it OutboxItem
-		if err := rows.Scan(&it.ID, &it.BusinessEventID, &it.Channel, &it.PayloadJSON, &it.Status, &it.Attempts, &it.NextAttemptAt, &it.LastError, &it.CreatedAt); err == nil {
-			items = append(items, it)
-		}
-	}
-	return items, nil
+	return collectOutboxItems(rows), nil
 }
 
 func (s *Store) MarkOutboxSent(ctx context.Context, id, businessEventID string) {
@@ -1078,63 +1026,4 @@ func (s *Store) DeleteSettingIfValue(ctx context.Context, key, expected string) 
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
-}
-
-func (s *Store) ListDetectionsBetween(ctx context.Context, fromMS, toMS int64) ([]DetectionEventRow, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT event_id, session_id, stream_id, type, confidence, COALESCE(bbox_json,''), COALESCE(track_id,''), pts, wall_time_ms, calibration_version, COALESCE(model_version,''), COALESCE(payload_json,'{}'), created_at
-		 FROM detection_events WHERE wall_time_ms >= ? AND wall_time_ms <= ? ORDER BY wall_time_ms ASC LIMIT 10000`,
-		fromMS, toMS,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []DetectionEventRow
-	for rows.Next() {
-		var d DetectionEventRow
-		if err := rows.Scan(&d.EventID, &d.SessionID, &d.StreamID, &d.Type, &d.Confidence, &d.BBoxJSON, &d.TrackID, &d.PTS, &d.WallTimeMS, &d.CalibrationVersion, &d.ModelVersion, &d.PayloadJSON, &d.CreatedAt); err == nil {
-			out = append(out, d)
-		}
-	}
-	return out, nil
-}
-
-// ListRecentDetections returns the most recent detection events for a stream,
-// optionally filtered by detection type, with wall_time_ms >= sinceMS.
-func (s *Store) ListRecentDetections(ctx context.Context, streamID, detType string, sinceMS int64, limit int, minConfidence ...float64) ([]DetectionEventRow, error) {
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 20 {
-		limit = 20
-	}
-	q := `SELECT event_id, session_id, stream_id, type, confidence, COALESCE(bbox_json,''), COALESCE(track_id,''), pts, wall_time_ms, calibration_version, COALESCE(model_version,''), COALESCE(payload_json,'{}'), created_at
-		 FROM detection_events WHERE stream_id = ?`
-	args := []any{streamID}
-	if detType != "" {
-		q += " AND type = ?"
-		args = append(args, detType)
-	}
-	if len(minConfidence) > 0 {
-		q += " AND confidence >= ? AND confidence <= 1"
-		args = append(args, minConfidence[0])
-	}
-	q += " AND wall_time_ms >= ? ORDER BY wall_time_ms DESC LIMIT ?"
-	args = append(args, sinceMS, limit)
-
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []DetectionEventRow
-	for rows.Next() {
-		var d DetectionEventRow
-		if err := rows.Scan(&d.EventID, &d.SessionID, &d.StreamID, &d.Type, &d.Confidence, &d.BBoxJSON, &d.TrackID, &d.PTS, &d.WallTimeMS, &d.CalibrationVersion, &d.ModelVersion, &d.PayloadJSON, &d.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
 }

@@ -28,3 +28,10 @@ export function createSourceLoader(globals = {}) {
 export function loadTypeScript(file, globals = {}) {
   return createSourceLoader(globals).load(file)
 }
+
+
+// Vue harnesses stub service imports and load shared display logic from source.
+export function requireViewModule(id) {
+  if (id.startsWith('../utils/')) return loadTypeScript(`src/${id.slice(3)}.ts`)
+  return require(id)
+}

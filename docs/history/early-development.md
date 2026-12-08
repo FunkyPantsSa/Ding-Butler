@@ -1,6 +1,6 @@
 # Ding-Butler 开发设计与迭代记录（Go / Python 服务 + Web）
 
-本文记录 Ding-Butler 的开发设计、阶段规划与迭代变更。早期方案中的选型和任务安排保留供开发参考；当前功能、环境要求与运行方式见 [README](README.md)、[架构设计](docs/architecture.md) 和 [运行手册](docs/runbook.md)。
+本文记录 Ding-Butler 的开发设计、阶段规划与迭代变更。早期方案中的选型和任务安排保留供开发参考；当前功能、环境要求与运行方式见 [README](../../README.md)、[架构设计](../architecture/overview.md) 和 [运行手册](../operations/runbook.md)。
 
 Ding-Butler 的创意来源于开源项目 [JuneYaooo/caregiving-eye](https://github.com/JuneYaooo/caregiving-eye)。项目参考其家庭视觉看护思路，对部分功能和实现进行了重写；下文围绕 Ding-Butler 自身的架构、功能和迭代展开。
 
@@ -658,7 +658,7 @@ WEB_API_BASE=/api
 - 建仓库结构、Makefile、Docker Compose 骨架。
 - 写 `common/v1/types.proto`、`analyzer.proto`、`media.proto`，生成 Go/Python 代码。
 - 写 `bff.yaml` OpenAPI、三个 JSON Schema。
-- 写 `docs/contracts.md`。
+- 写 `docs/reference/contracts.md`。
 - **验收**：`make proto` 成功；OpenAPI 通过 lint；Schema 校验示例事件通过。
 
 ### M1 media 媒体网关（3-5 天）
@@ -717,7 +717,7 @@ WEB_API_BASE=/api
 - 混沌测试：杀 worker、断 Redis、断摄像头。
 - 指标 + 日志 + 健康页。
 - 安全：签名、token、日志脱敏。
-- `docs/runbook.md`。
+- `docs/operations/runbook.md`。
 - **验收**：故障场景可恢复；指标可见；runbook 可执行。
 
 ---
@@ -764,7 +764,7 @@ WEB_API_BASE=/api
 
 给大模型开发时，不要一次丢全部。建议：
 
-1. **第一次**：本文档 + `api/` 契约 + `docs/contracts.md`，让它先产出 M0 脚手架和契约代码。
+1. **第一次**：本文档 + `api/` 契约 + `docs/reference/contracts.md`，让它先产出 M0 脚手架和契约代码。
 2. **第二次**：M1 media，附 mock 摄像头方案和原项目 go2rtc/米家逻辑片段。
 3. **第三次**：M2 analyzer，附模型清单和 fixtures 说明。
 4. **第四次**：M3 BFF，附表结构和 OpenAPI。
@@ -906,4 +906,4 @@ WEB_API_BASE=/api
 - `GetSnapshotRequest` 兼容新增 `purpose` 枚举，由 BFF 显式区分标定与事件，默认值仍为普通快照；文件名增加唯一标识，防止并发覆盖。
 - 复查补齐标定页“刷新底图”和已保存区域缺图补拍的用途传递：HTTP 快照接口支持 `purpose=calibration`，相关底图统一进入 `basemaps`；非法用途返回 400，普通抓拍保持默认分类。
 - 修复 go2rtc 长片段导出漏上传对象存储；ffmpeg 拼接清单移至独立的本地 `tmp/clip-concat` 小时目录，分段引用使用绝对路径并转义单引号，使用后删除。
-- 历史媒体路径继续原样签名访问，无需数据库结构变更；部署需同时更新 BFF 与 media。完整目录规则见 `docs/runbook.md`。
+- 历史媒体路径继续原样签名访问，无需数据库结构变更；部署需同时更新 BFF 与 media。完整目录规则见 `docs/operations/runbook.md`。

@@ -6,6 +6,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
+import { requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 const plain = value => JSON.parse(JSON.stringify(value))
@@ -47,7 +48,7 @@ function mount(overrides = {}, initialStore = {}) {
       if (id === '../api/client') return { api: instrumented }
       if (id === '../stores/butler') return { useButlerStore: () => store }
       if (id === 'vue-router' || id.endsWith('.vue')) return {}
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const scope = vue.effectScope()
@@ -443,7 +444,7 @@ function mountEventStore(overrides = {}, subscribeEvents = () => () => {}) {
     setTimeout(fn) { timers.set(++timerID, fn); return timerID }, clearTimeout(id) { timers.delete(id) },
     require(id) {
       if (id === '../api/client') return { api: { getEvents: async () => ({ events: [] }), ...overrides }, subscribeEvents }
-      return require(id)
+      return requireViewModule(id)
     },
   })
   return { store: module.exports.useButlerStore(require('pinia').createPinia()), timers }

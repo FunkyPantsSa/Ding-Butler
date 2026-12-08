@@ -81,6 +81,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type RedisCleanupPreview, type RedisKeyDetail, type RedisKeyPage, type RedisOverview } from '../api/client'
+import { formatBytes } from '../utils/format'
 
 const overview = ref<RedisOverview | null>(null)
 const loadedAt = ref(0)
@@ -107,12 +108,6 @@ const hitRate = computed(() => {
 const canCleanup = computed(() => !!overview.value?.available && overview.value.cleanup_scopes.includes('cache') && !overviewError.value)
 function formatCount(value?: number) { return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—' }
 function formatTime(value: string | number) { return new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）' }
-function formatBytes(value?: number) {
-  if (value === undefined) return '—'
-  if (value < 1024) return `${value} B`
-  const unit = Math.min(4, Math.floor(Math.log(value) / Math.log(1024)))
-  return `${(value / 1024 ** unit).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]}`
-}
 function formatUptime(seconds?: number) {
   if (seconds === undefined) return '—'
   if (seconds < 60) return `${seconds} 秒`

@@ -84,12 +84,41 @@ func (s AlertSnapshots) ReadForPage(ctx context.Context, eventID string) []byte 
 	if s.st == nil {
 		return nil
 	}
+	return s.read(ctx, eventID, s.pageUsesBoxes(ctx))
+}
+
+func (s AlertSnapshots) pageUsesBoxes(ctx context.Context) bool {
 	var settings Settings
 	if raw, err := s.st.GetSetting(ctx, "notifications"); err == nil {
 		_ = json.Unmarshal([]byte(raw), &settings)
 	}
-	withBoxes := !slices.Contains(settings.Channels, QQChannel) || !settings.QQBot.IncludeSnapshot || settings.QQBot.IncludeDetectionBoxes
-	return s.read(ctx, eventID, withBoxes)
+	return !slices.Contains(settings.Channels, QQChannel) || !settings.QQBot.IncludeSnapshot || settings.QQBot.IncludeDetectionBoxes
+}
+
+// DirectPageRef returns an existing image when the browser can use it as-is.
+// An on-demand detection overlay still has to be rendered by the server.
+func (s AlertSnapshots) DirectPageRef(ctx context.Context, eventID string) (string, bool) {
+	event, err := s.st.GetBusinessEvent(ctx, eventID)
+	if err != nil {
+		return "", false
+	}
+	policy, stored := event.SnapshotEvidence()
+	withBoxes := policy.WithBox
+	if !stored {
+		withBoxes = s.pageUsesBoxes(ctx)
+	}
+	raw := "ref_snap_" + eventID
+	_, hasRaw := s.snapshotRef(ctx, eventID, raw, "snapshot")
+	if withBoxes && hasRaw && event.BBox != nil {
+		return "", false
+	}
+	if withBoxes && !stored {
+		boxed := "ref_snap_boxed_" + eventID
+		if _, ok := s.snapshotRef(ctx, eventID, boxed, "annotated_snapshot"); ok {
+			return boxed, true
+		}
+	}
+	return raw, hasRaw
 }
 
 func (s AlertSnapshots) read(ctx context.Context, eventID string, withBoxes bool) []byte {
@@ -210,9 +239,14 @@ func encodeAlertSnapshot(img image.Image) []byte {
 	return nil
 }
 
-func (s AlertSnapshots) readSnapshotRef(ctx context.Context, eventID, refID, kind string) []byte {
+func (s AlertSnapshots) snapshotRef(ctx context.Context, eventID, refID, kind string) (*store.MediaRef, bool) {
 	ref, err := s.st.GetMediaRef(ctx, refID)
-	if err != nil || ref.BusinessEventID != eventID || (ref.Kind != kind && !(kind == "snapshot" && ref.Kind == store.MatchedSnapshotKind)) {
+	return ref, err == nil && ref.BusinessEventID == eventID && (ref.Kind == kind || kind == "snapshot" && ref.Kind == store.MatchedSnapshotKind)
+}
+
+func (s AlertSnapshots) readSnapshotRef(ctx context.Context, eventID, refID, kind string) []byte {
+	ref, ok := s.snapshotRef(ctx, eventID, refID, kind)
+	if !ok {
 		return nil
 	}
 	signed, err := s.media.SignMediaURL(ctx, &mediav1.SignMediaURLRequest{Path: ref.Path, TtlSeconds: 30})

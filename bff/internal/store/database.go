@@ -104,3 +104,21 @@ func (t *Transaction) QueryContext(ctx context.Context, q string, args ...any) (
 func (t *Transaction) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
 	return t.Tx.QueryRowContext(ctx, t.db.bind(q), args...)
 }
+
+// sqliteTableColumns closes the metadata query before callers alter the table.
+func (d *Database) sqliteTableColumns(ctx context.Context, table string) (map[string]bool, error) {
+	rows, err := d.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	return columns, rows.Err()
+}

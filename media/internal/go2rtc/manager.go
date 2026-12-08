@@ -1,7 +1,6 @@
 package go2rtc
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -471,54 +470,33 @@ func (m *Manager) reloadStreamAPI(streamID, source string) error {
 	if strings.HasPrefix(source, "mock://") {
 		return nil
 	}
-	apiHost := m.apiAddr
-	if strings.HasPrefix(apiHost, ":") {
-		apiHost = "127.0.0.1" + apiHost
-	}
-	q := url.Values{"name": {streamID}, "src": {source}}
-	u := fmt.Sprintf("http://%s/api/streams?%s", apiHost, q.Encode())
-	req, err := http.NewRequest(http.MethodPut, u, bytes.NewReader(nil))
-	if err != nil {
-		return fmt.Errorf("could not prepare go2rtc stream update")
-	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Printf("[go2rtc] stream API failed stream_id=%q operation=update reason=%s", safeStreamID(streamID), observability.ErrorKind(err))
-		return fmt.Errorf("go2rtc stream update unavailable")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Printf("[go2rtc] stream API rejected stream_id=%q operation=update status=%d", safeStreamID(streamID), resp.StatusCode)
-		return fmt.Errorf("go2rtc rejected stream update (HTTP %d)", resp.StatusCode)
-	}
-	return nil
+	query := url.Values{"name": {streamID}, "src": {source}}
+	return m.updateStreamsAPI(http.MethodPut, streamID, "update", "update", query)
 }
 
 func (m *Manager) removeStreamAPI(streamID string) error {
-	apiHost := m.apiAddr
-	if strings.HasPrefix(apiHost, ":") {
-		apiHost = "127.0.0.1" + apiHost
-	}
-	q := url.Values{"src": {streamID}}
-	u := fmt.Sprintf("http://%s/api/streams?%s", apiHost, q.Encode())
-	req, err := http.NewRequest(http.MethodDelete, u, nil)
+	query := url.Values{"src": {streamID}}
+	return m.updateStreamsAPI(http.MethodDelete, streamID, "remove", "removal", query)
+}
+
+func (m *Manager) updateStreamsAPI(method, streamID, operation, action string, query url.Values) error {
+	req, err := http.NewRequest(method, m.APIBaseURL()+"/api/streams?"+query.Encode(), nil)
 	if err != nil {
-		return fmt.Errorf("could not prepare go2rtc stream removal")
+		return fmt.Errorf("could not prepare go2rtc stream %s", action)
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("[go2rtc] stream API failed stream_id=%q operation=remove reason=%s", safeStreamID(streamID), observability.ErrorKind(err))
-		return fmt.Errorf("go2rtc stream removal unavailable")
+		log.Printf("[go2rtc] stream API failed stream_id=%q operation=%s reason=%s", safeStreamID(streamID), operation, observability.ErrorKind(err))
+		return fmt.Errorf("go2rtc stream %s unavailable", action)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
+	if method == http.MethodDelete && resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Printf("[go2rtc] stream API rejected stream_id=%q operation=remove status=%d", safeStreamID(streamID), resp.StatusCode)
-		return fmt.Errorf("go2rtc rejected stream removal (HTTP %d)", resp.StatusCode)
+		log.Printf("[go2rtc] stream API rejected stream_id=%q operation=%s status=%d", safeStreamID(streamID), operation, resp.StatusCode)
+		return fmt.Errorf("go2rtc rejected stream %s (HTTP %d)", action, resp.StatusCode)
 	}
 	return nil
 }

@@ -216,7 +216,7 @@
             <span aria-hidden="true"></span>
           </label>
         </div>
-        <p id="media-proxy-help" class="muted help">开启后，适合只能访问网页入口的 VPN 用户，图片、录像回放和实时画面会占用 BFF 带宽。关闭时，浏览器直接连接 RustFS / S3 或媒体服务。</p>
+        <p id="media-proxy-help" class="muted help">开启后，图片、录像和 HTTP 直播经 BFF 转发。关闭后，已归档的图片和录像先经 BFF 登录鉴权，再跳转到对象存储或媒体服务下载。HTTP 直播直接连接媒体服务，临时生成检测框的告警图由 BFF 返回。保存后重新打开当前直播或录像以应用设置。</p>
         <button v-if="savedMediaProxy !== null" type="submit" class="btn btn-primary" :disabled="mediaAccessBusy || savedMediaProxy === mediaProxyEnabled">{{ mediaAccessBusy ? '保存中…' : '保存媒体访问设置' }}</button>
         <p v-else-if="mediaAccessBusy" class="muted help" role="status">正在加载媒体访问设置…</p>
         <button v-else type="button" class="btn" @click="loadMediaAccess">重新加载</button>

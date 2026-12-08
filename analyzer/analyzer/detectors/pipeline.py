@@ -14,6 +14,26 @@ from analyzer.models.pose import MobilityFilter, PostureSM
 from analyzer.models.stgcn import FallClassifier
 
 
+def _preview_box(bbox, width: int, height: int) -> Optional[dict]:
+    x1, y1, x2, y2 = bbox
+    left, top = max(0.0, x1 / width), max(0.0, y1 / height)
+    right, bottom = min(1.0, x2 / width), min(1.0, y2 / height)
+    if right <= left or bottom <= top:
+        return None
+    return {"x": left, "y": top, "w": right - left, "h": bottom - top}
+
+
+def _event_box(bbox, width: int, height: int) -> dict:
+    x1, y1, x2, y2 = bbox
+    width, height = max(width, 1), max(height, 1)
+    return {
+        "x": max(0.0, min(1.0, x1 / width)),
+        "y": max(0.0, min(1.0, y1 / height)),
+        "w": max(0.0, min(1.0, (x2 - x1) / width)),
+        "h": max(0.0, min(1.0, (y2 - y1) / height)),
+    }
+
+
 class DetectorPipeline:
     """Runs enabled multimodal detectors on frames and outputs normalized DetectionEvent dicts."""
 
@@ -98,6 +118,7 @@ class DetectorPipeline:
     ) -> List[dict]:
         now = now if now is not None else time.time()
         h, w = frame.shape[:2]
+        wall_time_ms = int(now * 1000)
         events: List[dict] = []
         self.live_detections = []
         preview: List[dict] = []
@@ -128,16 +149,14 @@ class DetectorPipeline:
                 continue
             if kind == "PET" and "pet" not in self.enabled:
                 continue
-            x1, y1, x2, y2 = detection["bbox"]
-            left, top = max(0.0, x1 / w), max(0.0, y1 / h)
-            right, bottom = min(1.0, x2 / w), min(1.0, y2 / h)
-            if right <= left or bottom <= top:
+            bbox = _preview_box(detection["bbox"], w, h)
+            if bbox is None:
                 continue
             species = {CAT: "cat", DOG: "dog"}.get(detection["cls"])
             preview.append(self._make_event(
                 session_id, stream_id, kind, detection["score"],
-                {"x": left, "y": top, "w": right - left, "h": bottom - top},
-                "", pts_ms, int(now * 1000), calibration_version, {"species": species} if species else {},
+                bbox,
+                "", pts_ms, wall_time_ms, calibration_version, {"species": species} if species else {},
             ))
 
         tracks = self.tracker.update(raw_dets, now=now)
@@ -148,70 +167,35 @@ class DetectorPipeline:
                 if tid not in active_ids:
                     del state[tid]
         for tr in tracks:
-            x1, y1, x2, y2 = tr.bbox
-            norm_bbox = {
-                "x": max(0.0, min(1.0, x1 / max(w, 1))),
-                "y": max(0.0, min(1.0, y1 / max(h, 1))),
-                "w": max(0.0, min(1.0, (x2 - x1) / max(w, 1))),
-                "h": max(0.0, min(1.0, (y2 - y1) / max(h, 1))),
-            }
+            norm_bbox = _event_box(tr.bbox, w, h)
             moved = self.mobility.update(tr.tid, tr.center(), w)
             if tr.cls == PERSON and self.enabled.intersection({"person", "pose"}):
                 kpts = self._match_kpts(tr.bbox, pose_dets)
                 pinfo = self.posture.update(tr.tid, kpts, tr.bbox, now)
                 stgcn_prob = self.stgcn.update(tr.tid, now, kpts) if (self.stgcn and kpts) else None
-                person_event = (
-                    self._make_event(
-                        session_id=session_id,
-                        stream_id=stream_id,
-                        det_type="PERSON",
-                        confidence=tr.score,
-                        bbox=norm_bbox,
-                        track_id=f"t{tr.tid}",
-                        pts_ms=pts_ms,
-                        wall_time_ms=int(now * 1000),
-                        calibration_version=calibration_version,
-                        payload={
-                            "moved": moved,
-                            "posture": pinfo["posture"],
-                            "lying_sec": round(pinfo["lying_sec"], 2),
-                            "fall_candidate": pinfo["fall_candidate"],
-                            "stgcn_prob": stgcn_prob,
-                            "is_child": pinfo["is_child"],
-                            "energy": pinfo["energy"],
-                            "still_sec": round(pinfo["still_sec"], 1),
-                            "degraded": self.degraded,
-                        },
-                    )
-                )
+                payload = {
+                    "moved": moved,
+                    "posture": pinfo["posture"],
+                    "lying_sec": round(pinfo["lying_sec"], 2),
+                    "fall_candidate": pinfo["fall_candidate"],
+                    "stgcn_prob": stgcn_prob,
+                    "is_child": pinfo["is_child"],
+                    "energy": pinfo["energy"],
+                    "still_sec": round(pinfo["still_sec"], 1),
+                    "degraded": self.degraded,
+                }
+                track_id = f"t{tr.tid}"
                 if "person" in self.enabled:
-                    events.append(person_event)
+                    events.append(self._make_event(
+                        session_id, stream_id, "PERSON", tr.score, norm_bbox,
+                        track_id, pts_ms, wall_time_ms, calibration_version, payload,
+                    ))
                 if "pose" in self.enabled and (pinfo["fall_candidate"] or pinfo["posture"] == "lie" or pinfo["still_sec"] >= 30):
-                    events.append(
-                        self._make_event(
-                            session_id=session_id,
-                            stream_id=stream_id,
-                            det_type="POSE",
-                            confidence=tr.score,
-                            bbox=norm_bbox,
-                            track_id=f"t{tr.tid}",
-                            pts_ms=pts_ms,
-                            wall_time_ms=int(now * 1000),
-                            calibration_version=calibration_version,
-                            payload={
-                                "posture": pinfo["posture"],
-                                "angle_deg": pinfo["angle_deg"],
-                                "fall_candidate": pinfo["fall_candidate"],
-                                "lying_sec": round(pinfo["lying_sec"], 2),
-                                "stgcn_prob": stgcn_prob,
-                                "is_child": pinfo["is_child"],
-                                "energy": pinfo["energy"],
-                                "still_sec": round(pinfo["still_sec"], 1),
-                                "degraded": self.degraded,
-                                "moved": moved,
-                            },
-                        )
-                    )
+                    events.append(self._make_event(
+                        session_id, stream_id, "POSE", tr.score, norm_bbox,
+                        track_id, pts_ms, wall_time_ms, calibration_version,
+                        {**payload, "angle_deg": pinfo["angle_deg"]},
+                    ))
             elif tr.cls in (CAT, DOG) and "pet" in self.enabled:
                 events.append(
                     self._make_event(
@@ -222,7 +206,7 @@ class DetectorPipeline:
                         bbox=norm_bbox,
                         track_id=f"t{tr.tid}",
                         pts_ms=pts_ms,
-                        wall_time_ms=int(now * 1000),
+                        wall_time_ms=wall_time_ms,
                         calibration_version=calibration_version,
                         payload={"species": "cat" if tr.cls == CAT else "dog", "moved": moved},
                     )
@@ -234,33 +218,25 @@ class DetectorPipeline:
             for detection in current_fire:
                 if detection["label"] not in self.enabled:
                     continue
-                x1, y1, x2, y2 = detection["bbox"]
-                left, top = max(0.0, x1 / w), max(0.0, y1 / h)
-                right, bottom = min(1.0, x2 / w), min(1.0, y2 / h)
-                if right <= left or bottom <= top:
+                bbox = _preview_box(detection["bbox"], w, h)
+                if bbox is None:
                     continue
                 preview.append(self._make_event(
                     session_id, stream_id, detection["label"].upper(), detection["score"],
-                    {"x": left, "y": top, "w": right - left, "h": bottom - top},
-                    "", pts_ms, int(now * 1000), calibration_version, {},
+                    bbox,
+                    "", pts_ms, wall_time_ms, calibration_version, {},
                 ))
             if fres and fres["label"] in self.enabled:
-                fx1, fy1, fx2, fy2 = fres["bbox"]
                 events.append(
                     self._make_event(
                         session_id=session_id,
                         stream_id=stream_id,
                         det_type="SMOKE" if fres["label"] == "smoke" else "FIRE",
                         confidence=fres["score"],
-                        bbox={
-                            "x": max(0.0, min(1.0, fx1 / max(w, 1))),
-                            "y": max(0.0, min(1.0, fy1 / max(h, 1))),
-                            "w": max(0.0, min(1.0, (fx2 - fx1) / max(w, 1))),
-                            "h": max(0.0, min(1.0, (fy2 - fy1) / max(h, 1))),
-                        },
+                        bbox=_event_box(fres["bbox"], w, h),
                         track_id="fire0",
                         pts_ms=pts_ms,
-                        wall_time_ms=int(now * 1000),
+                        wall_time_ms=wall_time_ms,
                         calibration_version=calibration_version,
                         payload={"hits": fres["hits"], "label": fres["label"]},
                     )

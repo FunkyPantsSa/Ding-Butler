@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 )
 
@@ -19,12 +18,7 @@ const (
 	analyzerModelReplyLimit   = 2 << 20
 )
 
-var analyzerModelHTTPClient = &http.Client{
-	Timeout: 12 * time.Second,
-	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
+var analyzerModelHTTPClient = serviceHTTPClient(12 * time.Second)
 
 func (h *Handler) handleAnalyzerModels(w http.ResponseWriter, r *http.Request) {
 	h.proxyAnalyzerModels(w, r, "/models")
@@ -37,23 +31,18 @@ func (h *Handler) handleAnalyzerModelDownloads(w http.ResponseWriter, r *http.Re
 // The destination and paths come from server configuration, never browser input.
 // Session cookies and other browser credentials are deliberately not forwarded.
 func (h *Handler) proxyAnalyzerModels(w http.ResponseWriter, r *http.Request, path string) {
-	base := strings.TrimRight(h.cfg.AnalyzerHTTP, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8092"
-	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") || target.User != nil {
+	target := h.internalAnalyzerURL(path)
+	if target == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid analyzer HTTP configuration"})
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + path
-	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	if path == "/models" {
 		if profile := r.URL.Query().Get("profile"); profile != "" {
 			target.RawQuery = url.Values{"profile": []string{profile}}.Encode()
 		}
 	}
 	var body []byte
+	var err error
 	if r.Method == http.MethodPost {
 		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, analyzerModelRequestLimit))
 		if err != nil {

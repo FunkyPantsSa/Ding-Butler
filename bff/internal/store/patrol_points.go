@@ -72,6 +72,7 @@ func (s *Store) SavePatrolCapture(ctx context.Context, r PatrolRun, p PatrolPoin
 func refreshPatrolPins(ctx context.Context, tx *Transaction, id string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE media_refs SET kind=CASE WHEN
 	 EXISTS(SELECT 1 FROM patrol_references t WHERE t.view_ref=media_refs.ref_id OR t.latest_ref=media_refs.ref_id)
+	 OR EXISTS(SELECT 1 FROM patrol_alternate_views t WHERE t.view_ref=media_refs.ref_id)
 	 OR EXISTS(SELECT 1 FROM patrol_points p JOIN patrol_runs r ON r.id=p.run_id
 	  WHERE (p.image_ref=media_refs.ref_id OR p.previous_ref=media_refs.ref_id) AND
 	   (r.phase<>'done' OR p.vision_state='pending' OR p.model_state='pending'))
@@ -100,6 +101,7 @@ func prunePatrolReferences(ctx context.Context, tx *Transaction, plan PatrolPlan
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE media_refs SET kind='patrol' WHERE stream_id=? AND kind='patrol_protected'
 	 AND NOT EXISTS(SELECT 1 FROM patrol_references t WHERE t.view_ref=media_refs.ref_id OR t.latest_ref=media_refs.ref_id)
+	 AND NOT EXISTS(SELECT 1 FROM patrol_alternate_views t WHERE t.view_ref=media_refs.ref_id)
 	 AND NOT EXISTS(SELECT 1 FROM patrol_points p JOIN patrol_runs r ON r.id=p.run_id
 	  WHERE (p.image_ref=media_refs.ref_id OR p.previous_ref=media_refs.ref_id) AND
 	   (r.phase<>'done' OR p.vision_state='pending' OR p.model_state='pending'))`, plan.StreamID)
@@ -110,6 +112,7 @@ type PatrolReference struct {
 	View, Latest   string
 	CapturedAt     int64
 	ViewCapturedAt int64
+	Alternate      string
 }
 
 func (s *Store) PatrolReference(ctx context.Context, streamID, version string) (PatrolReference, error) {
@@ -118,9 +121,11 @@ func (s *Store) PatrolReference(ctx context.Context, streamID, version string) (
 
 func readPatrolReference(ctx context.Context, db patrolQuerier, streamID, version string) (PatrolReference, error) {
 	var p PatrolReference
-	err := db.QueryRowContext(ctx, `SELECT r.view_ref,r.latest_ref,r.captured_at,COALESCE(m.start_wall_ms,0)
-	 FROM patrol_references r LEFT JOIN media_refs m ON m.ref_id=r.view_ref WHERE r.stream_id=? AND r.version=?`,
-		streamID, version).Scan(&p.View, &p.Latest, &p.CapturedAt, &p.ViewCapturedAt)
+	err := db.QueryRowContext(ctx, `SELECT r.view_ref,r.latest_ref,r.captured_at,COALESCE(m.start_wall_ms,0),COALESCE(a.view_ref,'')
+	 FROM patrol_references r LEFT JOIN media_refs m ON m.ref_id=r.view_ref
+	 LEFT JOIN patrol_alternate_views a ON a.stream_id=r.stream_id AND a.version=r.version
+	 WHERE r.stream_id=? AND r.version=?`,
+		streamID, version).Scan(&p.View, &p.Latest, &p.CapturedAt, &p.ViewCapturedAt, &p.Alternate)
 	return p, err
 }
 
@@ -159,28 +164,52 @@ func (s *Store) ConfirmPatrolView(ctx context.Context, streamID, runID string, o
 	if p.Vision == "reference" || p.Vision == "verified" {
 		return nil
 	}
-	if p.Vision != "awaiting_confirmation" || p.ImageRef == "" {
+	alternate := p.Capture == "captured" && p.Vision == "unclear" && p.Reason == "position_unconfirmed" &&
+		(p.Comparison.Reason == "infrared_switch" || p.Comparison.Reason == "alignment_failed")
+	if (p.Vision != "awaiting_confirmation" && !alternate) || p.ImageRef == "" {
 		return ErrPatrolConflict
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE media_refs SET kind='patrol_protected' WHERE ref_id=?`, p.ImageRef)
 	if err := patrolChanged(res, err); err != nil {
 		return err
 	}
-	res, err = tx.ExecContext(ctx, `INSERT INTO patrol_references(stream_id,version,view_ref,latest_ref,captured_at)
-	 VALUES(?,?,?,?,?) ON CONFLICT(stream_id,version) DO NOTHING`, streamID, version, p.ImageRef, p.ImageRef, p.Frame.CapturedAt)
-	if err := patrolChanged(res, err); err != nil {
-		return err
+	if alternate {
+		res, err = tx.ExecContext(ctx, `INSERT INTO patrol_alternate_views(stream_id,version,view_ref,captured_at)
+		 VALUES(?,?,?,?) ON CONFLICT(stream_id,version) DO UPDATE SET view_ref=excluded.view_ref,captured_at=excluded.captured_at
+		 WHERE patrol_alternate_views.captured_at<excluded.captured_at`, streamID, version, p.ImageRef, p.Frame.CapturedAt)
+		if err := patrolChanged(res, err); err != nil {
+			return err
+		}
+		if ordinal >= 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE patrol_references SET latest_ref=?,captured_at=?
+			 WHERE stream_id=? AND version=? AND captured_at<?`, p.ImageRef, p.Frame.CapturedAt, streamID, version, p.Frame.CapturedAt); err != nil {
+				return err
+			}
+		}
+		p.PreviousRef, p.PreviousAt, p.Comparison = "", 0, PatrolComparison{}
+	} else {
+		res, err = tx.ExecContext(ctx, `INSERT INTO patrol_references(stream_id,version,view_ref,latest_ref,captured_at)
+		 VALUES(?,?,?,?,?) ON CONFLICT(stream_id,version) DO NOTHING`, streamID, version, p.ImageRef, p.ImageRef, p.Frame.CapturedAt)
+		if err := patrolChanged(res, err); err != nil {
+			return err
+		}
 	}
 	state := "reference"
 	if ordinal == -1 {
 		state = "verified"
-		if _, err := tx.ExecContext(ctx, `UPDATE patrol_runs SET return_state='confirmed_by_user' WHERE id=? AND return_state='awaiting_confirmation'`, runID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE patrol_runs SET return_state='confirmed_by_user',reason=CASE WHEN reason='return_unconfirmed' THEN '' ELSE reason END
+		 WHERE id=? AND return_state IN ('awaiting_confirmation','unconfirmed')`, runID); err != nil {
 			return err
 		}
 	}
 	p.Reason = ""
-	if _, err := tx.ExecContext(ctx, `UPDATE patrol_points SET vision_state=?,result=? WHERE run_id=? AND ordinal=?`, state, patrolJSON(p), runID, ordinal); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE patrol_points SET vision_state=?,previous_ref=?,result=? WHERE run_id=? AND ordinal=?`, state, p.PreviousRef, patrolJSON(p), runID, ordinal); err != nil {
 		return err
+	}
+	if alternate {
+		if err := prunePatrolReferences(ctx, tx, plan); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -255,8 +284,12 @@ func (s *Store) CompletePatrolAnalysis(ctx context.Context, task PatrolTask, wor
 		return err
 	}
 	if advance {
+		referenceColumn := "latest_ref"
+		if run.Plan.FixedReference() {
+			referenceColumn = "view_ref"
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE patrol_references SET latest_ref=?,captured_at=?
-		 WHERE stream_id=? AND version=? AND latest_ref=? AND captured_at<?`, p.ImageRef, p.Frame.CapturedAt, run.StreamID,
+		 WHERE stream_id=? AND version=? AND `+referenceColumn+`=? AND captured_at<?`, p.ImageRef, p.Frame.CapturedAt, run.StreamID,
 			run.Position(p.Ordinal).Version, p.PreviousRef, p.Frame.CapturedAt)
 		if err := patrolChanged(res, err); err != nil {
 			return fmt.Errorf("advance patrol reference: %w", err)

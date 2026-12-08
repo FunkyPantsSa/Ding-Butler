@@ -8,10 +8,10 @@
 
 ## 当前基础
 
-- [XiaomiStreamDiagnostics.vue](../web/src/components/XiaomiStreamDiagnostics.vue) 已有当前参数刷新、`subtype` 选择，以及 `channel`、`subdid` 设置。现有清晰度保存会重连正式流。
-- [media/internal/go2rtc/diagnostics.go](../media/internal/go2rtc/diagnostics.go) 已读取 go2rtc 的源/输出轨道和流量计数，并对外返回脱敏后的信息。
-- [media/internal/httpserver/stream_diagnostics.go](../media/internal/httpserver/stream_diagnostics.go) 已经从内部 RTSP 使用 ffprobe 或 ffmpeg 测量编码、分辨率、像素格式、帧率和 `bit_rate`。
-- [bff/internal/httpapi/stream_diagnostics.go](../bff/internal/httpapi/stream_diagnostics.go) 现有质量设置接口会写入摄像头配置并重连媒体/分析流，不能用它循环试档。
+- [XiaomiStreamDiagnostics.vue](../../../web/src/components/XiaomiStreamDiagnostics.vue) 已有当前参数刷新、`subtype` 选择，以及 `channel`、`subdid` 设置。现有清晰度保存会重连正式流。
+- [media/internal/go2rtc/diagnostics.go](../../../media/internal/go2rtc/diagnostics.go) 已读取 go2rtc 的源/输出轨道和流量计数，并对外返回脱敏后的信息。
+- [media/internal/httpserver/stream_diagnostics.go](../../../media/internal/httpserver/stream_diagnostics.go) 已经从内部 RTSP 使用 ffprobe 或 ffmpeg 测量编码、分辨率、像素格式、帧率和 `bit_rate`。
+- [bff/internal/httpapi/stream_diagnostics.go](../../../bff/internal/httpapi/stream_diagnostics.go) 现有质量设置接口会写入摄像头配置并重连媒体/分析流，不能用它循环试档。
 
 当前 `bit_rate` 是探测器从流元数据读到的声明值。RTSP 源经常没有这个值，或该值不代表实际传输速率；检测结果必须区分声明值与实测样本。
 

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/ding-butler/mi-butler/media/internal/storage"
 )
@@ -28,11 +30,11 @@ func storageError(w http.ResponseWriter, err error) {
 	storageJSON(w, status, map[string]string{"error": err.Error()})
 }
 
-func storageMethod(w http.ResponseWriter, r *http.Request, method string) bool {
-	if r.Method == method {
+func storageMethod(w http.ResponseWriter, r *http.Request, methods ...string) bool {
+	if slices.Contains(methods, r.Method) {
 		return true
 	}
-	w.Header().Set("Allow", method)
+	w.Header().Set("Allow", strings.Join(methods, ", "))
 	storageJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	return false
 }

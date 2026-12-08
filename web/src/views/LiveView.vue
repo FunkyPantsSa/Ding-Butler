@@ -295,13 +295,14 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, shallowReactive, watch, type ComponentPublicInstance } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 import { api, type AnalyzerRuntimeStatus, type AnalyzerSessionStatus, type DetectionEvent, type StreamPreset } from '../api/client'
 import CameraPicker from '../components/CameraPicker.vue'
 import XiaomiPresetManager from '../components/XiaomiPresetManager.vue'
 import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
+const route = useRoute()
 const active = computed(() => store.activeStream)
 const frameUrl = ref('')
 const imgLoaded = ref(false)
@@ -1444,6 +1445,7 @@ onMounted(async () => {
   metricsTimer = window.setInterval(updateVideoStats, 1000)
   await store.loadStreams()
   if (!mounted) return
+  if (typeof route.query.stream_id === 'string') selectStream(route.query.stream_id)
   await refreshToken()
   if (!mounted) return
   await loadTelemetry()
@@ -1451,6 +1453,9 @@ onMounted(async () => {
 })
 
 watch(() => store.activeStreamId, () => { void refreshToken() }, { flush: 'sync' })
+watch(() => route.query.stream_id, id => {
+  if (typeof id === 'string') selectStream(id)
+})
 watch(showDetectionBoxes, (visible) => {
   try { window.localStorage.setItem('ding-butler.live.show-detection-boxes', String(visible)) } catch { /* Storage may be disabled. */ }
   cancelDetectionRequest(!visible)

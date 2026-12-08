@@ -7,6 +7,7 @@ import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
 import { renderToString } from '@vue/server-renderer'
+import { requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -20,7 +21,7 @@ test('cleanup center shows database effects and keeps history deletion and media
       if (id === 'vue') return vue
       if (id.endsWith('DataRetentionPanel.vue')) return vue.defineComponent({ setup: () => () => vue.h('section', '统一数据清理') })
       if (id.endsWith('RecordingManagementPanel.vue')) return vue.defineComponent({ setup: () => () => vue.h('div', { id: 'recording-management' }, '后台录像任务') })
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const app = vue.createSSRApp(module.exports.default)
@@ -45,7 +46,7 @@ test('data navigation opens the cleanup center and preserves existing management
     require(id) {
       if (id === 'vue-router') return { createRouter: value => value, createWebHistory: () => ({}) }
       if (id.endsWith('.vue')) return {}
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const routes = module.exports.default
@@ -64,7 +65,7 @@ test('unified cleanup renders separate automatic policy and manual preview contr
     require(id) {
       if (id === 'vue') return vue
       if (id.endsWith('/api/client')) return { api: {} }
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const html = await renderToString(vue.createSSRApp(module.exports.default))

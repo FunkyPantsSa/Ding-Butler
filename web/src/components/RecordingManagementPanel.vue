@@ -82,6 +82,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type RecordingCleanupJob, type RecordingCleanupPreview, type RecordingStorageStatus } from '../api/client'
 import { useButlerStore } from '../stores/butler'
+import { formatRecordingBytes as formatBytes } from '../utils/format'
 
 const props = withDefaults(defineProps<{ streamId?: string; showPlaybackLink?: boolean; manualRefresh?: boolean }>(), { streamId: '', showPlaybackLink: true, manualRefresh: false })
 const emit = defineEmits<{ changed: [] }>()
@@ -144,14 +145,6 @@ function jobNeedsAttention(job: RecordingCleanupJob) { return job.failed_count >
 function streamName(id: string) { return id ? store.streams.find(stream => stream.id === id)?.name || id : '全部摄像头' }
 function jobSummary(job: RecordingCleanupJob) { return `已删除 ${formatCount(job.deleted_count)} 段录像及其数据库索引、${formatCount(job.deleted_refs)} 条临时回放引用，实际释放 ${formatBytes(job.freed_bytes)}；跳过 ${formatCount(job.skipped_count)} 段，失败 ${formatCount(job.failed_count)} 段，剩余 ${formatCount(job.remaining_count)} 段。` }
 function formatCount(value: number) { return Number.isFinite(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—' }
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  const units = ['KB', 'MB', 'GB', 'TB']
-  let value = bytes / 1024, unit = 0
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
-  return `${value.toFixed(1)} ${units[unit]}`
-}
 function validateRecordingJob(job: RecordingCleanupJob) {
   const counts = job && [job.total_count, job.processed_count, job.remaining_count, job.deleted_count, job.deleted_refs, job.skipped_count, job.failed_count, job.freed_bytes]
   if (!job || typeof job.id !== 'string' || !job.id || !jobStates.includes(job.state) || typeof job.stream_id !== 'string'

@@ -168,6 +168,68 @@ paths:
       responses:
         '200': { description: Stream detail }
         '404': { description: Not found }
+    put:
+      summary: 更新摄像头
+      description: 更新已提供的字段并启停对应流。空的名称、米家设备 ID、源地址和模式字段沿用原值。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                mi_device_id: { type: string }
+                internal_rtsp_url: { type: string }
+                mode: { type: string }
+                enabled: { type: boolean }
+                analysis_resolution: { type: string, enum: ['', original, '1080p', '720p', '480p', '360p'] }
+                analysis_fps: { type: integer, minimum: 0, maximum: 15 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+                  mi_device_id: { type: string }
+                  internal_rtsp_url: { type: string }
+                  mode: { type: string }
+                  enabled: { type: boolean }
+                  analysis_resolution: { type: string, enum: ['', original, '1080p', '720p', '480p', '360p'] }
+                  analysis_fps: { type: integer, minimum: 0, maximum: 15 }
+                  created_at: { type: integer, format: int64 }
+                  updated_at: { type: integer, format: int64 }
+        '400': { description: 请求或分析参数无效 }
+        '404': { description: 摄像头不存在 }
+        '500': { description: 服务内部错误 }
+    delete:
+      summary: 删除摄像头
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  deleted: { type: string }
+        '404': { description: 摄像头不存在 }
+        '500': { description: 服务内部错误 }
   /streams/{id}/ptz:
     post:
       summary: 云台控制
@@ -1281,8 +1343,9 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 实时视频流或 JPEG 单帧 }
+        '302': { description: 代理关闭时将已签名的旧直播地址跳转至媒体服务 }
         '403': { description: 直播 Token 无效或已过期 }
-        '404': { description: 代理已关闭、格式无效或实时帧不可用 }
+        '404': { description: 格式无效、请求缺少直播 Token 或实时帧不可用 }
   /reports/daily:
     get:
       summary: 获取或生成日报
@@ -1302,6 +1365,17 @@ paths:
                   total_events: { type: integer }
                   by_type: { type: object, additionalProperties: { type: integer } }
                   hourly_active: { type: array, items: { type: integer } }
+                  hourly_alerts: { type: array, description: 按服务器时区汇总每小时业务告警数, items: { type: integer } }
+                  detection_count: { type: integer, description: 当日保存的原始检测记录数 }
+                  event_breakdown:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        event_type: { type: string }
+                        rule_name: { type: string }
+                        severity: { type: string }
+                        count: { type: integer }
                   heatmap: { type: array, items: { type: array, items: { type: integer } } }
                   routine_insights: { type: array, items: { type: string } }
                   recent_events:
@@ -2018,6 +2092,611 @@ paths:
         '200': { description: Saved }
         '400': { description: Invalid or duplicate key/name }
         '409': { description: Zone type is still used }
+  /streams/export:
+    get:
+      summary: 导出摄像头和预置位
+      description: 响应可能包含摄像头源凭据，按私有配置保管。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [streams, exported_at]
+                properties:
+                  streams: { type: array, items: { $ref: '#/components/schemas/CameraTransferItem' } }
+                  exported_at: { type: integer, format: int64 }
+        '500': { description: 服务内部错误 }
+  /streams/import:
+    post:
+      summary: 导入摄像头和预置位
+      description: 按 ID 写入摄像头，响应报告已导入数量。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [streams]
+              properties:
+                streams: { type: array, items: { $ref: '#/components/schemas/CameraTransferItem' } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  imported: { type: integer }
+        '400': { description: 请求、流 ID 或分析参数无效 }
+  /streams/{id}/reconnect:
+    post:
+      summary: 重连摄像头
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  stream_id: { type: string }
+        '404': { description: 摄像头不存在 }
+        '500': { description: 服务内部错误 }
+        '502': { description: 媒体接入失败 }
+  /streams/{id}/presets:
+    get:
+      summary: 读取通用预置位
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [presets]
+                properties:
+                  presets: { type: array, items: { $ref: '#/components/schemas/CameraPreset' }, nullable: true }
+        '500': { description: 服务内部错误 }
+    put:
+      summary: 保存通用预置位
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preset_id, name]
+              properties:
+                preset_id: { type: integer, minimum: 1 }
+                name: { type: string }
+                capture_onvif: { type: boolean }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, presets]
+                properties:
+                  ok: { type: boolean }
+                  presets: { type: array, items: { $ref: '#/components/schemas/CameraPreset' }, nullable: true }
+        '400': { description: 预置位 ID 或名称无效 }
+        '500': { description: 服务内部错误 }
+  /streams/{id}/presets/{preset_id}:
+    delete:
+      summary: 删除通用预置位记录
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: preset_id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, presets]
+                properties:
+                  ok: { type: boolean }
+                  presets: { type: array, items: { $ref: '#/components/schemas/CameraPreset' }, nullable: true }
+        '400': { description: 预置位 ID 无效 }
+  /streams/{id}/presets/{preset_id}/goto:
+    post:
+      summary: 转到通用预置位
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: preset_id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+                  preset_id: { type: integer }
+                  calibration_stale: { type: boolean }
+        '400': { description: 预置位 ID 无效 }
+        '502': { description: 云台控制失败 }
+  /cameras/discover:
+    get:
+      summary: 发现局域网中的设备
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cameras]
+                properties:
+                  cameras:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        ip: { type: string }
+                        mac: { type: string }
+                        device_id: { type: string }
+                        vendor: { type: string }
+                        source: { type: string }
+                    nullable: true
+        '502': { description: media 不可达 }
+  /mi/creds:
+    get:
+      summary: 查询米家凭据状态
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [configured, user_id]
+                properties:
+                  configured: { type: boolean }
+                  user_id: { type: string }
+        '500': { description: 凭据读取失败 }
+        '502': { description: media 不可达 }
+    post:
+      summary: 导入米家凭据
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userId: { type: string }
+                serviceToken: { type: string, writeOnly: true }
+                ssecurity: { type: string, writeOnly: true }
+                passToken: { type: string, writeOnly: true }
+                updated_at: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        '400': { description: 请求无效 }
+        '500': { description: 凭据保存失败 }
+        '502': { description: media 不可达 }
+    delete:
+      summary: 移除米家登录态
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        '500': { description: 凭据清除失败 }
+        '502': { description: media 不可达 }
+  /mi/devices:
+    get:
+      summary: 列出米家设备
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        did: { type: string }
+                        name: { type: string }
+                        model: { type: string }
+                        localip: { type: string }
+                        isOnline: { type: boolean }
+                    nullable: true
+        '400': { description: 米家账号或设备列表不可用 }
+        '502': { description: media 不可达 }
+  /mi/login/start:
+    post:
+      summary: 开始米家账号登录
+      description: 设备确认、验证码要求和业务失败由响应的 status 表示。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, writeOnly: true }
+                force: { type: boolean }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/XiaomiLoginState' }
+        '400': { description: 请求无效 }
+        '500': { description: 登录服务或凭据保存失败 }
+        '502': { description: media 不可达 }
+  /mi/login/send-code:
+    post:
+      summary: 发送米家二次验证短信
+      description: 设备确认、验证码要求和业务失败由响应的 status 表示。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/XiaomiLoginState' }
+        '500': { description: 登录服务或凭据保存失败 }
+        '502': { description: media 不可达 }
+  /mi/login/verify:
+    post:
+      summary: 提交米家二次验证码
+      description: 设备确认、验证码要求和业务失败由响应的 status 表示。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, writeOnly: true }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/XiaomiLoginState' }
+        '400': { description: 请求无效 }
+        '500': { description: 登录服务或凭据保存失败 }
+        '502': { description: media 不可达 }
+  /outbox:
+    get:
+      summary: 读取最近的通知投递记录
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/NotificationOutboxItem' }
+                    maxItems: 50
+        '500': { description: 服务内部错误 }
+  /outbox/{id}/retry:
+    post:
+      summary: 重新排队投递通知
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  id: { type: string }
+        '404': { description: 记录不存在 }
+        '500': { description: 服务内部错误 }
+  /settings/test-notify:
+    post:
+      summary: 创建测试告警并排队发送通知
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        '500': { description: 服务内部错误 }
+  /analyzer/status:
+    get:
+      summary: 读取分析服务和分路会话状态
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                properties:
+                  sessions: { type: object, additionalProperties: { type: object } }
+        '502': { description: 分析服务不可用或返回无效状态 }
+  /recordings/cleanup/jobs:
+    get:
+      summary: 列出最近的录像清理任务
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/RecordingCleanupJob' }, maxItems: 20 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+    post:
+      summary: 启动录像清理后台任务
+      description: 复用同一个预览令牌会返回原任务。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preview_token, confirm]
+              properties:
+                preview_token: { type: string }
+                confirm: { type: boolean, enum: [true] }
+      responses:
+        '202':
+          description: 任务已受理
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingCleanupJob' }
+        '400': { description: 预览令牌或确认无效 }
+        '409': { description: 预览过期或已有活动任务 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /recordings/cleanup/jobs/{job_id}:
+    get:
+      summary: 读取录像清理任务状态
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingCleanupJob' }
+        '400': { description: 任务标识或确认参数无效 }
+        '404': { description: 任务不存在 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /recordings/cleanup/jobs/{job_id}/cancel:
+    post:
+      summary: 停止录像清理任务
+      description: 接受空请求或空 JSON 对象。当前对象处理完成后停止，可能返回已完成的终态。
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordingCleanupJob' }
+        '400': { description: 任务标识或确认参数无效 }
+        '404': { description: 任务不存在 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /storage/retention/preview:
+    post:
+      summary: 预览统一数据清理
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [retain_hours]
+              properties:
+                retain_hours: { type: integer, minimum: 1, maximum: 87600 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionJob' }
+        '400': { description: 保留时长或确认无效 }
+        '404': { description: 预览或任务不存在 }
+        '409': { description: 预览失效、存储配置变化或已有活动任务 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /storage/retention/policy:
+    get:
+      summary: 读取自动清理策略
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionPolicy' }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+    post:
+      summary: 保存自动清理策略
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled, retain_hours]
+              properties:
+                enabled: { type: boolean }
+                retain_hours: { type: integer, minimum: 1, maximum: 87600 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionPolicy' }
+        '400': { description: 启用状态或保留时长无效 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /storage/retention/jobs:
+    get:
+      summary: 读取活动或最近的统一清理任务
+      description: 无执行记录时响应为 JSON null。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RetentionJob'
+                  - type: object
+                    nullable: true
+                    enum: [null]
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+    post:
+      summary: 提交统一清理预览
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preview_id, confirm]
+              properties:
+                preview_id: { type: string, format: uuid }
+                confirm: { type: boolean, enum: [true] }
+      responses:
+        '202':
+          description: 任务已受理
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionJob' }
+        '400': { description: 保留时长或确认无效 }
+        '404': { description: 预览或任务不存在 }
+        '409': { description: 预览失效、存储配置变化或已有活动任务 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /storage/retention/jobs/{job_id}:
+    get:
+      summary: 读取统一清理任务
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionJob' }
+        '404': { description: 任务不存在或已过期 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
+  /storage/retention/jobs/{job_id}/resume:
+    post:
+      summary: 按原截止时间继续统一清理
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm: { type: boolean, enum: [true] }
+      responses:
+        '202':
+          description: 任务已受理
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionJob' }
+        '400': { description: 保留时长或确认无效 }
+        '404': { description: 预览或任务不存在 }
+        '409': { description: 预览失效、存储配置变化或已有活动任务 }
+        '502': { description: media 不可达或响应无效 }
+        '503': { description: 媒体服务或存储不可用 }
 components:
   responses:
     PatrolRun:
@@ -2031,6 +2710,107 @@ components:
       in: cookie
       name: mb_session
   schemas:
+    RetentionJob:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        state: { type: string, enum: [preview, running, completed, completed_with_errors, failed, interrupted] }
+        trigger: { type: string, enum: [manual, scheduled] }
+        retain_hours: { type: integer, minimum: 1, maximum: 87600 }
+        before_ms: { type: integer, format: int64 }
+        expires_at: { type: integer, format: int64 }
+        created_at: { type: integer, format: int64 }
+        remaining: { type: integer, format: int64 }
+        skipped: { type: integer, format: int64 }
+        failed: { type: integer, format: int64 }
+        database: { $ref: '#/components/schemas/RetentionTotals' }
+        local: { $ref: '#/components/schemas/RetentionTotals' }
+        rustfs: { $ref: '#/components/schemas/RetentionTotals' }
+        rustfs_active: { type: boolean }
+        issues:
+          type: array
+          items:
+            type: object
+            properties: { area: { type: string }, key: { type: string }, reason: { type: string } }
+          nullable: true
+    RetentionTotals:
+      type: object
+      properties:
+        candidates: { type: integer, format: int64 }
+        bytes: { type: integer, format: int64 }
+        protected: { type: integer, format: int64 }
+        deleted: { type: integer, format: int64 }
+        freed_bytes: { type: integer, format: int64 }
+    RetentionPolicy:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        retain_hours: { type: integer, minimum: 1, maximum: 87600 }
+        next_run_at: { type: integer, format: int64 }
+        last_issue: { type: string }
+    RecordingCleanupJob:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        state:
+          type: string
+          enum: [queued, running, cancelling, completed, completed_with_errors, cancelled, interrupted, failed]
+        stream_id: { type: string }
+        retain_hours: { type: integer, minimum: 1, maximum: 87600 }
+        before_ms: { type: integer, format: int64 }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+        finished_at: { type: integer, format: int64 }
+        total_count: { type: integer, format: int64 }
+        processed_count: { type: integer, format: int64 }
+        remaining_count: { type: integer, format: int64 }
+        deleted_count: { type: integer, format: int64 }
+        deleted_refs: { type: integer, format: int64 }
+        skipped_count: { type: integer, format: int64 }
+        failed_count: { type: integer, format: int64 }
+        freed_bytes: { type: integer, format: int64 }
+        error: { type: string }
+    NotificationOutboxItem:
+      type: object
+      properties:
+        id: { type: string }
+        business_event_id: { type: string }
+        channel: { type: string }
+        status: { type: string }
+        payload_json: { type: string }
+        attempts: { type: integer }
+        next_attempt_at: { type: integer, format: int64 }
+        last_error: { type: string }
+        created_at: { type: integer, format: int64 }
+    XiaomiLoginState:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, need_2fa, need_browser_confirm, error] }
+        message: { type: string }
+        masked_target: { type: string }
+        notification_url: { type: string }
+        user_id: { type: string }
+    CameraTransferItem:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        mi_device_id: { type: string }
+        internal_rtsp_url: { type: string }
+        mode: { type: string }
+        enabled: { type: boolean }
+        analysis_resolution: { type: string, enum: ['', original, '1080p', '720p', '480p', '360p'] }
+        analysis_fps: { type: integer, minimum: 0, maximum: 15 }
+        presets: { type: array, items: { $ref: '#/components/schemas/CameraPreset' } }
+    CameraPreset:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        stream_id: { type: string }
+        preset_id: { type: integer }
+        name: { type: string }
+        created_at: { type: integer, format: int64 }
     NullablePatrolPlan:
       oneOf:
         - $ref: '#/components/schemas/PatrolPlan'
@@ -2046,6 +2826,7 @@ components:
         enabled: { type: boolean }
         interval_seconds: { type: integer, minimum: 60, maximum: 604800 }
         settle_seconds: { type: integer, minimum: 1, maximum: 15 }
+        comparison_mode: { type: string, enum: [latest, fixed], default: latest, description: 上一次有效照片或固定标准图 }
         next_at: { type: integer, format: int64, readOnly: true }
         source_binding: { type: string, readOnly: true }
         provider_binding: { type: string, readOnly: true }

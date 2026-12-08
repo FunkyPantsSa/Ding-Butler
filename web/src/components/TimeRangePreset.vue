@@ -13,15 +13,13 @@
 </template>
 
 <script setup lang="ts">
+import { toLocalInput } from '../utils/format'
+
 withDefaults(defineProps<{ label: string; disabled?: boolean }>(), { disabled: false })
 const emit = defineEmits<{
   'select-range': [range: { from: string; to: string }]
 }>()
 
-function toLocalInput(date: Date) {
-  const p = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}T${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`
-}
 
 function applyRange(event: Event) {
   const select = event.currentTarget as HTMLSelectElement

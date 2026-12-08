@@ -1,6 +1,6 @@
 # 米家摄像头拉流参数检测实现方案
 
-本文档把 [设计说明](./xiaomi-stream-probe-design.md) 拆解为代码改动、接口契约、任务状态和验证步骤。异步任务、临时源、BFF 代理和前端入口均已实现；真实米家型号/固件的连接并发能力仍需按文末步骤验收。
+本文档把 [设计说明](xiaomi-stream-probe-design.md) 拆解为代码改动、接口契约、任务状态和验证步骤。异步任务、临时源、BFF 代理和前端入口均已实现；真实米家型号/固件的连接并发能力仍需按文末步骤验收。
 
 ## 已落地的入口与运行行为
 
@@ -169,7 +169,7 @@ BFF 代理读取与创建响应时限定大小、拒绝重定向、校验 JSON�
 
 ## 前端实现
 
-在 [XiaomiStreamDiagnostics.vue](../web/src/components/XiaomiStreamDiagnostics.vue) 增加检测按钮和任务结果区域；在 [web/src/api/streamDiagnostics.ts](../web/src/api/streamDiagnostics.ts) 添加 `startProbe`、`getProbe`、`cancelProbe` 类型化方法。
+在 [XiaomiStreamDiagnostics.vue](../../../web/src/components/XiaomiStreamDiagnostics.vue) 增加检测按钮和任务结果区域；在 [web/src/api/streamDiagnostics.ts](../../../web/src/api/streamDiagnostics.ts) 添加 `startProbe`、`getProbe`、`cancelProbe` 类型化方法。
 
 - 启动后每 1–2 秒轮询当前 `probe_id`，以服务器状态为准；使用组件卸载/切换摄像头序号避免旧响应覆盖新状态。
 - 轮询错误时保留最后一次已读结果，并给“重试查询”入口；任务 404 提示重新发起。

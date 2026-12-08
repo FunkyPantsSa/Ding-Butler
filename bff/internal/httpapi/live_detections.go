@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/ding-butler/mi-butler/bff/internal/store"
@@ -49,17 +48,11 @@ func (h *Handler) handleLiveDetections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	base := strings.TrimRight(h.cfg.AnalyzerHTTP, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8092"
-	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") {
+	target := h.internalAnalyzerURL("/live-detections/" + id)
+	if target == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid analyzer HTTP configuration"})
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + "/live-detections/" + id
-	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	limit := int64(1 << 20)
 	includeImage := r.URL.Query().Get("image") == "1"
 	if includeImage {

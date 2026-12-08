@@ -453,13 +453,7 @@ func (s *Server) handleMiLoginStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if st.Status == "ok" {
-		if c, err := s.mi.LoadCreds(); err == nil {
-			_ = s.rtc.SetXiaomiAuth(c.UserID, c.PassToken)
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(st)
+	s.writeMiLoginResult(w, st)
 }
 
 func (s *Server) handleMiSendCode(w http.ResponseWriter, r *http.Request) {
@@ -493,6 +487,10 @@ func (s *Server) handleMiVerifyCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.writeMiLoginResult(w, st)
+}
+
+func (s *Server) writeMiLoginResult(w http.ResponseWriter, st miaccount.LoginState) {
 	if st.Status == "ok" {
 		if c, err := s.mi.LoadCreds(); err == nil {
 			_ = s.rtc.SetXiaomiAuth(c.UserID, c.PassToken)

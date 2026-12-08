@@ -148,7 +148,7 @@ function mount(overrides = {}, runtime = {}) {
       if (id === '../components/CameraPicker.vue') return load('components/CameraPicker.vue')
       if (id === '../components/XiaomiPresetManager.vue') return load('components/XiaomiPresetManager.vue')
       if (id === '../api/xiaomiPresets') return { xiaomiPresetsAPI: runtime.xiaomiPresetsAPI }
-      if (id === 'vue-router') return { RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
+      if (id === 'vue-router') return { useRoute: () => ({ query: runtime.query || {} }), RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
       return require(id)
     } })
     return module.exports

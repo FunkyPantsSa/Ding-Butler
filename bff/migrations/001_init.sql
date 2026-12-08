@@ -267,6 +267,15 @@ CREATE TABLE IF NOT EXISTS patrol_captures (
   ref_id TEXT PRIMARY KEY REFERENCES media_refs(ref_id) ON DELETE CASCADE,
   metadata TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS patrol_alternate_views (
+  stream_id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  view_ref TEXT NOT NULL,
+  captured_at INTEGER NOT NULL,
+  PRIMARY KEY(stream_id, version),
+  FOREIGN KEY(stream_id, version) REFERENCES patrol_references(stream_id, version) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_patrol_alternate_view_ref ON patrol_alternate_views(view_ref);
 CREATE INDEX IF NOT EXISTS idx_patrol_points_image ON patrol_points(image_ref);
 CREATE INDEX IF NOT EXISTS idx_patrol_points_previous ON patrol_points(previous_ref);
 CREATE INDEX IF NOT EXISTS idx_patrol_reference_view ON patrol_references(view_ref);

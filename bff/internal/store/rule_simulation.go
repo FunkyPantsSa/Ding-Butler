@@ -19,18 +19,9 @@ func (s *Store) ListRuleSimulationDetections(ctx context.Context, streamIDs []st
 		args = append(args, id)
 	}
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, `SELECT event_id, session_id, stream_id, type, confidence, COALESCE(bbox_json,''), COALESCE(track_id,''), pts, wall_time_ms, calibration_version, COALESCE(model_version,''), COALESCE(payload_json,'{}'), created_at FROM detection_events WHERE wall_time_ms >= ? AND wall_time_ms <= ? AND stream_id IN (`+strings.Join(marks, ",")+`) ORDER BY wall_time_ms ASC, event_id ASC LIMIT ?`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+detectionEventColumns+` FROM detection_events WHERE wall_time_ms >= ? AND wall_time_ms <= ? AND stream_id IN (`+strings.Join(marks, ",")+`) ORDER BY wall_time_ms ASC, event_id ASC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []DetectionEventRow{}
-	for rows.Next() {
-		var d DetectionEventRow
-		if err := rows.Scan(&d.EventID, &d.SessionID, &d.StreamID, &d.Type, &d.Confidence, &d.BBoxJSON, &d.TrackID, &d.PTS, &d.WallTimeMS, &d.CalibrationVersion, &d.ModelVersion, &d.PayloadJSON, &d.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
+	return collectDetectionEvents(rows, []DetectionEventRow{})
 }

@@ -62,6 +62,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type RetentionJob, type RetentionPolicy } from '../api/client'
+import { formatBytes as bytes } from '../utils/format'
 
 const hours = ref<number | string>(3)
 const policy = ref<RetentionPolicy | null>(null)
@@ -86,11 +87,6 @@ const scheduleIssueLabels: Record<string, string> = { busy: '上一轮已有清�
 const areaLabels: Record<string, string> = { local: '本地', rustfs: 'RustFS', recording: '录像' }
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', timeZone: 'Asia/Shanghai', hour12: false })
 const formatTime = (ms: number) => `${dateFormat.format(ms)}（北京时间）`
-function bytes(value: number) {
-  if (value < 1024) return `${value} B`
-  const power = Math.min(4, Math.floor(Math.log(value) / Math.log(1024)))
-  return `${(value / 1024 ** power).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][power]}`
-}
 
 let poll: ReturnType<typeof setTimeout> | undefined
 let reading: AbortController | undefined

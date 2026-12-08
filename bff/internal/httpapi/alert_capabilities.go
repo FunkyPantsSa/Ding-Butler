@@ -7,8 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
@@ -52,15 +50,7 @@ func (h *Handler) capabilityCatalog(ctx context.Context, selected string) ([]ale
 	var status struct {
 		Sessions map[string]analyzerCapabilitySession `json:"sessions"`
 	}
-	base := strings.TrimRight(h.cfg.AnalyzerHTTP, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8092"
-	}
-	if target, parseErr := url.Parse(base); parseErr == nil && target.Host != "" && target.User == nil && (target.Scheme == "http" || target.Scheme == "https") {
-		target.Path = strings.TrimRight(target.Path, "/") + "/healthz"
-		target.RawPath = ""
-		target.RawQuery = ""
-		target.Fragment = ""
+	if target := h.internalAnalyzerURL("/healthz"); target != nil {
 		requestCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		req, _ := http.NewRequestWithContext(requestCtx, http.MethodGet, target.String(), nil)
 		if resp, requestErr := doServiceRequest(analyzerStatusHTTPClient, req, "analyzer"); requestErr == nil {

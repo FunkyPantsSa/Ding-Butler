@@ -755,25 +755,28 @@ func (h *Handler) handleTestNotify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) proxyMediaJSON(w http.ResponseWriter, r *http.Request, method, path string) {
-	base := h.cfg.MediaInternalBase
-	if base == "" {
-		base = "http://127.0.0.1:8091"
+	target := h.internalMediaURL(path, "")
+	if target == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid media HTTP configuration"})
+		return
 	}
-	target := strings.TrimRight(base, "/") + path
-	req, err := http.NewRequestWithContext(r.Context(), method, target, r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), method, target.String(), r.Body)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not prepare media request"})
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaServiceTokenValue())
-	client := &http.Client{Timeout: 12 * time.Second}
-	resp, err := doServiceRequest(client, req, "media")
+	resp, err := doServiceRequest(serviceHTTPClient(12*time.Second), req, "media")
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "media service unavailable"})
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "unexpected redirect from media service"})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)

@@ -7,8 +7,10 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
+import { requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
+const { toLocalInput } = requireViewModule('../utils/format')
 const root = fileURLToPath(new URL('../', import.meta.url))
 const deferred = () => {
   let resolve
@@ -51,7 +53,7 @@ function loadSource(file, overrides = {}, globals = {}) {
         onUnmounted(fn) { hooks.unmounted.push(fn) },
       }
       if (id.endsWith('.vue')) return {}
-      return require(id)
+      return requireViewModule(id)
     },
     ...timerApi, window: { ...timerApi, localStorage: globals.localStorage }, console, URL, AbortController,
     ...globals,
@@ -1114,8 +1116,8 @@ test('playback export remains locked across camera changes and discards its stal
     exportRecordings: body => { requests.push(plain(body)); return pending.promise },
   }, { activeStreamId: 'A' })
   const end = Date.now() - 60_000
-  state.exportFromTime.value = state.toLocalInput(new Date(end - 60_000))
-  state.exportToTime.value = state.toLocalInput(new Date(end))
+  state.exportFromTime.value = toLocalInput(new Date(end - 60_000))
+  state.exportToTime.value = toLocalInput(new Date(end))
   await vue.nextTick()
 
   const request = state.exportCurrentRange()
@@ -1125,8 +1127,8 @@ test('playback export remains locked across camera changes and discards its stal
   state.streamId.value = 'A'
   assert.equal(state.exporting.value, true, 'changing cameras invalidates results but must not unlock an in-flight POST')
   const exportRange = [state.exportFromTime.value, state.exportToTime.value]
-  state.fromTime.value = state.toLocalInput(new Date(end - 180_000))
-  state.toTime.value = state.toLocalInput(new Date(end - 120_000))
+  state.fromTime.value = toLocalInput(new Date(end - 180_000))
+  state.toTime.value = toLocalInput(new Date(end - 120_000))
   state.activeSeg.value = { stream_id: 'A', codec: 'h264', start_wall_ms: end - 20_000, end_wall_ms: end - 10_000 }
   state.toggleExport()
   state.toggleExportPicking()
@@ -1155,8 +1157,8 @@ test('playback exports an independent interval, preserves it across playback fil
         : pending.promise
     },
   }, { activeStreamId: 'A' })
-  const start = state.toLocalInput(new Date(Date.now() - 60_000))
-  const end = state.toLocalInput(new Date(Date.now() - 10_000))
+  const start = toLocalInput(new Date(Date.now() - 60_000))
+  const end = toLocalInput(new Date(Date.now() - 10_000))
   state.exportFromTime.value = start
   state.exportToTime.value = end
   await vue.nextTick()
@@ -1164,8 +1166,8 @@ test('playback exports an independent interval, preserves it across playback fil
   assert.equal(playbackRequests, 0, 'editing export times must not reload the player')
   await state.exportCurrentRange()
   assert.equal(state.recordingExport.value.filename, 'joined.mp4')
-  state.fromTime.value = state.toLocalInput(new Date(Date.now() - 3_600_000))
-  state.toTime.value = state.toLocalInput(new Date(Date.now() - 120_000))
+  state.fromTime.value = toLocalInput(new Date(Date.now() - 3_600_000))
+  state.toTime.value = toLocalInput(new Date(Date.now() - 120_000))
   await vue.nextTick()
   assert.equal(state.exportFromTime.value, start)
   assert.equal(state.exportToTime.value, end)
@@ -1178,7 +1180,7 @@ test('playback exports an independent interval, preserves it across playback fil
     start_wall_ms: new Date(start).getTime(),
     end_wall_ms: new Date(end).getTime(),
   })
-  state.exportToTime.value = state.toLocalInput(new Date(Date.now() - 5_000))
+  state.exportToTime.value = toLocalInput(new Date(Date.now() - 5_000))
   state.exportToTime.value = end
   await vue.nextTick()
   pending.resolve({ export_id: 'e1', stream_id: 'A', filename: 'joined.mp4', size_bytes: 10, download_url: 'https://rustfs.invalid/export', expires_at: Date.now() + 60_000 })
@@ -1215,9 +1217,9 @@ test('exports reject invalid independent dates locally and discard a reply after
   for (const [from, to, message] of [
     ['', '', /时间/],
     ['invalid', 'invalid', /时间/],
-    [state.toLocalInput(new Date(end)), state.toLocalInput(new Date(start)), /晚于|先于|顺序/],
-    [state.toLocalInput(new Date(start)), state.toLocalInput(new Date(end + 3_600_000)), /当前|未来/],
-    [state.toLocalInput(new Date(end - 25 * 3_600_000)), state.toLocalInput(new Date(end)), /24/],
+    [toLocalInput(new Date(end)), toLocalInput(new Date(start)), /晚于|先于|顺序/],
+    [toLocalInput(new Date(start)), toLocalInput(new Date(end + 3_600_000)), /当前|未来/],
+    [toLocalInput(new Date(end - 25 * 3_600_000)), toLocalInput(new Date(end)), /24/],
   ]) {
     state.exportFromTime.value = from
     state.exportToTime.value = to
@@ -1226,8 +1228,8 @@ test('exports reject invalid independent dates locally and discard a reply after
     await state.exportCurrentRange()
   }
   assert.equal(calls, 0)
-  state.exportFromTime.value = state.toLocalInput(new Date(start))
-  state.exportToTime.value = state.toLocalInput(new Date(end))
+  state.exportFromTime.value = toLocalInput(new Date(start))
+  state.exportToTime.value = toLocalInput(new Date(end))
   await vue.nextTick()
   const request = state.exportCurrentRange()
   state.streamId.value = 'B'
@@ -1251,7 +1253,7 @@ test('playback uses the same second-precision time window for events and recordi
   await state.load()
   assert.equal(eventParams.from, String(new Date(state.fromTime.value).getTime()))
   assert.equal(eventParams.to, String(new Date(state.toTime.value).getTime()))
-  assert.equal(state.toLocalInput(new Date(2026, 11, 4, 10, 5, 47)), '2026-12-04T10:05:47')
+  assert.equal(toLocalInput(new Date(2026, 11, 4, 10, 5, 47)), '2026-12-04T10:05:47')
   state.fromTime.value = '2026-12-04T10:06:00'
   await state.load()
   assert.equal(segmentCalls, 1)

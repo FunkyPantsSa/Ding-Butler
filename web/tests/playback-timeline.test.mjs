@@ -6,8 +6,10 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
+import { requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
+const { toLocalInput } = requireViewModule('../utils/format')
 const base = Date.UTC(2026, 11, 5, 0, 0, 0)
 const event = (id, seconds, extra = {}) => ({ id, stream_id: 'cam1', event_type: 'smoke', severity: 'warning', occurred_at: base + seconds * 1000, ...extra })
 const segment = (start, end) => ({ segment_id: `seg-${start}`, stream_id: 'cam1', start_wall_ms: base + start * 1000, end_wall_ms: base + end * 1000, codec: 'h264', media_url: '/recording.mp4' })
@@ -22,7 +24,7 @@ function mount(overrides = {}) {
     ResizeObserver: class { observe() {} disconnect() {} },
     require(id) {
       if (id === 'vue') return { ...vue, onMounted(fn) { mounted.push(fn) }, onBeforeUnmount(fn) { unmounted.push(fn) }, onUnmounted(fn) { unmounted.push(fn) } }
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const props = vue.reactive({ events: [], segments: [segment(0, 24 * 3600)], playheadMs: base, ...overrides })
@@ -57,7 +59,7 @@ function mountPlayback() {
       if (id === '../api/client') return { api: {} }
       if (id === '../stores/butler') return { useButlerStore: () => store }
       if (id.endsWith('.vue')) return {}
-      return require(id)
+      return requireViewModule(id)
     },
   })
   return { state: module.exports.default.setup({}, { expose() {}, emit() {} }), dispose: () => unmounted.forEach(fn => fn()) }
@@ -474,8 +476,8 @@ test('one visible alert row groups nearby events and opens a chooser without see
 
 test('independent saved clips expose their real timeline coverage and support seeking within it', () => {
   const page = mountPlayback()
-  page.state.fromTime.value = page.state.toLocalInput(new Date(base + 25_000))
-  page.state.toTime.value = page.state.toLocalInput(new Date(base + 40_000))
+  page.state.fromTime.value = toLocalInput(new Date(base + 25_000))
+  page.state.toTime.value = toLocalInput(new Date(base + 40_000))
   page.state.playEventClip(event('clip', 30, { clip_url: '/saved.mp4', clip_start_wall_ms: base + 20_000, clip_end_wall_ms: base + 50_000 }))
   assert.equal(page.state.chrono.value.length, 0, 'saved clips do not become original recording segments')
   assert.equal(page.state.timelineSegments.value.length, 1)

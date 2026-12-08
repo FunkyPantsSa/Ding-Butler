@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 )
 
@@ -14,17 +12,11 @@ import (
 // telemetry through the authenticated BFF. The browser never talks to the
 // analyzer's internal health endpoint directly.
 func (h *Handler) handleAnalyzerStatus(w http.ResponseWriter, r *http.Request) {
-	base := strings.TrimRight(h.cfg.AnalyzerHTTP, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8092"
-	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") || target.User != nil {
+	target := h.internalAnalyzerURL("/healthz")
+	if target == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid analyzer HTTP configuration"})
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + "/healthz"
-	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -54,9 +46,4 @@ func (h *Handler) handleAnalyzerStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
-var analyzerStatusHTTPClient = &http.Client{
-	Timeout: 4 * time.Second,
-	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
+var analyzerStatusHTTPClient = serviceHTTPClient(4 * time.Second)

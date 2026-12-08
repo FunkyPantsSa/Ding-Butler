@@ -242,4 +242,11 @@ func TestLiveProxyUsesSessionAndStreamsBeforeUpstreamCloses(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("browser disconnection did not cancel upstream stream")
 	}
+	if w := securityRequest(router, http.MethodPut, "/api/settings/media-access", `{"proxy_enabled":false}`, cookie); w.Code != http.StatusOK {
+		t.Fatalf("disable live proxy: %d", w.Code)
+	}
+	if w := securityRequest(router, http.MethodGet, urls["frame"], "", cookie); w.Code != http.StatusFound ||
+		!strings.HasPrefix(w.Header().Get("Location"), publicMedia+"/live/frame?") || w.Header().Get("X-Media-Delivery") != "direct" {
+		t.Fatalf("old live address should redirect after disabling proxy: %d %v", w.Code, w.Header())
+	}
 }

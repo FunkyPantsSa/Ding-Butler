@@ -4,6 +4,7 @@
       <h1 id="patrol-title" class="page-title">智能巡视</h1>
       <div v-if="cameras.length" class="page-actions">
         <CameraPicker :cameras="cameras" :selected-id="streamId" label="选择巡视摄像头" @select="select" />
+        <RouterLink v-if="streamId" :to="{ name: 'live', query: { stream_id: streamId } }" class="btn">查看实时监控</RouterLink>
         <button class="btn btn-primary" type="button" :disabled="busy || loading || !saved || dirty" @click="start">立即巡视</button>
       </div>
     </header>
@@ -16,7 +17,7 @@
           <p v-if="loading" class="muted" role="status">正在读取巡视配置…</p>
           <p v-else-if="saved" class="muted">
             {{ saved.points.length }} 个巡视点位 · 看护位 {{ saved.home.name }} ·
-            {{ saved.enabled ? `下次 ${clock(saved.next_at)}` : '定时关闭' }}
+            {{ saved.enabled ? `下次 ${clock(saved.next_at)}` : '定时关闭' }} · {{ comparisonLabel(saved.comparison_mode) }}
             <span v-if="dirty && !planOpen"> · 有未保存的修改</span>
           </p>
           <p v-else class="muted">尚未设置巡视点位和看护位。</p>
@@ -44,8 +45,15 @@
               </label>
               <label><span>执行间隔（秒）</span><input v-model.number="draft.interval_seconds" class="input" type="number" min="60" max="604800" required /></label>
               <label><span>停稳等待（秒）</span><input v-model.number="draft.settle_seconds" class="input" type="number" min="1" max="15" required /></label>
+              <label><span>对比依据</span>
+                <select v-model="draft.comparison_mode" class="select">
+                  <option value="latest">上一次有效照片</option>
+                  <option value="fixed">固定标准图</option>
+                </select>
+              </label>
               <label class="enabled-check"><input v-model="draft.enabled" type="checkbox" /> 定时巡视</label>
             </div>
+            <p class="muted">{{ draft.comparison_mode === 'fixed' ? '始终使用该点位首次确认的标准图。重新确认取景可更换标准图。' : '使用该点位最近一次视角已核验的有效照片。失败的轮次会跳过。' }}</p>
             <details v-if="draft.home.view_ref" class="watch-preview">
               <summary>已确认的看护位照片</summary>
               <PatrolPhoto :reference="draft.home.view_ref" description="已确认的看护位" />
@@ -185,29 +193,21 @@
                     <span v-if="selectedPoint.vision_state === 'changed'"> · 变化面积 {{ formatArea(selectedPoint.comparison.area_ratio) }}</span>
                   </p>
                 </div>
-                <button v-if="selectedPoint.vision_state === 'awaiting_confirmation' && run.phase === 'done' && selectedPoint.image_ref && !selectedPoint.image_expired && run.reason !== 'manual_takeover'"
+                <button v-if="needsViewConfirmation(selectedPoint) && run.phase === 'done' && selectedPoint.image_ref && !selectedPoint.image_expired && run.reason !== 'manual_takeover'"
                   class="btn btn-primary" type="button" :disabled="busy || !currentReference(selectedPoint)" @click="confirmView(selectedPoint)">
-                  {{ selectedPoint.ordinal === -1 ? '确认是看护位' : '确认视角并建立参考' }}
+                  {{ selectedPoint.vision_state === 'unclear' ? '确认并保存备用视角' : selectedPoint.ordinal === -1 ? '确认是看护位' : '确认视角并建立参考' }}
                 </button>
               </div>
               <p v-if="selectedPoint.vision_state === 'awaiting_confirmation'" class="muted">核对照片与预置位的实际取景后再确认。</p>
-              <div v-if="selectedPoint.image_ref || selectedPoint.previous_ref" class="evidence-grid"
-                :class="{ 'evidence-pair': selectedPoint.previous_ref }">
-                <figure v-if="selectedPoint.previous_ref">
+              <p v-else-if="needsViewConfirmation(selectedPoint)" class="muted">照片已保存。只有确认两张照片确实是同一预置位时，才将本次照片保存为备用视角。固定标准图仍使用首次确认的照片。</p>
+              <div v-if="selectedPhotos.length" class="evidence-grid" :class="{ 'evidence-pair': selectedPhotos.length > 1 }">
+                <figure v-for="photo in selectedPhotos" :key="photo.side">
                   <figcaption>
-                    <strong>{{ selectedPoint.reason === 'position_unconfirmed' ? '视角核验底图' : '参考图' }}</strong>
-                    <time v-if="selectedPoint.previous_at" :datetime="iso(selectedPoint.previous_at)">{{ clock(selectedPoint.previous_at) }}</time>
+                    <strong>{{ photo.title }}</strong>
+                    <time v-if="photo.at" :datetime="iso(photo.at)">{{ clock(photo.at) }}</time>
                   </figcaption>
-                  <PatrolPhoto :reference="selectedPoint.previous_ref" :expired="selectedPoint.previous_expired" description="本轮比对使用的参考图"
-                    :boxes="selectedPoint.comparison.previous_boxes" />
-                </figure>
-                <figure>
-                  <figcaption>
-                    <strong>{{ selectedPoint.vision_state === 'reference' ? '已建立的参考图' : '本次照片' }}</strong>
-                    <time :datetime="iso(selectedPoint.frame.captured_at)">{{ clock(selectedPoint.frame.captured_at) }}</time>
-                  </figcaption>
-                  <PatrolPhoto :reference="selectedPoint.image_ref" :expired="selectedPoint.image_expired" description="本轮巡视实拍"
-                    :boxes="selectedPoint.comparison.boxes" />
+                  <PatrolPhoto :reference="photo.reference" :expired="photo.expired" :description="photo.title"
+                    :boxes="photo.boxes" :zoom-label="selectedPhotos.length > 1 ? '放大对比' : '放大'" @open="openPhotos" />
                 </figure>
               </div>
               <p v-if="showModel(selectedPoint)" class="muted">
@@ -220,6 +220,28 @@
         </div>
       </div>
     </section>
+    <dialog ref="photoDialog" class="patrol-dialog" aria-labelledby="patrol-photo-title"
+      @click.self="photoDialog?.close()" @close="photoPreview = undefined">
+      <div v-if="photoPreview">
+        <header class="patrol-header">
+          <h2 id="patrol-photo-title">{{ photoPreview.title }}</h2>
+          <button class="btn" type="button" autofocus @click="photoDialog?.close()">关闭</button>
+        </header>
+        <div class="evidence-grid" :class="{ 'evidence-pair': photoPreview.photos.length > 1 }">
+          <figure v-for="photo in photoPreview.photos" :key="photo.side">
+            <figcaption class="photo-caption">
+              <div>
+                <strong>{{ photo.title }}</strong>
+                <time v-if="photo.at" :datetime="iso(photo.at)">{{ clock(photo.at) }}</time>
+              </div>
+              <a v-if="photo.reference && !photo.expired" :href="patrolAPI.image(photo.reference)"
+                :aria-label="`打开原图 · ${photo.title}`" target="_blank" rel="noopener">打开原图</a>
+            </figcaption>
+            <PatrolPhoto :reference="photo.reference" :expired="photo.expired" :description="photo.title" :boxes="photo.boxes" />
+          </figure>
+        </div>
+      </div>
+    </dialog>
   </div>
 </template>
 
@@ -229,9 +251,17 @@ import CameraPicker from '../components/CameraPicker.vue'
 import PatrolPhoto from '../components/PatrolPhoto.vue'
 import { useButlerStore } from '../stores/butler'
 import { xiaomiPresetsAPI, type XiaomiPresetResult } from '../api/xiaomiPresets'
-import { patrolAPI, patrolLabels, type PatrolPlan, type PatrolPoint, type PatrolPosition, type PatrolRun, type PatrolRunSummary } from '../api/patrol'
+import { patrolAPI, patrolLabels, type PatrolBox, type PatrolPlan, type PatrolPoint, type PatrolPosition, type PatrolRun, type PatrolRunSummary } from '../api/patrol'
 
 type Draft = Omit<PatrolPlan, 'points'> & { points: (PatrolPosition & { key: number })[] }
+type PhotoEvidence = {
+  side: 'reference' | 'current'
+  title: string
+  reference?: string
+  expired?: boolean
+  at?: number
+  boxes?: PatrolBox[]
+}
 const store = useButlerStore()
 const cameras = computed(() => store.streams.filter(camera => camera.enabled && camera.internal_rtsp_url.startsWith('xiaomi://')))
 const streamId = ref('')
@@ -239,6 +269,8 @@ const catalogue = ref<XiaomiPresetResult>()
 const saved = ref<PatrolPlan | null>(null)
 const draft = ref<Draft>(newDraft(null))
 const run = ref<PatrolRun>()
+const photoDialog = ref<HTMLDialogElement>()
+const photoPreview = ref<{ title: string; photos: PhotoEvidence[] }>()
 const history = ref<PatrolRun[]>([])
 const selectedRunId = ref('')
 const pointOrdinal = ref<number | null>(null)
@@ -267,8 +299,8 @@ let pointKey = 0
 
 function blank() { return { provider: '', token: '', name: '', question: '' } }
 function newDraft(plan: PatrolPlan | null): Draft {
-  return plan ? { ...plan, home: {...plan.home}, points: plan.points.map(point => ({...point, question: point.question || '', key: ++pointKey})) }
-    : { revision: 0, enabled: false, interval_seconds: 900, settle_seconds: 3, next_at: 0, home: blank(), points: [] }
+  return plan ? { ...plan, comparison_mode: plan.comparison_mode || 'latest', home: {...plan.home}, points: plan.points.map(point => ({...point, question: point.question || '', key: ++pointKey})) }
+    : { revision: 0, enabled: false, interval_seconds: 900, settle_seconds: 3, comparison_mode: 'latest', next_at: 0, home: blank(), points: [] }
 }
 function planBody(): PatrolPlan {
   return { ...draft.value, points: draft.value.points.map(({key, ...rest}) => rest) }
@@ -276,7 +308,7 @@ function planBody(): PatrolPlan {
 const dirty = computed(() => {
   if (!saved.value) return true
   const normalized = (plan: PatrolPlan) => [
-    plan.enabled, plan.interval_seconds, plan.settle_seconds,
+    plan.enabled, plan.interval_seconds, plan.settle_seconds, plan.comparison_mode || 'latest',
     ...[plan.home, ...plan.points].map(p => [p.token, p.provider, p.question || '', p.region ?? null, !!p.reset_reference]),
   ]
   return JSON.stringify(normalized(planBody())) !== JSON.stringify(normalized(saved.value))
@@ -328,6 +360,41 @@ function outcome(item: PatrolRun) {
 const clock = (value?: number) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
 const shortClock = (value: number) => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const iso = (value?: number) => value ? new Date(value).toISOString() : undefined
+const comparisonLabel = (mode?: string) => mode === 'fixed' ? '固定标准图' : '上一次有效照片'
+const selectedPhotos = computed<PhotoEvidence[]>(() => {
+  const point = selectedPoint.value
+  if (!point || !(point.previous_ref || point.image_ref)) return []
+  const photos: PhotoEvidence[] = []
+  if (point.previous_ref) {
+    photos.push({
+      side: 'reference',
+      title: point.reason === 'position_unconfirmed' ? '视角核验底图' : comparisonLabel(run.value?.plan.comparison_mode),
+      reference: point.previous_ref,
+      expired: point.previous_expired,
+      at: point.previous_at,
+      boxes: point.comparison.previous_boxes,
+    })
+  }
+  photos.push({
+    side: 'current',
+    title: point.vision_state === 'reference' ? '已建立的参考图' : '本次照片',
+    reference: point.image_ref,
+    expired: point.image_expired,
+    at: point.frame.captured_at,
+    boxes: point.comparison.boxes,
+  })
+  return photos
+})
+async function openPhotos() {
+  const point = selectedPoint.value
+  const photos = selectedPhotos.value
+  if (!point || !photos.length || photoDialog.value?.open) return
+  const name = point.ordinal < 0 ? '看护位' : position(point)?.name
+  const title = photos.length > 1 ? '照片对比' : '巡视照片'
+  photoPreview.value = { title: name ? `${name} · ${title}` : title, photos }
+  await nextTick()
+  photoDialog.value?.showModal()
+}
 const formatArea = (ratio: number) => ratio > 0 && ratio < .001 ? '< 0.1%' : `${(ratio * 100).toFixed(1)}%`
 const message = (cause: unknown) => cause instanceof Error ? cause.message : '请求失败，请重试。'
 const position = (point: PatrolPoint) => point.ordinal < 0 ? run.value?.plan.home : run.value?.plan.points[point.ordinal]
@@ -338,10 +405,16 @@ function currentReference(point: PatrolPoint) {
 }
 function verdict(point: PatrolPoint) {
   if (point.reason === 'position_unconfirmed' && point.vision_state !== 'awaiting_confirmation') {
-    return label(point.reason)
+    return point.capture_state === 'captured' ? '已拍摄 · 视角待核验' : label(point.reason)
   }
+  if (point.capture_state === 'failed') return '拍摄失败'
   return ['pending', 'failed', 'skipped'].includes(point.capture_state)
     ? label(point.capture_state) : label(point.vision_state)
+}
+function needsViewConfirmation(point: PatrolPoint) {
+  return point.vision_state === 'awaiting_confirmation' ||
+    (point.vision_state === 'unclear' && point.reason === 'position_unconfirmed' &&
+      ['infrared_switch', 'alignment_failed'].includes(point.comparison.reason || ''))
 }
 function pointTone(point: PatrolPoint) {
   if (point.vision_state === 'changed') return 'changed'
@@ -606,6 +679,19 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.patrol-dialog {
+  width: min(1680px, calc(100% - 24px)); max-height: calc(100dvh - 24px);
+  box-sizing: border-box; padding: clamp(10px, 2vw, 20px);
+  border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text);
+}
+.patrol-dialog::backdrop { background: #000b; }
+.patrol-dialog .patrol-header { flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+.patrol-dialog h2 { margin: 0 auto 0 0; font-size: 18px; }
+.patrol-dialog .evidence-grid { gap: 12px; }
+.patrol-dialog .evidence-grid:not(.evidence-pair) { max-width: 1100px; margin-inline: auto; }
+.photo-caption { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
+.photo-caption time { display: block; }
+.photo-caption a { font-size: .85rem; }
 .patrol-page { display: grid; gap: 16px; }
 .patrol-card { padding: clamp(14px, 2vw, 24px); min-width: 0; }
 .page-toolbar { margin: 0; }

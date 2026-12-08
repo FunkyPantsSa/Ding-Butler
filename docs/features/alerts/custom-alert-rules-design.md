@@ -668,7 +668,7 @@ stateDiagram-v2
 - [ ] 新增规则 API 权限、越权 zone 引用和失效能力测试。
 - [ ] 新增告警 UI 交互/无障碍/build 测试。
 - [ ] 完成真实视频人工验证与默认防抖参数记录。
-- [ ] 更新 README 功能说明、`docs/contracts.md`、`docs/frontend-api-coverage.md` 与 `docs/runbook.md`。
+- [ ] 更新 README 功能说明、`docs/reference/contracts.md`、`docs/reference/frontend-api-coverage.md` 与 `docs/operations/runbook.md`。
 - [ ] 准备发布迁移、回滚、降级提示及旧 API 弃用说明。
 
 ## 16. 实施前需要产品确认的决策

@@ -85,6 +85,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { BusinessEvent, RecordingSegment } from '../api/client'
+import { formatLocalDateTime as formatDateTime } from '../utils/format'
 
 const props = defineProps<{
   events: BusinessEvent[]
@@ -314,7 +315,6 @@ function onOutsidePointer(event: PointerEvent) {
 }
 
 function formatTime(time: number) { return new Date(time).toLocaleTimeString('zh-CN', { hour12: false }) }
-function formatDateTime(time: number) { return new Date(time).toLocaleString('zh-CN', { hour12: false }) }
 function formatTick(time: number) {
   const date = new Date(time)
   return date.getHours() === 0 && date.getMinutes() === 0 && date.getSeconds() === 0

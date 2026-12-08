@@ -7,7 +7,7 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
 import { renderToString } from '@vue/server-renderer'
-import { loadTypeScript } from './source-loader.mjs'
+import { loadTypeScript, requireViewModule } from './source-loader.mjs'
 const require = createRequire(import.meta.url)
 const plain = value => JSON.parse(JSON.stringify(value))
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
@@ -31,7 +31,7 @@ function mount(apiOverrides = {}, componentProps = { streamId: 'cam1' }, ready =
       if (id === 'vue') return { ...vue, onMounted(fn) { mounted.push(fn) }, onUnmounted(fn) { hooks.push(fn) } }
       if (id === '../api/client') return { api }
       if (id === '../stores/butler') return { useButlerStore: () => vue.reactive({ activeStreamId: 'cam1', streams: [{ id: 'cam1', name: 'Camera' }], events: [] }) }
-      return require(id)
+      return requireViewModule(id)
     }
   })
   const props = vue.reactive(componentProps)
@@ -83,7 +83,7 @@ async function renderPanel(jobs = [], error = '', preview = null) {
     if (id === 'vue') return vue
     if (id === '../api/client') return { api: {} }
     if (id === '../stores/butler') return { useButlerStore: () => ({ streams: [{ id: 'cam1', name: 'Camera' }], activeStreamId: 'cam1' }) }
-    return require(id)
+    return requireViewModule(id)
   } })
   vm.runInNewContext(transformSync(script.content, { loader: 'ts', format: 'cjs' }).code, context(scriptModule))
   vm.runInNewContext(transformSync(template.code, { loader: 'ts', format: 'cjs' }).code, context(templateModule))

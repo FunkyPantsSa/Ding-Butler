@@ -14,6 +14,10 @@
 
       <div v-if="report" class="stats-row">
         <div class="stat-box">
+          <div class="muted">原始检测记录</div>
+          <div class="stat-num">{{ report.detection_count ?? report.hourly_active.reduce((sum, value) => sum + value, 0) }}</div>
+        </div>
+        <div class="stat-box">
           <div class="muted">业务告警数</div>
           <div class="stat-num">{{ report.total_events }}</div>
         </div>
@@ -24,7 +28,7 @@
       </div>
 
       <div v-if="report?.routine_insights?.length" class="insights-box">
-        <h2>作息基线观察</h2>
+        <h2>检测记录趋势</h2>
         <ul>
           <li v-for="(item, idx) in report.routine_insights" :key="idx">{{ item }}</li>
         </ul>
@@ -32,7 +36,14 @@
 
       <div v-show="report" class="charts-grid">
         <div class="chart-card">
-          <h2>24 小时活跃度</h2>
+          <h2>按小时统计</h2>
+          <select v-model="hourlyMetric" class="input" aria-label="每小时统计口径" @change="renderActivityChart">
+            <option v-if="report?.hourly_alerts" value="alerts">规则告警</option>
+            <option value="detections">原始检测记录</option>
+          </select>
+          <p class="muted">{{ hourlyMetric === 'alerts' && report?.hourly_alerts
+            ? '每柱是本小时由规则生成的告警数。按服务端时区汇总全部摄像头。'
+            : '每柱是本小时保存的检测记录数。同一人、宠物或声音可能连续产生多条记录。' }}</p>
           <div ref="barRef" class="chart-el"></div>
         </div>
         <div class="chart-card">
@@ -40,7 +51,7 @@
           <RouterLink v-if="snapshotEvent" :key="snapshotEvent.id" :to="playbackLink(snapshotEvent)" class="snapshot-link">
             <img :src="snapshotEvent.snapshot_url" alt="" @error="unavailableSnapshots.add(snapshotEvent.id)" />
             <span class="snapshot-caption">
-              <span>{{ formatEventTime(snapshotEvent.occurred_at) }} · {{ snapshotEvent.rule_name || snapshotEvent.summary || snapshotEvent.event_type }}</span>
+              <span>{{ formatEventTime(snapshotEvent.occurred_at) }} · {{ snapshotEvent.rule_name || snapshotEvent.summary || eventTypeName(snapshotEvent.event_type) }}</span>
               <span class="play-label">播放录像</span>
             </span>
           </RouterLink>
@@ -48,20 +59,34 @@
         </div>
       </div>
 
-      <div v-if="report" class="md-box" v-html="renderedHtml"></div>
+      <section v-if="report?.event_breakdown" class="recent-events" aria-labelledby="report-breakdown">
+        <h2 id="report-breakdown">告警明细统计</h2>
+        <p class="muted">汇总所选日期内全部规则告警，按事件类型、触发规则和风险级别分组。</p>
+        <table v-if="report.event_breakdown.length" class="report-table">
+          <thead><tr><th scope="col">事件类型</th><th scope="col">触发规则</th><th scope="col">风险</th><th scope="col">次数</th></tr></thead>
+          <tbody>
+            <tr v-for="row in report.event_breakdown" :key="JSON.stringify([row.event_type, row.rule_name, row.severity])">
+              <td>{{ eventTypeName(row.event_type) }}</td><td>{{ row.rule_name || '—' }}</td>
+              <td>{{ severityName(row.severity) }}</td><td>{{ row.count }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted">当日暂无告警事件</p>
+      </section>
+      <div v-else-if="report" class="md-box" v-html="renderedHtml"></div>
 
       <section v-if="recentEvents" class="recent-events" aria-labelledby="report-recent-events">
-        <h2 id="report-recent-events">最近事件</h2>
+        <h2 id="report-recent-events">最近事件（最多 10 条）</h2>
         <p v-if="!recentEvents.length" class="muted">当日暂无告警事件</p>
         <ul v-else class="event-list">
           <li v-for="event in recentEvents" :key="event.id">
             <RouterLink :to="playbackLink(event)" class="event-link">
               <time :datetime="new Date(event.occurred_at).toISOString()">{{ formatEventTime(event.occurred_at) }}</time>
               <span class="event-detail">
-                <strong>{{ event.rule_name || event.event_type }}</strong>
+                <strong>{{ event.rule_name || eventTypeName(event.event_type) }}</strong>
                 <span v-if="event.summary" class="muted">{{ event.summary }}</span>
               </span>
-              <span class="muted">{{ severityLabels[event.severity] }}</span>
+              <span class="muted">{{ severityName(event.severity) }}</span>
               <span class="play-label">播放录像</span>
             </RouterLink>
           </li>
@@ -75,6 +100,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { api, type DailyReport, type RecentReportEvent } from '../api/client'
+import { eventTypeName, severityName } from '../utils/eventLabels'
 
 const now = new Date()
 const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
@@ -82,6 +108,7 @@ const dateStr = ref(today)
 const report = ref<DailyReport | null>(null)
 const loading = ref(false)
 const loadError = ref('')
+const hourlyMetric = ref<'alerts' | 'detections'>('alerts')
 const unavailableSnapshots = ref(new Set<string>())
 let loadSequence = 0
 let loadController: AbortController | undefined
@@ -93,7 +120,6 @@ let mounted = false
 
 const recentEvents = computed(() => report.value?.recent_events)
 const snapshotEvent = computed(() => recentEvents.value?.find(event => event.snapshot_url && !unavailableSnapshots.value.has(event.id)))
-const severityLabels = { low: '低风险', medium: '中风险', high: '高风险' }
 
 function formatEventTime(ms: number) {
   return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
@@ -152,6 +178,7 @@ async function load() {
     const result = await api.getDailyReport(date, controller.signal)
     if (!current()) return
     report.value = result
+    if (!result.hourly_alerts) hourlyMetric.value = 'detections'
     await nextTick()
     if (current() && mounted) renderActivityChart()
   } catch (error) {
@@ -167,13 +194,14 @@ async function load() {
 function renderActivityChart() {
   if (!report.value || !barRef.value) return
   barChart ??= echarts.init(barRef.value)
+  const alerts = hourlyMetric.value === 'alerts' && report.value.hourly_alerts
   barChart.setOption({
     backgroundColor: 'transparent',
     grid: { left: 56, right: 18, top: 18, bottom: 28 },
     tooltip: { trigger: 'axis' },
-    xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => `${i}:00`), axisLabel: { color: '#94a3b8' } },
-    yAxis: { type: 'value', axisLabel: { color: '#94a3b8' }, splitLine: { lineStyle: { color: '#1e293b' } } },
-    series: [{ type: 'bar', data: report.value.hourly_active || [], itemStyle: { color: '#38bdf8' } }],
+    xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`), axisLabel: { color: '#94a3b8' } },
+    yAxis: { type: 'value', minInterval: 1, axisLabel: { color: '#94a3b8' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+    series: [{ name: alerts ? '告警数' : '检测记录数', type: 'bar', data: alerts || report.value.hourly_active || [], itemStyle: { color: '#38bdf8' } }],
   })
 }
 
@@ -200,7 +228,9 @@ onUnmounted(() => {
 .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 12px; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; }
 .input { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; min-width: 0; max-width: 100%; }
-.stats-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stats-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
+.report-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+.report-table th, .report-table td { padding: 8px 5px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .stat-box { background: var(--panel-alt); padding: 14px; border-radius: 10px; border: 1px solid var(--border); min-width: 0; }
 .stat-num { font-size: 26px; font-weight: 700; margin-top: 4px; color: var(--accent); overflow-wrap: anywhere; }
 .insights-box { background: rgba(56,189,248,.08); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }

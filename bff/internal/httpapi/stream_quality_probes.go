@@ -179,30 +179,26 @@ func (h *Handler) handleCancelQualityProbe(w http.ResponseWriter, r *http.Reques
 // Only the configured service origin and fixed path can receive its bearer
 // token. Browser query strings, cookies and authorization are never forwarded.
 func (h *Handler) qualityProbeRequest(w http.ResponseWriter, r *http.Request, method, probeID string, body []byte) ([]byte, bool) {
-	base := strings.TrimRight(h.cfg.MediaInternalBase, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8091"
+	path := "/streams/probes"
+	if probeID != "" {
+		path += "/" + probeID
 	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") || h.cfg.MediaServiceTokenValue() == "" {
+	token := h.cfg.MediaServiceTokenValue()
+	target := h.internalMediaURL(path, "")
+	if target == nil || token == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "媒体服务尚未配置，暂时无法检测"})
 		return nil, false
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + "/streams/probes"
-	if probeID != "" {
-		target.Path += "/" + probeID
-	}
-	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	req, err := http.NewRequestWithContext(r.Context(), method, target.String(), bytes.NewReader(body))
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "无法创建媒体检测请求"})
 		return nil, false
 	}
-	req.Header.Set("Authorization", "Bearer "+h.cfg.MediaServiceTokenValue())
+	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := serviceHTTPClient(8 * time.Second)
 	resp, err := doServiceRequest(client, req, "media")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "媒体检测服务暂不可达，请稍后重试"})

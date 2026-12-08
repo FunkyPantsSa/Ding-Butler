@@ -73,6 +73,14 @@ func (h *Handler) handlePatrolPlan(w http.ResponseWriter, r *http.Request) {
 		patrolError(w, 400, "invalid_plan", "请输入 60 秒至 7 天的间隔、1–15 秒的停稳时间和 1–12 个巡视点位。")
 		return
 	}
+	switch p.ComparisonMode {
+	case "", "latest":
+		p.ComparisonMode = "latest"
+	case "fixed":
+	default:
+		patrolError(w, 400, "invalid_comparison_mode", "请选择标准图或上次有效照片。")
+		return
+	}
 	if p.Revision > 0 && !p.Enabled {
 		// Disabling a schedule must remain available while a camera is offline.
 		if saved, err := h.st.PatrolPlan(r.Context(), camera.ID); err == nil && saved.Enabled && samePatrolConfig(saved, p) {
@@ -151,7 +159,8 @@ func samePatrolConfig(a, b store.PatrolPlan) bool {
 		sameRegion := x.Region == nil && y.Region == nil || x.Region != nil && y.Region != nil && *x.Region == *y.Region
 		return x.Token == y.Token && x.Provider == y.Provider && x.Question == y.Question && sameRegion && !y.Reset
 	}
-	if a.Interval != b.Interval || a.Settle != b.Settle || !samePoint(a.Home, b.Home) || len(a.Points) != len(b.Points) {
+	if a.Interval != b.Interval || a.Settle != b.Settle || a.FixedReference() != b.FixedReference() ||
+		!samePoint(a.Home, b.Home) || len(a.Points) != len(b.Points) {
 		return false
 	}
 	for i, point := range a.Points {

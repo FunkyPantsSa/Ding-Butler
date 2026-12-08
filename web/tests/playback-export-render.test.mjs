@@ -6,6 +6,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
+import { requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 const flush = async () => { await new Promise(setImmediate); await vue.nextTick() }
@@ -74,7 +75,7 @@ function mount(apiOverrides = {}, streams = [{ id: 'A', name: '客厅' }, { id: 
     const module = { exports: {} }
     vm.runInNewContext(code, { module, exports: module.exports, console, require(id) {
       if (id === 'vue') return vue
-      return require(id)
+      return requireViewModule(id)
     } })
     return module.exports
   }
@@ -104,7 +105,7 @@ function mount(apiOverrides = {}, streams = [{ id: 'A', name: '客厅' }, { id: 
         },
       }), __esModule: true }
       if (id.endsWith('.vue')) return { default: vue.defineComponent({ setup: () => () => null }), __esModule: true }
-      return require(id)
+      return requireViewModule(id)
     },
   })
   const tree = element('root')

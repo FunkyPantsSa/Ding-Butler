@@ -7,7 +7,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
-import { loadTypeScript } from './source-loader.mjs'
+import { loadTypeScript, requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -24,7 +24,7 @@ function mount(name, api) {
       if (id === '../api/client') return { api }
       if (id.endsWith('.vue')) return { default: {} }
       if (id === 'vue') return { ...vue, onMounted(fn) { hooks.mounted.push(fn) }, onUnmounted(fn) { hooks.unmounted.push(fn) } }
-      return require(id)
+      return requireViewModule(id)
     },
     console, Date, Error, AbortController,
   })

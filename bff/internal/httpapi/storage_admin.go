@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -18,19 +17,9 @@ const (
 	storageAdminReplyLimit   = 2 << 20
 )
 
-var storageAdminHTTPClient = &http.Client{
-	Timeout: 90 * time.Second,
-	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
+var storageAdminHTTPClient = serviceHTTPClient(90 * time.Second)
 
-var recordingExportHTTPClient = &http.Client{
-	Timeout: 12 * time.Minute,
-	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
+var recordingExportHTTPClient = serviceHTTPClient(12 * time.Minute)
 
 func (h *Handler) registerStorageAdminRoutes(priv chi.Router) {
 	forward := func(path string) http.HandlerFunc {
@@ -72,17 +61,11 @@ func (h *Handler) proxyStorageAdmin(w http.ResponseWriter, r *http.Request, path
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "media service authentication is not configured"})
 		return
 	}
-	base := strings.TrimRight(h.cfg.MediaInternalBase, "/")
-	if base == "" {
-		base = "http://127.0.0.1:8091"
-	}
-	target, err := url.Parse(base)
-	if err != nil || target.Host == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") {
+	target := h.internalMediaURL(path, "")
+	if target == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid media HTTP configuration"})
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + path
-	target.RawPath, target.RawQuery, target.Fragment = "", "", ""
 	if path == "/storage/objects" {
 		query := url.Values{}
 		for _, key := range []string{"directory", "cursor", "limit"} {
@@ -93,6 +76,7 @@ func (h *Handler) proxyStorageAdmin(w http.ResponseWriter, r *http.Request, path
 		target.RawQuery = query.Encode()
 	}
 	var body []byte
+	var err error
 	if r.Method == http.MethodPost {
 		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, storageAdminRequestLimit))
 		if err != nil {
