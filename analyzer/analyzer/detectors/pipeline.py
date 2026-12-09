@@ -55,6 +55,10 @@ class DetectorPipeline:
         self.audio = YamnetOnnx.try_load(model_dir, self.confidence_threshold) if "audio" in self.enabled else None
 
         self.tracker = SimpleTracker(min_hits=2)
+        self.pet_tracker = SimpleTracker(min_hits=2, max_misses=5.0, conservative=True)
+        self.pet_species: dict = {}
+        self.frame_targets: list = []
+        self.frame_capabilities: dict = {}
         self.posture = PostureSM()
         self.mobility = MobilityFilter()
         # Preview results describe this frame before temporal alert confirmation.
@@ -100,6 +104,10 @@ class DetectorPipeline:
     def reset(self) -> None:
         self.live_detections = []
         self.tracker.reset()
+        self.pet_tracker.reset()
+        self.pet_species.clear()
+        self.frame_targets = []
+        self.frame_capabilities = {}
         self.posture.reset()
         self.mobility.reset()
         if self.stgcn:
@@ -124,13 +132,19 @@ class DetectorPipeline:
         preview: List[dict] = []
 
         raw_dets: List[dict] = []
+        uncertain: list[dict] = []
         if self.det is not None:
-            for d in self.det(frame, self.confidence_threshold):
+            # Retain borderline boxes as unknown evidence. The original
+            # emission threshold still gates all detections and tracker updates.
+            candidate_threshold = min(self.confidence_threshold, 0.35)
+            for d in self.det(frame, candidate_threshold):
                 wanted = (d["cls"] == PERSON and self.enabled.intersection({"person", "pose"})) or (
                     d["cls"] in (CAT, DOG) and "pet" in self.enabled
                 )
                 if wanted and meets_confidence(d["score"], self.confidence_threshold):
                     raw_dets.append(d)
+                elif wanted and meets_confidence(d["score"], candidate_threshold):
+                    uncertain.append(d)
 
         has_person = any(d["cls"] == PERSON for d in raw_dets)
         pose_dets: List[dict] = []
@@ -243,7 +257,62 @@ class DetectorPipeline:
                 )
 
         self.live_detections = [event for event in preview if meets_confidence(event["confidence"], self.confidence_threshold)]
-        return [event for event in events if meets_confidence(event["confidence"], self.confidence_threshold)]
+        events = [event for event in events if meets_confidence(event["confidence"], self.confidence_threshold)]
+        self._collect_frame_targets(raw_dets, events, w, h, now)
+        for det in uncertain:
+            kind = "PERSON" if det["cls"] == PERSON else "PET"
+            if self.frame_capabilities[kind] == "complete":
+                self.frame_targets.append({
+                    "capability": kind, "confidence": float(det["score"]), "bbox": _preview_box(det["bbox"], w, h),
+                    "raw_species": {CAT: "cat", DOG: "dog"}.get(det["cls"], ""),
+                })
+        return events
+
+    def _collect_frame_targets(self, detections: list[dict], events: list[dict], w: int, h: int, now: float) -> None:
+        self.frame_capabilities = {
+            "PERSON": "complete" if "person" in self.enabled and (self.det is not None or self.pose is not None) else "not_run",
+            "PET": "complete" if "pet" in self.enabled and self.det is not None else "not_run",
+        }
+        event_by_track = {(event["type"], event["track_id"]): event for event in events}
+        legacy = {id(track.observation): track for track in self.tracker.observed}
+        pets = [{**det, "cls": CAT, "original": det} for det in detections if det["cls"] in (CAT, DOG)]
+        self.pet_tracker.update(pets, now=now)
+        pet_tracks = {id(track.observation["original"]): track for track in self.pet_tracker.observed}
+        self.pet_species = {tid: evidence for tid, evidence in self.pet_species.items() if tid in self.pet_tracker.tracks}
+        self.frame_targets = []
+        for det in detections:
+            kind = "PERSON" if det["cls"] == PERSON else "PET"
+            if self.frame_capabilities[kind] != "complete":
+                continue
+            old = legacy.get(id(det))
+            event = event_by_track.get((kind, f"t{old.tid}")) if old else None
+            track = pet_tracks.get(id(det)) if kind == "PET" else old
+            confirmed = track is not None and track.hits >= 2
+            target = {
+                "capability": kind,
+                "confidence": float(det["score"]),
+                "bbox": _preview_box(det["bbox"], w, h),
+            }
+            if confirmed:
+                target["track_id"] = f"p{track.tid}" if kind == "PET" else f"t{track.tid}"
+            if event is not None:
+                target["event_id"] = event["event_id"]
+                if kind == "PERSON":
+                    target["attributes"] = {k: event["payload"][k] for k in ("moved", "is_child")}
+            if kind == "PET":
+                raw = "cat" if det["cls"] == CAT else "dog"
+                target["raw_species"] = raw
+                if track is not None:
+                    target.update(self._observe_species(track.tid, raw, int(now * 1000)))
+            self.frame_targets.append(target)
+
+    def _observe_species(self, tid: int, raw: str, now_ms: int) -> dict:
+        stable, confirmed_at, pending, hits = self.pet_species.get(tid, ("", 0, "", 0))
+        hits = hits + 1 if raw == pending else 1
+        if raw != stable and hits >= 3:
+            stable, confirmed_at = raw, now_ms
+        self.pet_species[tid] = (stable, confirmed_at, raw, hits)
+        return {"stable_species": stable, "species_confirmed_at_ms": confirmed_at}
 
     def _match_kpts(self, bbox: List[float], pose_dets: List[dict]) -> Optional[list]:
         best_iou = 0.25

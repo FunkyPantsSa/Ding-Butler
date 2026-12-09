@@ -36,7 +36,7 @@ func eventTimelineFilter(q url.Values) (store.BusinessEventFilter, error) {
 	severity := q.Get("severity")
 	switch severity {
 	case "", "low", "medium", "high":
-		return store.BusinessEventFilter{StreamID: q.Get("stream_id"), EventType: q.Get("type"), Severity: severity, FromMS: from, ToMS: to}, nil
+		return store.BusinessEventFilter{StreamID: q.Get("stream_id"), EventType: q.Get("type"), Severity: severity, FromMS: from, ToMS: to, IncludeVisits: q.Get("include_visits") == "true", ZoneID: q.Get("zone_id")}, nil
 	default:
 		return store.BusinessEventFilter{}, errors.New("severity must be low, medium or high")
 	}

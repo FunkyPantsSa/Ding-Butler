@@ -159,7 +159,10 @@ func run(args []string) error {
 	ruleEngine := rules.NewDefaultEngine(rdb, st)
 	consumer := events.NewConsumer(st, rdb, ruleEngine, mediaClient, sseHub)
 	streamMgr := stream.NewManager(st, rdb, mediaClient, analyzerClient)
-	notifier := notify.NewWorker(st).WithSnapshotSource(mediaClient, cfg.MediaInternalBase)
+	notifier := notify.NewWorker(st).WithSnapshotSource(mediaClient, cfg.MediaInternalBase).WithConsolePublicBase(cfg.ConsolePublicBase)
+	if cfg.ConsolePublicBase != "" && notify.ConsoleOrigin(cfg.ConsolePublicBase) == "" {
+		log.Print("[notify] BFF_CONSOLE_PUBLIC_BASE is invalid; alert links are disabled")
+	}
 	reporter := report.NewGenerator(st, rdb)
 
 	var workers sync.WaitGroup

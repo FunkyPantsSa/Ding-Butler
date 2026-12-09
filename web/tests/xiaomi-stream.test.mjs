@@ -343,6 +343,7 @@ function mountRelayPage(api, streams = []) {
   const hooks = [], module = { exports: {} }
   const store = vue.reactive({ activeStreamId: 'cam1', streams, loadStreams: async () => {} })
   vm.runInNewContext(code, { module, exports: module.exports, URL, Error, console, require(id) {
+    if (id === 'vue-router') return { useRoute: () => ({ query: {} }) }
     if (id === '../api/client') return { api }
     if (id === '../stores/butler') return { useButlerStore: () => store }
     if (id.endsWith('.vue')) return { default: {} }

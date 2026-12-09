@@ -23,7 +23,7 @@
           <option v-for="stream in xiaomiStreams" :key="stream.id" :value="stream.id">{{ stream.name }} · {{ stream.id }}</option>
         </select>
         <span :class="['badge', selectedStream.enabled ? 'badge-ok' : 'badge-medium']">{{ selectedStream.enabled ? '已启用' : '已停用' }}</span>
-        <RouterLink to="/" class="text-link" @click="store.activeStreamId = selectedStream.id">打开实时看护 →</RouterLink>
+        <RouterLink :to="{ name: 'live', query: { stream_id: selectedStream.id } }" class="text-link">打开实时看护 →</RouterLink>
         <p v-if="!selectedStream.enabled" class="muted camera-note">此摄像头已停用，可能没有注册中转流。请在摄像头管理中启用后刷新。</p>
       </section>
 
@@ -55,13 +55,14 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 import { api, type AnalyzerRuntimeStatus, type StreamItem } from '../api/client'
 import XiaomiStreamDiagnostics from '../components/XiaomiStreamDiagnostics.vue'
 import PresetCapabilityProbe from '../components/PresetCapabilityProbe.vue'
 import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
+const route = useRoute()
 const loading = ref(false)
 const error = ref('')
 const analyzerError = ref('')
@@ -82,8 +83,10 @@ const sessionLabel = computed(() => {
   if (!session.has_frame) return '等待首帧'
   return session.degraded ? '降级运行' : session.status === 'running' ? '运行中' : session.status
 })
-watch(xiaomiStreams, (streams) => {
-  if (!streams.some((stream: StreamItem) => stream.id === selectedId.value)) selectedId.value = streams[0]?.id || ''
+watch([xiaomiStreams, () => route.query.stream_id], ([streams, linked]) => {
+  const match = streams.find(stream => stream.id === linked)
+  if (match) selectedId.value = match.id
+  else if (!streams.some(stream => stream.id === selectedId.value)) selectedId.value = streams[0]?.id || ''
 }, { immediate: true, flush: 'sync' })
 
 function dimensions(width?: number, height?: number) { return Number(width) > 0 && Number(height) > 0 ? `${width} × ${height}` : '等待画面' }
@@ -127,8 +130,8 @@ onBeforeUnmount(() => { alive = false; ++sequence })
 .camera-note { grid-column:1 / -1; font-size:12px; margin:0; }
 .empty-state h3 { margin:0; }.empty-state p { margin:7px 0 18px; font-size:13px; }.empty-state .btn { display:inline-block; }
 .relay-message { padding:10px 12px; border:1px solid var(--border); border-radius:8px; font-size:13px; }
-.error { color:#fca5a5; border-color:color-mix(in srgb,var(--danger) 45%,var(--border)); }
-.warning { color:#fcd34d; border-color:color-mix(in srgb,var(--warn) 45%,var(--border)); }
+.error { color:var(--danger); border-color:color-mix(in srgb,var(--danger) 45%,var(--border)); }
+.warning { color:var(--warn); border-color:color-mix(in srgb,var(--warn) 45%,var(--border)); }
 .consumer-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:16px 0; }
 .consumer-grid>div { padding:12px 14px; border-radius:8px; background:color-mix(in srgb,var(--panel-alt) 45%,var(--panel)); }
 .consumer-grid>div { min-width:0; }.consumer-grid dt { color:var(--muted); font-size:12px; }.consumer-grid dd { margin:5px 0 0; font-size:13px; overflow-wrap:anywhere; }

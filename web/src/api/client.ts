@@ -63,7 +63,56 @@ export interface CalibrationSaveResponse {
   configuration_saved: boolean
 }
 
+export interface VisitObservationCounts {
+  frames: number
+  cat: number
+  dog: number
+  unknown: number
+}
+
+interface VisitFramePosition {
+  frame_id: string
+  wall_time_ms: number
+}
+
+export interface VisitEvidence {
+  visit_id?: string
+  observation_counts?: VisitObservationCounts
+  counts?: VisitObservationCounts
+  statistics_scope?: 'overall' | 'track'
+  cooldown_seconds?: number
+  cooldown_scope?: string
+  cooldown_until_ms?: number
+  minimum_duration_ms?: number
+  accumulation_window_ms?: number
+  hit_count?: number
+  min_hits?: number
+  window_ms?: number
+  entry_wall_ms?: number
+  exit_wall_ms?: number
+  last_observed_wall_ms?: number
+  observed_duration_ms?: number | null
+  start_reason?: string
+  end_reason?: string
+  stable_species?: string
+  short_occlusion?: boolean
+  track_evidence_truncated?: boolean
+  segments?: { visit_id: string; start_ms: number; end_ms: number; duration_ms: number }[]
+  tracks?: Record<string, { first: VisitFramePosition; last: VisitFramePosition; counts: VisitObservationCounts;
+    target: { stable_species?: string; bbox?: BusinessEvent['bbox'] } }>
+  frame?: VisitFramePosition
+  trigger?: string
+  entry_confirmed_wall_ms?: number
+  same_frame?: VisitFramePosition
+  same_frame_targets?: { track_id: string }[]
+  decisions?: { wall_time_ms: number; reason: string; cooldown_until_ms?: number; suppressed_by?: string }[]
+}
+
 export interface BusinessEvent {
+  record_type?: 'visit'
+  visit?: VisitEvidence
+  suppressed_visits?: { id: string; start_ms: number }[]
+  notification_delivery?: { channel: string; status: string }[]
   id: string
   stream_id: string
   event_type: string
@@ -84,7 +133,7 @@ export interface BusinessEvent {
   rule_id?: string
   rule_name?: string
   rule_version?: number
-  trigger_evidence?: {
+  trigger_evidence?: VisitEvidence & {
     capability?: string; species?: string; track_id?: string; session_id?: string
     zone_id?: string; zone_name?: string; transition?: string; visit_id?: string
     entry_wall_ms?: number; exit_wall_ms?: number; exit_confirmed_wall_ms?: number; observed_duration_ms?: number | null
@@ -122,6 +171,7 @@ export interface DailyReport {
 }
 
 export interface EventStats {
+  visit_count?: number
   total: number
   pending: number
   acked: number
@@ -811,7 +861,7 @@ export const api = {
   getCalibration: (id: string, signal?: AbortSignal) => req<any>(`/streams/${id}/calibration`, { signal }),
   putCalibration: (id: string, body: any) =>
     req<CalibrationSaveResponse>(`/streams/${id}/calibration`, { method: 'PUT', body: JSON.stringify(body) }),
-  getCalibrations: () => req<{ items: any[] }>('/calibrations'),
+  getCalibrations: (signal?: AbortSignal) => req<{ items: any[] }>('/calibrations', { signal }),
   getStreamCalibrations: (id: string, signal?: AbortSignal) =>
     req<{ items: CalibrationVersion[] }>(`/streams/${encodeURIComponent(id)}/calibrations`, { signal }),
   restoreCalibrationVersion: (id: string, version: number, currentVersion: number) =>

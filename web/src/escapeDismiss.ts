@@ -13,11 +13,25 @@ function dialogState(doc: Document) {
   const state: DialogState = {
     stack,
     onKeydown(event) {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || doc.fullscreenElement) return
+      if (event.defaultPrevented || event.isComposing || doc.fullscreenElement) return
       const dialog = stack[stack.length - 1]
       if (!dialog) return
-      event.preventDefault()
-      dialog.dismiss()
+      if (event.key === 'Escape' && !event.repeat) {
+        event.preventDefault()
+        dialog.dismiss()
+      }
+      if (event.key === 'Tab') {
+        const controls = Array.from(dialog.element.querySelectorAll<HTMLElement>(
+          'button, input, select, textarea, a[href], summary, [tabindex], video[controls]',
+        )).filter(control => control.tabIndex >= 0 && !control.matches(':disabled') && control.getClientRects().length)
+        const active = controls.findIndex(control => control === doc.activeElement)
+        if (active < 0 || (event.shiftKey ? active === 0 : active === controls.length - 1)) {
+          event.preventDefault()
+          const fallback = dialog.element.querySelector<HTMLElement>('[role="dialog"]') ?? dialog.element
+          const next = (event.shiftKey ? controls[controls.length - 1] : controls[0]) || fallback
+          next.focus()
+        }
+      }
     },
   }
   doc.addEventListener('keydown', state.onKeydown)

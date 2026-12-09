@@ -9,23 +9,26 @@
         <label for="scheduled-retention-hours">保留最近</label>
         <input id="scheduled-retention-hours" v-model.number="scheduledHours" type="number" min="1" max="87600" step="1" required :disabled="busy || !policy" />
         <span>小时</span>
-        <button type="submit" :disabled="busy || !policy || !policyChanged || !validRetentionHours(scheduledHours)">{{ action === 'policy' ? '正在保存…' : '保存自动清理设置' }}</button>
+        <button class="btn" type="submit" :disabled="busy || !policy || !policyChanged || !validRetentionHours(scheduledHours)">{{ action === 'policy' ? '正在保存…' : '保存自动清理设置' }}</button>
       </div>
       <p v-if="policy?.enabled" class="muted">已启用，保留最近 {{ policy.retain_hours }} 小时。下次计划 {{ formatTime(policy.next_run_at) }}。</p>
       <p v-else-if="policy" class="muted">统一自动清理已关闭，各模块按各自的保留设置运行。</p>
       <p v-if="policy?.last_issue" role="status" class="warning">{{ scheduleIssueLabels[policy.last_issue] || '上一轮自动清理未启动。' }}</p>
       <p v-if="policyError" role="status" class="warning">暂时无法读取自动清理设置，页面会继续尝试。</p>
     </form>
-    <h4>手动清理</h4>
+    <div class="retention-workspace">
+      <section class="retention-scope" aria-labelledby="retention-manual-title">
+    <h4 id="retention-manual-title">手动清理</h4>
     <form class="retention-actions" @submit.prevent="previewCleanup">
       <label for="retention-hours">保留最近</label>
       <input id="retention-hours" v-model.number="hours" type="number" min="1" max="87600" step="1" required :disabled="busy" />
       <span>小时</span>
-      <button type="submit" :disabled="!validHours || busy || job?.state === 'running'">
+      <button class="btn" type="submit" :disabled="!validHours || busy || job?.state === 'running'">
         {{ action === 'preview' ? '正在扫描三处数据…' : '预览清理' }}
       </button>
     </form>
     <p v-if="error" role="alert" class="warning">{{ error }}</p>
+      </section>
     <div v-if="preview" class="retention-preview">
       <p>保留自 <strong>{{ formatTime(preview.before_ms) }}</strong> 起的数据。预览有效至 {{ formatTime(preview.expires_at) }}。</p>
       <div class="retention-table">
@@ -41,7 +44,8 @@
       </div>
       <p v-if="preview.rustfs_active" class="muted">包含历史版本的 RustFS 对象会暂缓，避免删除当前版本后恢复旧文件。历史版本由存储端管理。</p>
       <label class="retention-confirm"><input v-model="confirmed" type="checkbox" :disabled="busy" /> 我确认删除本次预览中的过期数据，删除后无法撤销。</label>
-      <button type="button" class="danger" :disabled="busy || !confirmed || !hasCandidates || job?.state === 'running'" @click="startCleanup">确认清理</button>
+      <button type="button" class="btn btn-danger" :disabled="busy || !confirmed || !hasCandidates || job?.state === 'running'" @click="startCleanup">确认清理</button>
+    </div>
     </div>
     <div v-if="job" class="retention-job">
       <h4>{{ job.trigger === 'scheduled' ? '自动清理任务' : '手动清理任务' }} · {{ stateLabels[job.state] }}</h4>
@@ -53,7 +57,7 @@
         <summary>查看部分失败和跳过项</summary>
         <ul><li v-for="issue in job.issues" :key="`${issue.area}/${issue.key}`">{{ areaLabels[issue.area] || issue.area }} · {{ issue.key }} · {{ reasonLabels[issue.reason] || issue.reason }}</li></ul>
       </details>
-      <button v-if="canResume" type="button" :disabled="busy" @click="resumeCleanup">继续原任务</button>
+      <button v-if="canResume" class="btn" type="button" :disabled="busy" @click="resumeCleanup">继续原任务</button>
     </div>
     <p v-else-if="statusError" role="status" class="warning">暂时无法读取最近的清理任务。</p>
   </section>
@@ -199,7 +203,12 @@ onUnmounted(() => { mounted = false; clearTimeout(poll); reading?.abort() })
 <style scoped>
 #retention-title { margin: 0 0 8px; font-size: 17px; }
 h4 { margin: 0 0 10px; font-size: 15px; }
-.retention-policy + h4 { margin-top: 16px; }
+.retention-workspace { margin-top: 16px; }
+.retention-actions input[type="number"] { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+@media (min-width: 1150px) {
+  .retention-workspace:has(.retention-preview) { display: grid; grid-template-columns: minmax(230px, 1fr) minmax(0, 2fr); gap: 18px; }
+  .retention-workspace .retention-preview { margin-top: 0; padding-top: 0; border-top: 0; }
+}
 .retention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
 .retention-actions input { width: 7.5rem; }
 .retention-policy, .retention-preview, .retention-job { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: .75rem; }
@@ -207,6 +216,6 @@ h4 { margin: 0 0 10px; font-size: 15px; }
 table { width: 100%; text-align: left; border-collapse: collapse; }
 th, td { padding: .45rem .6rem; border-bottom: 1px solid var(--border); }
 .retention-confirm { display: block; margin: .9rem 0; }
-.warning { color: var(--danger, #a51523); }
+.warning { color: var(--danger); }
 .retention-job li { overflow-wrap: anywhere; }
 </style>

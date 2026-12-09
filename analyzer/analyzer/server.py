@@ -286,6 +286,7 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                     "decoder_backend": s.decoder_backend,
                     "source_kind": s.source_kind,
                     "synthetic_fallback": s.using_synthetic_fallback,
+                    "analysis_frame_version": 1 if s.publish_rule_frames else 0,
                     "enabled_detectors": sorted(s.pipeline.enabled),
                     "loaded_detectors": list(s.pipeline.loaded_detectors),
                     "model_version": s.pipeline.model_version,

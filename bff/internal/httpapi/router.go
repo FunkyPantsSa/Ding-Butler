@@ -1518,7 +1518,7 @@ func (h *Handler) applySavedCalibration(w http.ResponseWriter, r *http.Request, 
 
 func (h *Handler) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	if q.Has("page") || q.Has("page_size") {
+	if q.Has("page") || q.Has("page_size") || q.Has("include_visits") || q.Has("zone_id") || q.Get("type") == store.RuleVisitEventType {
 		h.handleListEventPage(w, r)
 		return
 	}
@@ -1538,7 +1538,7 @@ func (h *Handler) handleListEvents(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGetEvent(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	ev, err := h.st.GetBusinessEvent(r.Context(), id)
+	ev, err := h.st.GetTimelineEvent(r.Context(), id)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
 		return

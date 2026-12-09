@@ -136,3 +136,46 @@ func TestPostgresSharedRuleCooldownAcrossEvaluators(t *testing.T) {
 		t.Fatalf("expected one shared-cooldown match, got %+v, err=%v", matches, err)
 	}
 }
+
+func TestPostgresFrameReplayAndSharedCooldownAreAtomic(t *testing.T) {
+	st := postgresStore(t)
+	ctx := context.Background()
+	r, err := rules.CreateRule(ctx, st, rules.Definition{
+		SchemaVersion: 2, Name: "shared cooldown", Enabled: true,
+		Scope: rules.RuleScope{StreamIDs: []string{"cam1"}},
+		When:  rules.RuleTrigger{Event: "presence.started", Entity: rules.RuleEntity{Capability: "PERSON"}, StatisticsScope: "track"},
+		Then:  rules.RuleAction{EventType: "shared_presence", Deduplication: "rule_camera", CooldownSeconds: 120},
+	}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := rules.FrameInput{AnalysisFrame: rules.AnalysisFrame{
+		StreamID: "cam1", SessionID: "one-session", FrameID: 1, WallTimeMS: time.Now().UnixMilli(),
+		Capabilities: map[string]string{"PERSON": "complete"},
+		Targets: []rules.FrameTarget{
+			{Capability: "PERSON", TrackID: "t1", Confidence: .9},
+			{Capability: "PERSON", TrackID: "t2", Confidence: .9},
+		},
+	}}
+	errs := make(chan error, 8)
+	for range cap(errs) {
+		go func() { errs <- rules.NewCustomEvaluator(st).EvaluateFrame(ctx, frame) }()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	matches, err := st.ListPendingRuleMatches(ctx, 10)
+	if err != nil || len(matches) != 1 || matches[0].RuleID != r.ID {
+		t.Fatalf("expected one durable match: %+v %v", matches, err)
+	}
+	page, err := st.ListBusinessEventPage(ctx, store.BusinessEventFilter{IncludeVisits: true}, 1, 10)
+	if err != nil || len(page.Events) != 2 {
+		t.Fatalf("expected two independent visits: %+v %v", page, err)
+	}
+	visits, err := st.ListRuleVisitsSuppressedBy(ctx, matches[0].ID, 10)
+	if err != nil || len(visits) != 1 {
+		t.Fatalf("expected one suppressed visit: %+v %v", visits, err)
+	}
+}

@@ -66,7 +66,7 @@ function mount(api, { enabled = true, relayPage = false } = {}) {
         if (id === '../stores/butler') return { useButlerStore: () => store }
         if (id === '../components/PresetCapabilityProbe.vue') return { default: load('components/PresetCapabilityProbe.vue'), __esModule: true }
         if (id === '../components/XiaomiStreamDiagnostics.vue') return { default: vue.defineComponent({ setup: () => () => vue.h('div', '现有流诊断') }), __esModule: true }
-        if (id === 'vue-router') return { RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
+        if (id === 'vue-router') return { useRoute: () => ({ query: {} }), RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
         return require(id)
       },
     })

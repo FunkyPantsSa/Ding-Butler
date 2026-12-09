@@ -64,7 +64,7 @@ function component(file, api, store, props = {}, route = { query: {}, fullPath: 
   const loaded = loadSource(file, {
     '../api/client': { api },
     '../stores/butler': { useButlerStore: () => store },
-    'vue-router': { useRoute: () => vue.reactive(route) },
+    'vue-router': { useRoute: () => vue.reactive(route), useRouter: () => ({}) },
   }, globals)
   return { ...loaded, state: loaded.exports.default.setup(vue.reactive(props), { expose() {}, emit() {} }) }
 }
@@ -119,7 +119,8 @@ function mockJPEGCanvas(state) {
 function liveComponent(apiOverrides = {}, globals = {}, mock = false) {
   const store = vue.reactive({
     streams: ['A', 'B'].map((id) => ({ id, internal_rtsp_url: `${mock ? 'mock' : 'rtsp'}://${id}`, analysis_active: false })),
-    activeStreamId: 'A', loadStreams: async () => {},
+    activeStreamId: 'A', loadStreams: async () => {}, events: [],
+    rememberStream(id) { if (this.streams.some(stream => stream.id === id)) this.activeStreamId = id },
     get activeStream() { return this.streams.find((stream) => stream.id === this.activeStreamId) },
   })
   const api = {
@@ -409,7 +410,7 @@ test('saved calibration cards select the camera, load its saved polygons, and fo
   loaded.state.draftPoints.value = [[0.2, 0.2]]
   await loaded.state.selectSavedRegion('B')
   assert.equal(loaded.state.streamId.value, 'B')
-  assert.equal(store.activeStreamId, 'B')
+  assert.equal(store.activeStreamId, 'A', 'changing calibration does not change the live camera')
   assert.equal(loaded.state.loadedStreamId.value, 'B')
   assert.equal(loaded.state.snapUrl.value, '/B.jpg')
   assert.equal(loaded.state.calVersion.value, 7)
@@ -509,7 +510,8 @@ test('calibration preserves the full source image ratio and saves measured dimen
 test('live camera changes reject detections and presets from the previous camera', async () => {
   const store = vue.reactive({
     streams: [{ id: 'A', internal_rtsp_url: 'mock://A', analysis_active: true }, { id: 'B', internal_rtsp_url: 'mock://B', analysis_active: true }],
-    activeStreamId: 'A', loadStreams: async () => {},
+    activeStreamId: 'A', loadStreams: async () => {}, events: [],
+    rememberStream(id) { if (this.streams.some(stream => stream.id === id)) this.activeStreamId = id },
     get activeStream() { return this.streams.find((s) => s.id === this.activeStreamId) },
   })
   const api = {

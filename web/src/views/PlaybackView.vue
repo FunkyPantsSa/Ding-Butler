@@ -23,7 +23,13 @@
         </label>
       </div>
     </div>
-    <p v-if="loadError" class="notice error" role="alert">{{ loadError }}</p>
+    <div v-if="loadError" class="playback-feedback">
+      <p class="notice error" role="alert">{{ loadError }}</p>
+      <details v-if="loadErrorDetail">
+        <summary>错误详情</summary>
+        <code>{{ loadErrorDetail }}</code>
+      </details>
+    </div>
 
     <section class="playback-workspace" aria-label="录像播放器与时间轴">
       <div class="playback-main">
@@ -224,6 +230,7 @@ const exportDuration = computed(() => {
 })
 const loading = ref(false)
 const loadError = ref('')
+const loadErrorDetail = ref('')
 const playerStatus = computed(() => {
   if (!streamId.value) return '请选择摄像头'
   if (loading.value) return `正在加载「${cameraName.value}」的录像…`
@@ -241,6 +248,7 @@ let loadSequence = 0
 let cameraSwitchTime: number | undefined
 let exportSequence = 0
 let routeSequence = 0
+let routeController: AbortController | undefined
 let mounted = false
 let recoveringPlayback = false
 let lastRecoverySegment = ''
@@ -321,6 +329,7 @@ function changeCamera(camera: string) {
   if (camera === streamId.value) return
   // A manual switch supersedes an in-flight event link, including its autoplay.
   routeSequence++
+  routeController?.abort()
   deferAutoStart.value = false
   const playbackTime = playheadMS.value || cameraSwitchTime
   streamId.value = camera
@@ -550,6 +559,7 @@ async function load(preferredWallMS?: number, switchingCamera = false) {
   cancelExportPicking()
   playbackMsg.value = ''
   loadError.value = ''
+  loadErrorDetail.value = ''
   loading.value = false
   selectedEvent.value = null
   loadedRecordingRange.value = null
@@ -582,7 +592,7 @@ async function load(preferredWallMS?: number, switchingCamera = false) {
     if (!selectedEvent.value) {
       const preferredSeg = preferredWallMS === undefined ? undefined : chrono.value.find((seg) =>
         (switchingCamera || !isImage(seg)) && seg.start_wall_ms <= preferredWallMS && preferredWallMS < seg.end_wall_ms)
-      const latest = chrono.value.at(-1) ?? null
+      const latest = chrono.value[chrono.value.length - 1] ?? null
       if (preferredSeg && preferredWallMS !== undefined) {
         selectSeg(preferredSeg, (preferredWallMS - preferredSeg.start_wall_ms) / 1000)
       } else if (switchingCamera && preferredWallMS !== undefined && latest) {
@@ -594,8 +604,11 @@ async function load(preferredWallMS?: number, switchingCamera = false) {
       }
     }
     if (showExport.value && !exporting.value && !exportFromTime.value && !exportToTime.value) seedExportRange()
-  } catch (error: any) {
-    if (sequence === loadSequence) loadError.value = error?.message || '录像加载失败，请重试。'
+  } catch (error) {
+    if (sequence === loadSequence) {
+      loadError.value = '录像加载失败，请点击「刷新」重试。'
+      loadErrorDetail.value = error instanceof Error ? error.message : ''
+    }
   } finally {
     if (sequence === loadSequence) loading.value = false
   }
@@ -653,7 +666,7 @@ function playEventClip(ev: BusinessEvent) {
   }, ev.clip_start_wall_ms ? Math.max(0, (ev.occurred_at - ev.clip_start_wall_ms) / 1000) : 0)
 }
 
-function jumpToEvent(ev: BusinessEvent, preSeconds = 0) {
+function jumpToEvent(ev: BusinessEvent, preSeconds = 0, continuousOnly = false) {
   stopSlideshow()
   selectedEvent.value = ev
   continuous.value = true
@@ -668,10 +681,10 @@ function jumpToEvent(ev: BusinessEvent, preSeconds = 0) {
       selectSeg(firstAvailable, preSeconds === 0 ? (ev.occurred_at - firstAvailable.start_wall_ms) / 1000 : 0)
       if (preSeconds) playbackMsg.value = '事件前的部分录像不可用，已从可用录像开始播放。'
     }
-  } else if (ev.clip_url || ev.snapshot_url) playEventClip(ev)
+  } else if (!continuousOnly && (ev.clip_url || ev.snapshot_url)) playEventClip(ev)
   else {
     selectSeg(null)
-    playbackMsg.value = (ev.clip_status === 'pending' || ev.clip_status === 'processing') ? '事件片段正在生成' : '该时刻暂无已完成的录像。若告警刚发生，请稍后刷新。'
+    playbackMsg.value = (!continuousOnly && (ev.clip_status === 'pending' || ev.clip_status === 'processing')) ? '事件片段正在生成' : '该时刻暂无已完成的录像。若告警刚发生，请稍后刷新。'
   }
 }
 
@@ -695,6 +708,9 @@ function setInitialTimeRange(time?: number) {
 
 async function initializeFromRoute() {
   const sequence = ++routeSequence
+  routeController?.abort()
+  routeController = new AbortController()
+  const signal = routeController.signal
   deferAutoStart.value = false
   const initialLoadSequence = loadSequence
   const query = route.query
@@ -705,11 +721,24 @@ async function initializeFromRoute() {
   const playOnOpen = query.autoplay === '1'
   let event: BusinessEvent | undefined
   if (id) {
-    try { event = await api.getEventDetail(id) } catch { /* The time in the link still allows continuous playback. */ }
+    try {
+      const detail = await api.getEventDetail(id, signal)
+      if (detail.id === id) event = detail
+    } catch { /* An older link can still locate continuous video by camera and time. */ }
     if (sequence !== routeSequence || initialLoadSequence !== loadSequence) return
   }
   if (event?.stream_id) streamId.value = event.stream_id
   else if (typeof query.stream_id === 'string') streamId.value = query.stream_id
+  if (store.streams && !store.streams.some(camera => camera.id === streamId.value)) {
+    const invalidTarget = Boolean(event?.stream_id || query.stream_id)
+    if (invalidTarget) {
+      streamId.value = ''
+      await load()
+      if (sequence === routeSequence) loadError.value = '链接中的摄像头已不可用，请选择其他摄像头。'
+      return
+    }
+    streamId.value = store.activeStreamId
+  }
   const time = event?.occurred_at || linkedTime
   if (time !== linkedTime) setInitialTimeRange(time)
   deferAutoStart.value = Boolean(time)
@@ -721,7 +750,7 @@ async function initializeFromRoute() {
   }
   if (event) {
     if (!streamEvents.value.some(item => item.id === event.id)) mergeAlertPage([event])
-    jumpToEvent(event)
+    jumpToEvent(event, 0, query.continuous === '1')
   } else if (time && !seekToTime(time, playOnOpen)) {
     selectSeg(null)
     playbackMsg.value = '所选事件时刻没有可用录像。'
@@ -732,7 +761,7 @@ async function initializeFromRoute() {
 }
 
 onMounted(async () => { mounted = true; await initializeFromRoute() })
-watch([() => route.query.event_id, () => route.query.stream_id, () => route.query.time, () => route.query.autoplay],
+watch([() => route.query.event_id, () => route.query.stream_id, () => route.query.time, () => route.query.autoplay, () => route.query.continuous],
   () => { if (mounted) void initializeFromRoute() })
 watch(() => store.events, (events) => {
   const updates = new Map((events || []).map((event) => [event.id, event]))
@@ -745,7 +774,7 @@ watch(() => store.events, (events) => {
     if (!wasReady && updated.clip_url) playbackMsg.value = '事件片段已生成'
   }
 }, { deep: true })
-onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequence++; loadController?.abort(); stopSlideshow() })
+onUnmounted(() => { mounted = false; routeSequence++; routeController?.abort(); loadSequence++; exportSequence++; loadController?.abort(); stopSlideshow() })
 </script>
 
 <style scoped>
@@ -761,14 +790,20 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .playback-setting { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .playback-setting input { margin: 0; accent-color: var(--accent); }
 .select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
-.playback-workspace { overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: #0b1425; }
-.playback-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(210px, 28%); border-bottom: 1px solid var(--border); }
-.player { min-width: 0; padding: 10px 12px; background: #060d1c; }
+.playback-workspace { overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); }
+.playback-main { display: grid; grid-template-columns: minmax(0, 1fr) clamp(210px, 27%, 400px); border-bottom: 1px solid var(--border); }
+.player { min-width: 0; padding: 10px 12px; background: var(--bg); }
 .preview-box { min-width: 0; }
 .preview-box :deep(.media-stage) { --preview-media-height: clamp(170px, 39vh, 520px); border-radius: 8px; }
 .preview-box :deep(.media-preview:fullscreen .media-stage) { --preview-media-height: calc(100vh - 100px); }
 .preview-box :deep(.player-controls .btn) { min-height: 34px; padding-block: 5px; }
-.empty-player { display: grid; min-height: clamp(170px, 35vh, 460px); place-items: center; text-align: center; font-size: 13px; }
+.empty-player {
+  display: grid; min-height: clamp(98px, 15svh, 160px); place-items: center; padding: 12px;
+  text-align: center; font-size: 13px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+}
+.playback-feedback { display: grid; justify-items: start; gap: 4px; margin-bottom: 12px; }
+.playback-feedback .notice { margin: 0; }
+.playback-feedback details { max-width: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .player-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-height: 25px; margin-top: 6px; font-size: 12px; }
 .player-status time { font-variant-numeric: tabular-nums; }
 .alert-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--border); }
@@ -779,15 +814,15 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .alert-list { flex: 1 1 0; min-height: 100px; padding: 6px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .alert-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto 8px; align-items: center; gap: 7px; width: 100%; min-height: 39px; padding: 6px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; font-size: 12px; cursor: pointer; }
 .alert-row:disabled { cursor: wait; opacity: .6; }
-.alert-row:hover:not(:disabled), .alert-row[aria-pressed="true"] { background: #13263b; }
-.alert-row[aria-pressed="true"] { border-color: #29617f; }
+.alert-row:hover:not(:disabled), .alert-row[aria-pressed="true"] { background: var(--selected); }
+.alert-row[aria-pressed="true"] { border-color: var(--border); }
 .alert-row:focus-visible { outline-offset: -2px; }
 .alert-row time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.alert-dot { width: 6px; height: 6px; border-radius: 1px; transform: rotate(45deg); background: #fbbf24; }
-.alert-dot.severity-high { background: #fca5a5; }
-.alert-dot.severity-low { background: #7dd3fc; }
+.alert-dot { width: 6px; height: 6px; border-radius: 1px; transform: rotate(45deg); background: var(--warn); }
+.alert-dot.severity-high { background: var(--danger); }
+.alert-dot.severity-low { background: var(--accent); }
 .alert-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.alert-play { color: #7dd3fc; font-size: 16px; }
+.alert-play { color: var(--accent); font-size: 16px; }
 .alert-actions { border-top: 1px solid var(--border); }
 .alert-empty { margin: 8px 6px; font-size: 12px; }
 .more-alerts { margin: 4px 0 0; width: 100%; }
@@ -795,21 +830,21 @@ onUnmounted(() => { mounted = false; routeSequence++; loadSequence++; exportSequ
 .export-bar, .export-form-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 7px; }
 .export-bar { padding: 8px 16px; }
 .export-toggle { margin-left: auto; min-height: 34px; padding-block: 4px; font-size: 12px; }
-.export-form { margin: 0 16px 14px; padding: 12px; border: 1px solid #2d4664; border-radius: 9px; background: #101e31; }
+.export-form { margin: 0 16px 14px; padding: 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
 .export-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; margin-top: 9px; }
 .export-fields .filter-field { flex: 0 1 222px; }
 .export-duration, .range-guide { margin: 8px 0 0; font-size: 12px; }
-.range-guide { color: #7dd3fc; }
-.export-result { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; padding: 10px; border: 1px solid #2b5c4e; border-radius: 8px; background: #102823; font-size: 13px; }
-.export-result strong { color: #86efac; }
+.range-guide { color: var(--accent); }
+.export-result { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; padding: 10px; border: 1px solid #2b5c4e; border-radius: 8px; background: var(--selected); font-size: 13px; }
+.export-result strong { color: var(--ok); }
 .export-result small { display: block; }
 .export-expiry { font-size: 11px; }
 .compact-btn { min-height: 30px; border-radius: 7px; padding: 4px 9px; font-size: 12px; }
 .notice { margin: 8px 0; font-size: 12px; }
-.error { color: #fca5a5; }
-.snapshot-box { position: absolute; border: 2px solid #38bdf8; box-sizing: border-box; pointer-events: none; }
-.snapshot-pet { border-color: #4ade80; }
-.snapshot-box span { position: absolute; left: -2px; top: 0; background: #0284c7; color: white; padding: 1px 5px; font-size: 12px; }
+.error { color: var(--danger); }
+.snapshot-box { position: absolute; border: 2px solid var(--accent); box-sizing: border-box; pointer-events: none; }
+.snapshot-pet { border-color: var(--ok); }
+.snapshot-box span { position: absolute; left: -2px; top: 0; background: var(--accent); color: white; padding: 1px 5px; font-size: 12px; }
 .snapshot-pet span { background: #15803d; }
 /* Keep seeking next to the picture even when the alert list grows. */
 .playback-main { grid-template-areas: "player alerts" "timeline alerts"; }

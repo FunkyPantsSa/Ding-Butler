@@ -1,5 +1,6 @@
 <template>
   <div class="calibration-page">
+    <RouterLink v-if="route.query.from === 'rule'" class="btn return-rule" :to="{ name: 'alert-rules' }">‹ 返回规则编辑</RouterLink>
     <section class="card editor-card" aria-labelledby="calibration-title">
       <div class="top-bar">
         <div class="editor-heading">
@@ -164,12 +165,14 @@
 </template>
 
 <script setup lang="ts">
+import { RouterLink, useRoute } from 'vue-router'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api, type CalibrationVersion } from '../api/client'
 import CalibrationHistory from '../components/CalibrationHistory.vue'
 import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
+const route = useRoute()
 const streamId = ref(store.activeStreamId || 'cam1')
 const editorRef = ref<HTMLElement | null>(null)
 const imageSize = ref({ width: 640, height: 360 })
@@ -380,7 +383,6 @@ async function saveZoneTypeSettings() {
 async function selectSavedRegion(id: string) {
   if (saving.value || !store.streams.some((stream) => stream.id === id)) return
   streamId.value = id
-  store.activeStreamId = id
   const request = load()
   const sequence = loadSequence
   await request
@@ -388,7 +390,7 @@ async function selectSavedRegion(id: string) {
   await nextTick()
   if (!mounted || streamId.value !== id || sequence !== loadSequence) return
   editorRef.value?.focus({ preventScroll: true })
-  editorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  editorRef.value?.scrollIntoView({ block: 'start' })
 }
 
 function onBaseImageLoaded(event: Event) {
@@ -757,6 +759,8 @@ async function save(source?: CalibrationVersion, currentVersion = calVersion.val
 
 onMounted(async () => {
   mounted = true
+  const linked = route.query.stream_id
+  if (store.streams.some(stream => stream.id === linked)) streamId.value = String(linked)
   if (!store.streams.some((s) => s.id === streamId.value)) streamId.value = store.activeStream?.id || ''
   await Promise.all([loadZoneTypes(), load()])
   if (!mounted) return
@@ -783,6 +787,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.return-rule { justify-self: start; grid-column: 1 / -1; }
 .calibration-page { display: grid; gap: 16px; }
 .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 10px 16px; }
 .top-bar > div { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -796,7 +801,7 @@ onUnmounted(() => {
 .preview-toolbar .btn { padding-inline: 11px; }
 .preview-help { margin: 8px 0 0; }
 .canvas-wrap {
-  position: relative; aspect-ratio: 16 / 9; background: #020617;
+  position: relative; aspect-ratio: 16 / 9; background: var(--media-background);
   border: 1px solid var(--border); border-radius: 10px; overflow: hidden; cursor: crosshair;
 }
 .bg-img { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -815,7 +820,7 @@ onUnmounted(() => {
 .type-setting-row .input, .add-type-row .input { flex: 1; width: 0; }
 .add-type-row { flex-wrap: nowrap; }
 .type-settings-actions { justify-content: flex-start; }
-.type-error { margin: 0; color: var(--danger, #ef4444); font-size: 13px; }
+.type-error { margin: 0; color: var(--danger); font-size: 13px; }
 .zone-help { margin: -5px 0 0; }
 .select, .input { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; min-width: 0; max-width: 100%; }
 .tools-col > .select, .tools-col > .input { width: 100%; }
@@ -829,8 +834,8 @@ onUnmounted(() => {
 .reg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 16px; }
 .reg-card { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px; min-width: 0; overflow-wrap: anywhere; }
 .reg-card { cursor: pointer; }
-.reg-card:hover, .reg-card.selected { border-color: #38bdf8; }
-.reg-card:focus-visible { outline: 2px solid #38bdf8; outline-offset: 3px; }
+.reg-card:hover, .reg-card.selected { border-color: var(--accent); }
+.reg-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .reg-card[aria-disabled="true"] { cursor: wait; opacity: 0.65; }
 .reg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 2px; }
 .reg-card .canvas-wrap { cursor: pointer; }

@@ -21,6 +21,7 @@ type Config struct {
 	EmbeddedRedis        bool
 	MediaGRPC            string
 	MediaPublicBase      string
+	ConsolePublicBase    string
 	MediaInternalBase    string
 	AnalyzerGRPC         string
 	AnalyzerHTTP         string
@@ -48,6 +49,7 @@ func Load() Config {
 		EmbeddedRedis:        envBool("BFF_EMBEDDED_REDIS", true),
 		MediaGRPC:            envOr("BFF_MEDIA_GRPC", "127.0.0.1:9091"),
 		MediaPublicBase:      envOr("BFF_MEDIA_PUBLIC_BASE", "http://127.0.0.1:8091"),
+		ConsolePublicBase:    envOr("BFF_CONSOLE_PUBLIC_BASE", ""),
 		MediaInternalBase:    envOr("BFF_MEDIA_INTERNAL_BASE", "http://127.0.0.1:8091"),
 		AnalyzerGRPC:         envOr("BFF_ANALYZER_GRPC", "127.0.0.1:9092"),
 		AnalyzerHTTP:         envOr("BFF_ANALYZER_HTTP", "http://127.0.0.1:8092"),

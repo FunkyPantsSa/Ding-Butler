@@ -26,11 +26,11 @@ function mount(overrides = {}, clientOverrides = {}) {
   const api = { getStreams: async () => ({ streams: [{ id: 'cam-a', name: '客厅' }] }), getCalibrations: async () => ({ items: [{ stream_id: 'cam-a', stale: false, calibration: { polygons: { custom: [{ id: 'zone-balcony', name: '阳台', enabled: true, points: [[0, 0], [1, 0], [1, 1]] }] } } }] }), ...clientOverrides }
   const rulesAPI = { list: async () => ({ rules: [rule()] }), capabilities: async () => ({ capabilities, confidence_threshold: .5 }), validate: async body => { calls.push(['validate', plain(body)]); return { valid: true, summary: '服务器生成的规则摘要', errors: [], warnings: [] } }, create: async body => { calls.push(['create', plain(body)]); return { ...rule(), id: 'ar-new', revision: 1, definition: body } }, update: async (id, revision, body) => { calls.push(['update', id, revision, plain(body)]); return { ...rule(), revision: revision + 1, definition: body } }, archive: async (id, revision) => { calls.push(['archive', id, revision]); return { deleted: true } }, simulate: async (...args) => { calls.push(['simulate', ...args]); return { matches: [], steps: [], history_incomplete: true, limitations: ['历史观测不完整'], observation_count: 0 } }, ...overrides }
   const module = { exports: {} }
-  vm.runInNewContext(code, { module, exports: module.exports, console, require(id) {
-    if (id === 'vue') return { ...vue, onMounted: fn => hooks.mounted.push(fn), onUnmounted: fn => hooks.unmounted.push(fn) }
+  vm.runInNewContext(code, { module, exports: module.exports, console, AbortController, window: { confirm: () => true }, require(id) {
+    if (id === 'vue') return { ...vue, onActivated() {}, onMounted: fn => hooks.mounted.push(fn), onUnmounted: fn => hooks.unmounted.push(fn) }
     if (id === '../api/client') return { api }
     if (id === '../api/alertRules') return { alertRulesAPI: rulesAPI }
-    if (id === 'vue-router') return { RouterLink: {} }
+    if (id === 'vue-router') return { onBeforeRouteLeave() {}, RouterLink: {} }
     return require(id)
   } })
   const state = module.exports.default.setup({}, { expose() {} })
@@ -156,14 +156,14 @@ test('the rendered rule list explains paused capabilities and keeps new and lega
     if (id === 'vue') return { ...vue, onMounted: fn => vue.onServerPrefetch(fn) }
     if (id === '../api/client') return { api: { getStreams: async () => ({ streams: [{ id: 'cam-a', name: '客厅摄像头' }] }), getCalibrations: async () => ({ items: [] }) } }
     if (id === '../api/alertRules') return { alertRulesAPI: { list: async () => ({ rules: [paused] }), capabilities: async () => ({ capabilities, confidence_threshold: .5 }) } }
-    if (id === 'vue-router') return { RouterLink: { props: ['to'], setup(props, { slots }) { return () => vue.h('a', { href: props.to }, slots.default?.()) } } }
+    if (id === 'vue-router') return { onBeforeRouteLeave() {}, RouterLink: { props: ['to'], setup(props, { slots }) { return () => vue.h('a', { href: props.to }, slots.default?.()) } } }
     return require(id)
   } })
   const html = await renderToString(vue.createSSRApp(module.exports.default))
   assert.match(html, /猫咪离开阳台/)
   assert.match(html, /宠物检测模型未加载/)
   assert.match(html, /模型未加载/)
-  assert.match(html, /修订 3 · 客厅摄像头/)
+  assert.match(html, /确认离开区域 · 客厅摄像头 · 修订 3/)
   assert.match(html, /href="\/alerts"/)
   assert.match(html, /新建规则/)
   assert.doesNotMatch(html, /\[object Object\]/)
@@ -253,5 +253,62 @@ test('draft preview uses unsaved edits and discards results after the draft chan
   await running
   assert.equal(page.state.simulation.value, null)
   assert.equal(page.calls.some(call => call[0] === 'create' || call[0] === 'update'), false)
+  page.dispose()
+})
+
+
+const frameCapabilities = capabilities.map(item => item.id === 'PET' ? {
+  ...item,
+  frame_triggers: ['detection.match', 'window.count_reached', 'presence.started', 'zone.visit_recorded',
+    'zone.entered', 'zone.exited', 'zone.dwell_threshold', 'presence.accumulated_dwell'],
+  streams: [{ stream_id: 'cam-a', status: 'available', analysis_frame_version: 0 }],
+} : item)
+
+test('V2 templates use advertised frame triggers and record-only validation sends no alert fields', async () => {
+  const page = mount({ capabilities: async () => ({ capabilities: frameCapabilities, confidence_threshold: .5 }) })
+  await page.load()
+  page.state.openNew('zone.visit_recorded', 'PET', '记录阳台停留')
+  await flush()
+  const draft = page.state.draft
+  draft.zoneId = 'zone-balcony'
+  draft.species = 'cat'
+  draft.graceSeconds = 3
+  assert.equal(page.state.statisticsScope.value, 'track')
+  assert.match(page.state.frameSourceWarning.value, /未提供完整采样帧/)
+  await page.state.saveRule()
+  const submitted = page.calls.find(call => call[0] === 'create')[1]
+  assert.equal(submitted.schema_version, 2)
+  assert.equal(submitted.when.statistics_scope, 'track')
+  assert.equal(submitted.when.confirmation.lost_grace_ms, 3000)
+  assert.deepEqual(submitted.then, { action: 'record_only' })
+  assert.equal(submitted.when.duration_ms, undefined)
+  page.dispose()
+})
+
+test('editing V2 keeps its schema and fields while old rules keep their original engine', async () => {
+  const existing = {
+    ...rule(),
+    definition: {
+      ...definition(),
+      schema_version: 2,
+      when: { ...definition().when, event: 'presence.accumulated_dwell', statistics_scope: 'overall',
+        accumulation_window_ms: 3600000, duration_ms: 600000 },
+      then: { ...definition().then, action: 'record_and_alert', deduplication: 'rule_zone' },
+    },
+  }
+  const page = mount({ capabilities: async () => ({ capabilities: frameCapabilities, confidence_threshold: .5 }) })
+  await page.load()
+  page.state.openEdit(existing)
+  await flush()
+  assert.equal(page.state.draft.accumulationSeconds, 3600)
+  assert.equal(page.state.draft.durationSeconds, 600)
+  assert.equal(page.state.statisticsScope.value, 'overall')
+  page.state.draft.name = '调整累计规则名称'
+  await page.state.saveRule()
+  assert.deepEqual(page.calls.find(call => call[0] === 'update')[3], { ...existing.definition, name: '调整累计规则名称' })
+  page.state.openEdit(rule())
+  await flush()
+  assert.equal(page.state.buildDefinition().schema_version, 1)
+  assert.equal(page.state.supportedTriggers.value.includes('presence.started'), false)
   page.dispose()
 })

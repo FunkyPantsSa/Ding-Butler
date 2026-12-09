@@ -38,12 +38,18 @@ class EventPublisher:
             return False
 
     def publish_detection(self, evt: dict, trace_id: str = "") -> Optional[str]:
+        return self._publish(evt, trace_id, broadcast=True)
+
+    def publish_frame(self, frame: dict) -> str | None:
+        return self._publish(frame, "", broadcast=False)
+
+    def _publish(self, evt: dict, trace_id: str, broadcast: bool) -> str | None:
         data = json.dumps(evt, ensure_ascii=False)
         fields: Dict[str, str] = {"data": data}
         if trace_id:
             fields["trace_id"] = trace_id
         # Broadcast to local gRPC stream listeners (if any)
-        for q in list(self.subscribers):
+        for q in list(self.subscribers) if broadcast else ():
             try:
                 q.put_nowait(evt)
             except queue.Full:

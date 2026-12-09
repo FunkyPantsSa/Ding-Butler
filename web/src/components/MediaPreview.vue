@@ -373,12 +373,12 @@ defineExpose({ play, pause, isPlaying: () => !paused.value })
 
 <style scoped>
 .media-preview { position: relative; min-width: 0; }
-.media-stage { --preview-media-height: 65vh; display: flex; align-items: center; justify-content: center; background: #020617; }
-.media-preview:fullscreen { display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; background: #020617; padding: 12px; box-sizing: border-box; }
+.media-stage { --preview-media-height: 65vh; display: flex; align-items: center; justify-content: center; background: var(--media-background); }
+.media-preview:fullscreen { display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; background: var(--media-background); padding: 12px; box-sizing: border-box; }
 .media-preview:fullscreen .media-stage { --preview-media-height: calc(100vh - 100px); width: 100%; min-height: 0; }
 .media-canvas { position: relative; width: 100%; min-width: 0; }
 video, img { display: block; width: 100%; max-height: var(--preview-media-height, 65vh); object-fit: contain; border-radius: 8px; }
-.buffered-video { position: absolute; inset: 0; height: 100%; background: #020617; pointer-events: none; z-index: 0; }
+.buffered-video { position: absolute; inset: 0; height: 100%; background: var(--media-background); pointer-events: none; z-index: 0; }
 .buffered-video.is-visible { position: relative; height: auto; pointer-events: auto; z-index: 1; }
 .fullscreen-btn { margin-top: 8px; font-size: 12px; }
 .resume-btn { margin-top: 8px; }

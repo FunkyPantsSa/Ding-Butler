@@ -5,7 +5,7 @@
 | 功能（组合数） | 后端方法与路径 | 前端可达入口或用途 |
 | --- | --- | --- |
 | API 健康检查（1） | `GET /health` | 服务探活；与 `/healthz` 同一处理函数，非独立业务功能 |
-| 登录与会话（4） | `POST /auth/login`；`POST /auth/logout`；`GET /auth/me`；`PUT /auth/password` | 登录页、侧栏退出、启动时检查会话、首次改密；设置与状态 → 系统设置 → 管理员密码 |
+| 登录与会话（4） | `POST /auth/login`；`POST /auth/logout`；`GET /auth/me`；`PUT /auth/password` | 登录页、桌面侧栏或手机更多中的退出、启动时检查会话、首次改密；设置与状态 → 系统设置 → 管理员密码 |
 | 登录安全（2） | `GET/PUT /settings/security` | 设置与状态 → 系统设置 → 登录安全 |
 | 媒体访问（2） | `GET/PUT /settings/media-access` | 系统设置 → 媒体访问 → 通过 BFF 代理媒体 |
 | 摄像头配置（7） | `GET/POST /streams`；`GET /streams/export`；`POST /streams/import`；`GET/PUT/DELETE /streams/{id}` | 摄像头管理 → 列表、添加、批量导入/导出、摄像头设置 → 接入配置与删除；单路 `GET` 为列表信息的重复读取能力，见下文 |
@@ -18,14 +18,14 @@
 | 录像与检测记录（2） | `GET /streams/{id}/segments`；`GET /streams/{id}/detections` | 录像回放 → 时间范围录像、历史检测框；`detections` 的近期查询与历史查询共享一路由 |
 | 区域标定（7） | `GET/PUT /streams/{id}/calibration`；`GET /streams/{id}/calibrations`；`GET /calibrations`；`DELETE /streams/{id}/calibrations/{version}`；`POST /streams/{id}/calibrations/{version}/restore`；`POST /streams/{id}/calibrations/cleanup` | 智能配置 → 区域标定 → 编辑、版本预览和对比、使用旧版、删除与批量清理 |
 | 局域网发现（1） | `GET /cameras/discover` | 摄像头管理 → 局域网扫描；实时看护 → 添加摄像头 |
-| 米家账号与设备（7） | `GET/POST/DELETE /mi/creds`；`GET /mi/devices`；`POST /mi/login/start`；`POST /mi/login/send-code`；`POST /mi/login/verify` | 系统设置 → 米家接入，支持小米账号登录、二次验证、查看与接入云端设备、断开账号。手动凭据导入保留 API |
-| 告警事件（7） | `GET /events`；`GET /events/stats`；`GET /events/{id}/snapshot`；`GET /events/stream`；`GET/POST /events/{id}`；`POST /events/clear` | 事件时间线 → 筛选、详情、确认/误报；旧 clear 已废弃为 410，历史清理转到清理中心；SSE 驱动全局实时通知与连接状态；录像回放 → 事件定位 |
+| 米家账号与设备（7） | `GET/POST/DELETE /mi/creds`；`GET /mi/devices`；`POST /mi/login/start`；`POST /mi/login/send-code`；`POST /mi/login/verify` | 系统设置 → 米家接入，支持小米账号登录、二次验证、查看与接入云端设备、断开账号。高级 → 手动导入已有凭据（仅显示配置状态） |
+| 告警事件（7） | `GET /events`；`GET /events/stats`；`GET /events/{id}/snapshot`；`GET /events/stream`；`GET/POST /events/{id}`；`POST /events/clear` | 手机底栏或桌面侧栏 → 事件时间线 → 告警筛选、停留记录与按摄像头／区域筛选、详情、确认/误报。首页最近告警、站内通知和日报也可打开 `/events/:eventId`；旧 clear 已废弃为 410，历史清理转到清理中心；SSE 驱动全局实时通知与连接状态；录像回放 → 事件定位 |
 | 通知队列（2） | `GET /outbox`；`POST /outbox/{id}/retry` | 设置与状态 → 系统设置 → 通知渠道 → 测试与投递记录 |
 | 媒体读取（2） | `GET /media/{ref}`；`GET /live/{format}` | 事件图片、片段、录像、标定底图和 HTTP 直播；由媒体控件使用 |
 | 看护日报（1） | `GET /reports/daily` | 主导航 → 看护日报 → 按日期查看统计与热力图 |
 | 通知与检测设置（6） | `GET/PUT/PATCH /settings/notifications`；`POST /settings/test-notify`；`POST /settings/notifications/qq/bind`；`POST /settings/notifications/qq/test-image` | 系统设置 → 通知渠道、QQ 绑定与图片测试；分析服务 → 检测器与默认帧率、检测置信度 |
 | 内置告警（2） | `GET/PUT /settings/alerts` | 智能配置 → 内置告警；兼容同一份版本化内置配置 |
-| 自定义规则（10） | `GET /alert-capabilities`；`GET/POST /alert-rules`；`GET/PUT/DELETE /alert-rules/{id}`；`POST /alert-rules/validate`；`POST /alert-rules/{id}/simulate`；`POST /alert-rules/simulate`；`POST /alert-rule-matches/{id}/retry` | 自定义规则支持已保存规则和草稿的历史试运行。数据库管理的「告警交付故障」支持重试 |
+| 自定义规则（10） | `GET /alert-capabilities`；`GET/POST /alert-rules`；`GET/PUT/DELETE /alert-rules/{id}`；`POST /alert-rules/validate`；`POST /alert-rules/{id}/simulate`；`POST /alert-rules/simulate`；`POST /alert-rule-matches/{id}/retry` | 手机更多或桌面侧栏 → 智能配置 → 自定义规则。编辑区按后端公布的能力提供完整采样帧规则的出现提醒、停留记录和累计停留。旧规则沿用原定义版本。支持草稿试运行、按 ID 试运行及加载并发冲突后的最新规则。数据库管理的「告警交付故障」支持重试 |
 | 区域类型（2） | `GET/PUT /settings/zone-types` | 智能配置 → 区域标定 → 区域类型设置；旧浏览器类型迁入服务端 |
 | 服务状态（2） | `GET /system/status`；`GET /analyzer/status` | 实时看护 → 服务与分析状态；设置与状态 → 分析服务 |
 | 数据库管理（4） | `GET /database`；`GET /database/tables/{table}`；`POST /database/cleanup/preview`；`POST /database/cleanup` | 数据与存储 → 数据库 → 概览、表记录与详情、清理预览及确认 |

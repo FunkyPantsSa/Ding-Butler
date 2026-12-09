@@ -10,11 +10,13 @@ import (
 var ErrEventPagination = errors.New("page must be positive and page_size must be between 1 and 100")
 
 type BusinessEventFilter struct {
-	StreamID  string
-	EventType string
-	Severity  string
-	FromMS    int64
-	ToMS      int64
+	IncludeVisits bool
+	ZoneID        string
+	StreamID      string
+	EventType     string
+	Severity      string
+	FromMS        int64
+	ToMS          int64
 }
 
 type BusinessEventPage struct {
@@ -26,6 +28,7 @@ type BusinessEventPage struct {
 }
 
 type BusinessEventStats struct {
+	VisitCount    int64  `json:"visit_count,omitempty"`
 	Total         int64  `json:"total"`
 	Pending       int64  `json:"pending"`
 	Acked         int64  `json:"acked"`
@@ -87,21 +90,46 @@ func (s *Store) ListBusinessEventPage(ctx context.Context, filter BusinessEventF
 func (s *Store) BusinessEventStatistics(ctx context.Context, filter BusinessEventFilter) (*BusinessEventStats, error) {
 	where, args := businessEventWhere(filter)
 	stats := BusinessEventStats{Severity: filter.Severity}
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),
+	if filter.EventType != RuleVisitEventType && filter.ZoneID == "" {
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),
 		COALESCE(SUM(CASE WHEN status NOT IN ('acked', 'confirmed', 'false_positive') THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN status IN ('acked', 'confirmed') THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN status = 'false_positive' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END),0)
 		FROM business_events`+where, args...).Scan(&stats.Total, &stats.Pending, &stats.Acked, &stats.FalsePositive, &stats.High)
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+	}
+	if includesRuleVisits(filter) {
+		cond, vars := visitWhere(filter)
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rule_visits v`+cond, vars...).Scan(&stats.VisitCount); err != nil {
+			return nil, err
+		}
+		stats.Total += stats.VisitCount
 	}
 	return &stats, nil
 }
 
+func includesRuleVisits(f BusinessEventFilter) bool {
+	return f.Severity == "" && (f.EventType == RuleVisitEventType || f.IncludeVisits && f.EventType == "")
+}
+
 func (s *Store) queryBusinessEvents(ctx context.Context, filter BusinessEventFilter, limit, offset int) ([]BusinessEvent, error) {
 	where, args := businessEventWhere(filter)
-	q := `SELECT id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, COALESCE(summary,''), status, occurred_at, created_at, COALESCE(rule_id,''), COALESCE(rule_name,''), COALESCE(rule_version,0), COALESCE(trigger_evidence_json,'{}') FROM business_events` + where + ` ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?`
+	q := `SELECT id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, COALESCE(summary,''), status, occurred_at, created_at, COALESCE(rule_id,''), COALESCE(rule_name,''), COALESCE(rule_version,0), COALESCE(trigger_evidence_json,'{}'), '' AS record_type FROM business_events` + where
+	if filter.ZoneID != "" {
+		q = "SELECT * FROM (" + q + ") AS alert_rows WHERE 1=0"
+	}
+	if includesRuleVisits(filter) {
+		cond, vars := visitWhere(filter)
+		q += ` UNION ALL SELECT v.id, v.stream_id, 'rule_visit', '', '', '[]', v.zone_name,
+			CASE WHEN v.end_reason='' THEN 'observing' ELSE 'ended' END, v.start_ms, v.start_ms,
+			v.rule_id, v.rule_name, v.revision, '{}', 'visit'
+			FROM rule_visits v` + cond
+		args = append(args, vars...)
+	}
+	q = "SELECT * FROM (" + q + ") AS timeline ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -112,7 +140,7 @@ func (s *Store) queryBusinessEvents(ctx context.Context, filter BusinessEventFil
 	for rows.Next() {
 		var be BusinessEvent
 		var idsRaw, evidenceRaw string
-		if err := rows.Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt, &be.RuleID, &be.RuleName, &be.RuleVersion, &evidenceRaw); err != nil {
+		if err := rows.Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt, &be.RuleID, &be.RuleName, &be.RuleVersion, &evidenceRaw, &be.RecordType); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(idsRaw), &be.DetectionEventIDs)
@@ -127,6 +155,9 @@ func (s *Store) queryBusinessEvents(ctx context.Context, filter BusinessEventFil
 
 func (s *Store) enrichBusinessEvents(ctx context.Context, list []BusinessEvent) {
 	for i := range list {
+		if list[i].RecordType == "visit" {
+			continue
+		}
 		s.attachMediaURLs(ctx, &list[i])
 		s.attachDetectionBBox(ctx, &list[i])
 	}

@@ -1,27 +1,74 @@
 :root {
+  color-scheme: light;
+  --bg: #F5F3EC;
+  --panel: #FFFEFA;
+  --panel-alt: #EDEFE7;
+  --selected: #E0EBDD;
+  --border: #D5DBD0;
+  --border-strong: #889A8D;
+  --text: #21322D;
+  --muted: #53665D;
+  --accent: #215943;
+  --on-accent: #FFFFFF;
+  --ok: #215943;
+  --warn: #80500D;
+  --warn-bg: #F9EBD1;
+  --danger: #9F3935;
+  --danger-bg: #FAE9E3;
+  --on-danger: #FFFFFF;
+  --focus-ring: rgb(33 89 67 / 22%);
+  --shadow-panel: 0 2px 6px rgb(0 0 0 / 8%);
+  --media-background: #101713;
+  --media-text: #ECF2E9;
+  --modal-overlay: rgb(0 0 0 / 65%);
+}
+:root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0c1420;
-  --panel: #141f2e;
-  --panel-alt: #1b2a3c;
-  --border: #304054;
-  --border-strong: #3a5073;
-  --text: #e2e8f0;
-  --muted: #a9b9ca;
-  --accent: #69d2ff;
-  --focus-ring: rgba(56, 189, 248, .22);
-  --shadow-panel: 0 2px 6px rgb(0 0 0 / 10%);
-  --ok: #22c55e;
-  --warn: #f59e0b;
-  --danger: #ef4444;
-  --management-width: 1560px;
+  --bg: #151C19;
+  --panel: #202923;
+  --panel-alt: #29362E;
+  --selected: #2B4033;
+  --border: #394A40;
+  --border-strong: #6A8173;
+  --text: #ECF2E9;
+  --muted: #B1C0B5;
+  --accent: #A6D6AA;
+  --on-accent: #13281C;
+  --ok: #A6D6AA;
+  --warn: #EDC580;
+  --warn-bg: #3B3121;
+  --danger: #FFA79D;
+  --danger-bg: #412C29;
+  --on-danger: #321410;
+  --focus-ring: rgb(166 214 170 / 22%);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --bg: #151C19;
+    --panel: #202923;
+    --panel-alt: #29362E;
+    --selected: #2B4033;
+    --border: #394A40;
+    --border-strong: #6A8173;
+    --text: #ECF2E9;
+    --muted: #B1C0B5;
+    --accent: #A6D6AA;
+    --on-accent: #13281C;
+    --ok: #A6D6AA;
+    --warn: #EDC580;
+    --warn-bg: #3B3121;
+    --danger: #FFA79D;
+    --danger-bg: #412C29;
+    --on-danger: #321410;
+    --focus-ring: rgb(166 214 170 / 22%);
+  }
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  background:
-    radial-gradient(ellipse at 78% -14%, rgba(14, 116, 144, .12), transparent 38rem),
-    var(--bg);
+  background: var(--bg);
   color: var(--text);
   line-height: 1.5;
 }
@@ -50,7 +97,7 @@ button, input, select, textarea {
   border-radius: 10px;
   padding: 7px 14px;
   cursor: pointer;
-  transition: 0.15s;
+  transition: border-color 160ms, background-color 160ms;
   flex-shrink: 0;
   min-height: 40px;
   max-width: 100%;
@@ -61,16 +108,17 @@ button, input, select, textarea {
 .btn:hover:not(:disabled) { border-color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn-primary {
-  background: #056a98;
-  border-color: #2c90b7;
-  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
 }
 .btn-danger {
-  background: #991b1b;
-  border-color: #ef4444;
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-danger);
 }
 .card {
-  background: linear-gradient(145deg, rgba(255, 255, 255, .018), transparent 45%), var(--panel);
+  background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 16px;
@@ -85,10 +133,12 @@ button, input, select, textarea {
   font-size: 12px;
   font-weight: 600;
 }
-.badge-high { background: rgba(239,68,68,.2); color: #fca5a5; }
-.badge-medium { background: rgba(245,158,11,.2); color: #fcd34d; }
-.badge-low { background: rgba(56,189,248,.2); color: #7dd3fc; }
-.badge-ok { background: rgba(34,197,94,.2); color: #86efac; }
+.badge-high { background: var(--danger-bg); color: var(--danger); }
+.badge-medium { background: var(--warn-bg); color: var(--warn); }
+.badge-low { background: var(--selected); color: var(--accent); }
+.badge-ok { background: var(--selected); color: var(--ok); }
+.btn:active:not(:disabled) { filter: brightness(.94); }
+:where(summary) { cursor: pointer; }
 
 @media (pointer: coarse), (max-width: 640px) {
   .btn, :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) { min-height: 44px; }
@@ -97,4 +147,12 @@ button, input, select, textarea {
 @media (max-width: 640px) {
   .card { padding: 14px; }
   input, select, textarea { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

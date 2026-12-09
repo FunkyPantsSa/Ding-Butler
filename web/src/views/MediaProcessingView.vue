@@ -1,8 +1,9 @@
 <template>
   <div class="processing-page">
+    <h2 class="processing-title">媒体处理</h2>
     <section class="card processing-panel" aria-labelledby="recording-title">
       <header class="top-bar">
-        <h2 id="recording-title">录像设置</h2>
+        <h3 id="recording-title">录像设置</h3>
         <button class="btn" type="button" :disabled="busy" @click="load">{{ busy ? '处理中…' : '刷新状态' }}</button>
       </header>
       <p v-if="error" class="processing-error" role="alert">{{ error }}</p>
@@ -32,7 +33,7 @@
 
     <template v-if="status">
       <section class="card processing-panel" aria-labelledby="tools-title">
-        <h2 id="tools-title">媒体工具</h2>
+        <h3 id="tools-title">媒体工具</h3>
         <dl class="processing-metrics">
           <div><dt>go2rtc</dt><dd>{{ status.relay_running ? '运行中' : '未运行' }}</dd></div>
           <div><dt>FFmpeg</dt><dd>{{ status.ffmpeg_available ? '可用' : '不可用' }}</dd></div>
@@ -42,7 +43,7 @@
       </section>
 
       <section class="card processing-panel" aria-labelledby="workers-title">
-        <h2 id="workers-title">录制进程</h2>
+        <h3 id="workers-title">录制进程</h3>
         <p v-if="!status.workers.length" class="muted">当前没有录制任务。</p>
         <div v-else class="processing-table">
           <table>
@@ -62,7 +63,7 @@
       </section>
 
       <section class="card processing-panel" aria-labelledby="preview-title">
-        <h2 id="preview-title">直播 JPEG 取帧</h2>
+        <h3 id="preview-title">直播 JPEG 取帧</h3>
         <p class="muted">服务启动后累计的取帧结果。直播先取分析服务的真实帧，缺帧时再向中转抓取。</p>
         <dl class="processing-metrics">
           <div><dt>分析服务</dt><dd>{{ status.preview_frames.analyzer.toLocaleString() }}</dd></div>
@@ -141,7 +142,8 @@ onMounted(() => { void load() })
 .processing-page { display: grid; gap: 16px; min-width: 0; }
 .processing-panel { padding: 20px; min-width: 0; }
 .top-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-h2 { font-size: 17px; margin: 0; }
+.processing-title { margin: 0; }
+.processing-panel h3 { font-size: 17px; margin: 0; }
 p { font-size: 13px; line-height: 1.6; }
 .muted { color: var(--muted); }
 .processing-controls, .processing-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px 20px; margin-top: 14px; }
@@ -153,6 +155,6 @@ dd { margin: 5px 0 0; font-weight: 600; }
 .processing-table { overflow-x: auto; margin-top: 14px; }
 table { border-collapse: collapse; width: 100%; min-width: 580px; font-size: 13px; }
 th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
-.processing-error { color: var(--danger, #b91c1c); }
+.processing-error { color: var(--danger); }
 .processing-notice { color: var(--accent); }
 </style>

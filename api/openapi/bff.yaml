@@ -1162,7 +1162,7 @@ paths:
   /events:
     get:
       summary: 查询业务事件时间线
-      description: 传入 page 或 page_size 时按 occurred_at DESC、id DESC 分页，仅加载当前页媒体；未传分页参数时保留旧版 limit 查询。统计通过 /events/stats 独立查询。
+      description: 支持告警与停留记录的分页时间线，按 occurred_at DESC、id DESC 排序。旧版 limit 查询继续可用。统计通过 /events/stats 独立查询。
       parameters:
         - name: stream_id
           in: query
@@ -1170,6 +1170,17 @@ paths:
         - name: type
           in: query
           schema: { type: string }
+        - name: include_visits
+          in: query
+          description: 设为 true 且未指定类型或风险时，将停留记录和告警合并返回。type=rule_visit 时仅查询停留记录。
+          schema: { type: boolean }
+        - name: zone_id
+          in: query
+          description: 仅过滤停留记录的标定区域 ID，可与 stream_id 一起使用。
+          schema: { type: string }
+        - name: severity
+          in: query
+          schema: { type: string, enum: [low, medium, high] }
         - name: from
           in: query
           schema: { type: integer }
@@ -1202,6 +1213,7 @@ paths:
                     items:
                       type: object
                       properties:
+                        record_type: { type: string, enum: [visit], description: 停留记录标为 visit，告警省略此字段。 }
                         bbox:
                           type: object
                           nullable: true
@@ -1225,6 +1237,17 @@ paths:
         - name: type
           in: query
           schema: { type: string }
+        - name: include_visits
+          in: query
+          description: 设为 true 且未指定类型或风险时，将停留记录和告警合并返回。type=rule_visit 时仅查询停留记录。
+          schema: { type: boolean }
+        - name: zone_id
+          in: query
+          description: 仅过滤停留记录的标定区域 ID，可与 stream_id 一起使用。
+          schema: { type: string }
+        - name: severity
+          in: query
+          schema: { type: string, enum: [low, medium, high] }
         - name: from
           in: query
           schema: { type: integer, minimum: 0 }
@@ -1240,7 +1263,8 @@ paths:
                 type: object
                 required: [total, pending, acked, false_positive, high]
                 properties:
-                  total: { type: integer, description: 事件总数 }
+                  total: { type: integer, description: 告警与当前筛选下的停留记录合计。 }
+                  visit_count: { type: integer, description: 匹配的停留记录数，0 时可省略。 }
                   pending: { type: integer, description: 未处理事件（除 acked、confirmed、false_positive 外的状态） }
                   acked: { type: integer, description: 已确认事件（acked 与 confirmed） }
                   false_positive: { type: integer, description: 已标误报事件 }
@@ -1248,14 +1272,15 @@ paths:
         '400': { description: 时间范围无效 }
   /events/{id}:
     get:
-      summary: 获取单个业务事件详情
+      summary: 获取单个告警或停留记录详情
       parameters:
         - name: id
           in: path
           required: true
           schema: { type: string }
       responses:
-        '200': { description: Event detail（已验证视频时间时含可选 clip_start_wall_ms/clip_end_wall_ms，语义与事件列表一致） }
+        '200': { description: 告警详情可含 trigger_evidence、visit、suppressed_visits、notification_delivery 和媒体时间。停留记录以 record_type=visit 区分，trigger_evidence 含访问起止与观测证据。 }
+        '404': { description: 事件或停留记录不存在 }
     post:
       summary: 确认事件或反馈误报
       parameters:
@@ -3191,6 +3216,10 @@ components:
         id: { type: string, enum: [PERSON, PET, POSE, FIRE, SMOKE, CRY, SCREAM, AUDIO_ALARM, GLASS_BREAK, PET_VOCAL] }
         label: { type: string }
         attributes: { type: object, additionalProperties: { type: array, items: { type: string } } }
+        frame_triggers:
+          type: array
+          description: 后端支持通过规则定义版本 2 配置的触发类型。
+          items: { type: string }
         supports: { type: array, items: { type: string } }
         spatial: { type: boolean }
         status: { type: string, enum: [available, disabled, model_missing, source_unavailable, unsupported] }
@@ -3201,6 +3230,7 @@ components:
             type: object
             properties:
               stream_id: { type: string }
+              analysis_frame_version: { type: integer, description: 完整采样帧协议版本，未提供时省略。 }
               status: { type: string }
               reason: { type: string }
     AlertRuleRequest:
@@ -3229,7 +3259,7 @@ components:
       additionalProperties: false
       required: [schema_version, name, enabled, scope, when, then]
       properties:
-        schema_version: { type: integer, enum: [1] }
+        schema_version: { type: integer, enum: [1, 2], description: 版本 1 评估逐条检测，版本 2 以宠物或人员的完整采样帧评估。 }
         name: { type: string, minLength: 1, maxLength: 100 }
         description: { type: string, maxLength: 1000 }
         enabled: { type: boolean }
@@ -3238,7 +3268,7 @@ components:
           additionalProperties: false
           properties:
             stream_ids: { type: array, maxItems: 32, items: { type: string } }
-            modes: { type: array, maxItems: 3, items: { type: string, enum: [home, away, night] } }
+            modes: { type: array, maxItems: 3, items: { type: string, enum: [home, away, night, pet] } }
             schedule:
               type: object
               additionalProperties: false
@@ -3252,7 +3282,7 @@ components:
           additionalProperties: false
           required: [event, entity]
           properties:
-            event: { type: string, enum: [detection.match, window.count_reached, attribute.threshold, zone.entered, zone.exited, zone.dwell_threshold, legacy.builtin] }
+            event: { type: string, enum: [detection.match, window.count_reached, attribute.threshold, zone.entered, zone.exited, zone.dwell_threshold, presence.started, zone.visit_recorded, presence.accumulated_dwell, legacy.builtin] }
             entity:
               type: object
               additionalProperties: false
@@ -3262,15 +3292,17 @@ components:
                 attributes: { type: object, additionalProperties: { type: string }, description: 能力白名单属性，PET.species仅支持cat或dog }
             zone_id: { type: string, description: 区域规则仅限单摄像头；引用稳定区域ID }
             confidence_threshold: { type: number, minimum: 0, maximum: 1, description: 省略或0继承全局最低门槛；正值必须不低于全局门槛 }
-            duration_ms: { type: integer, format: int64, minimum: 100, maximum: 86400000 }
+            statistics_scope: { type: string, enum: [overall, track], description: 版本 2 整体或单轨迹统计。 }
+            accumulation_window_ms: { type: integer, format: int64, minimum: 100, maximum: 3600000, description: 仅用于累计停留。 }
+            duration_ms: { type: integer, format: int64, minimum: 1, maximum: 86400000, description: 连续停留至少 100 毫秒。累计阈值必须小于或等于统计窗口。 }
             confirmation:
               type: object
               additionalProperties: false
               properties:
                 inside_hits: { type: integer, minimum: 1, maximum: 20, default: 2 }
                 outside_hits: { type: integer, minimum: 1, maximum: 20, default: 2 }
-                lost_grace_ms: { type: integer, minimum: 100, maximum: 60000, default: 2000 }
-                max_observation_gap_ms: { type: integer, minimum: 100, maximum: 60000, default: 2000 }
+                lost_grace_ms: { type: integer, minimum: 100, maximum: 60000, default: 1500 }
+                max_observation_gap_ms: { type: integer, minimum: 100, maximum: 60000, default: 1500 }
             window:
               type: object
               additionalProperties: false
@@ -3279,7 +3311,7 @@ components:
                 window_ms: { type: integer, minimum: 100, maximum: 3600000 }
                 min_hits: { type: integer, minimum: 1, maximum: 1000 }
                 trigger_mode: { type: string, enum: [threshold_crossing, every_hit], description: 新规则默认首次达标；既有规则缺省时维持达标后每次命中 }
-                count_scope: { type: string, enum: [camera, target], description: 独立于冷却范围；target 仅适用于带跟踪的能力 }
+                count_scope: { type: string, enum: [camera, target], description: 版本 1 独立于冷却范围。版本 2 可省略并沿用 statistics_scope。 }
             attribute:
               type: object
               additionalProperties: false
@@ -3291,12 +3323,13 @@ components:
         then:
           type: object
           additionalProperties: false
-          required: [event_type, severity, channels, deduplication, cooldown_seconds]
+          description: 版本 1 必须提供事件类型、等级、渠道、冷却范围和秒数。版本 2 的仅记录规则可提交空对象或只声明 record_only；读取时告警字段可能为空。
           properties:
+            action: { type: string, enum: [record_only, record_and_alert], description: 仅版本 2 使用。仅记录仅适用于 zone.visit_recorded。 }
             event_type: { type: string }
-            severity: { type: string, enum: [low, medium, high] }
-            channels: { type: string, enum: [inherit] }
-            deduplication: { type: string, enum: [once_per_visit, rule_camera, rule_entity_session, rule_zone] }
+            severity: { type: string, enum: ['', low, medium, high] }
+            channels: { type: string, enum: ['', inherit] }
+            deduplication: { type: string, enum: ['', once_per_visit, rule_camera, rule_entity_session, rule_zone] }
             cooldown_seconds: { type: integer, minimum: 0, maximum: 86400 }
             repeat_every_seconds: { type: integer, minimum: 0, maximum: 86400, description: 仅用于区域驻留，0为每次访问仅触发一次 }
         legacy: { type: object, description: 仅内置模板使用原告警参数，不能通过自定义创建 }
@@ -3305,12 +3338,24 @@ components:
       properties:
         from: { type: integer, format: int64 }
         to: { type: integer, format: int64 }
-        observation_count: { type: integer }
+        observation_count: { type: integer, description: 版本 1 的观测条数或版本 2 的完整采样帧数。 }
         truncated: { type: boolean }
-        history_incomplete: { type: boolean, enum: [true] }
+        history_incomplete: { type: boolean, description: 完整采样帧、检测或标定证据缺失，或试运行结果被截断。 }
         limitations: { type: array, items: { type: string } }
         matches: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
         steps: { type: array, items: { $ref: '#/components/schemas/RuleSimulationStep' } }
+        known_detections:
+          type: array
+          description: 版本 2 历史缺帧时返回的已知正向检测；不能据此确认空置。
+          items:
+            type: object
+            properties:
+              event_id: { type: string }
+              stream_id: { type: string }
+              session_id: { type: string }
+              track_id: { type: string }
+              wall_time_ms: { type: integer, format: int64 }
+              raw_species: { type: string }
     RuleSimulationStep:
       type: object
       properties:

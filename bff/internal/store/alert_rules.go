@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS rule_match_failures (
 `
 
 func (s *Store) EnsureAlertRuleSchema(ctx context.Context) error {
-	schema := AlertRuleSchema
+	schema := AlertRuleSchema + ruleFrameSchema
 	if s.Driver() == "postgres" {
 		schema = strings.ReplaceAll(schema, "INTEGER", "BIGINT")
 	}
@@ -73,7 +73,15 @@ func scanAlertRule(row interface{ Scan(...any) error }) (*AlertRuleRow, error) {
 	return &r, err
 }
 func (s *Store) ListAlertRuleRows(ctx context.Context) ([]AlertRuleRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+ruleColumns+` FROM alert_rules WHERE deleted_at=0 ORDER BY created_at,id`)
+	return s.listAlertRuleRows(ctx, "")
+}
+
+func (s *Store) ListEnabledFrameRuleRows(ctx context.Context) ([]AlertRuleRow, error) {
+	return s.listAlertRuleRows(ctx, " AND enabled=1 AND schema_version=2 AND builtin_key IS NULL")
+}
+
+func (s *Store) listAlertRuleRows(ctx context.Context, condition string) ([]AlertRuleRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+ruleColumns+` FROM alert_rules WHERE deleted_at=0`+condition+` ORDER BY created_at,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +150,12 @@ func (s *Store) UpdateAlertRuleRow(ctx context.Context, r AlertRuleRow, expected
 	if _, err = tx.ExecContext(ctx, `INSERT INTO alert_rule_revisions (rule_id,revision,definition_json,changed_at,change_source) VALUES (?,?,?,?,?)`, r.ID, expected+1, r.DefinitionJSON, r.UpdatedAt, source); err != nil {
 		return err
 	}
+	if r.SchemaVersion == 2 {
+		if _, err := tx.ExecContext(ctx, `UPDATE rule_visits SET end_ms=last_ms,end_reason='observation_interrupted'
+			WHERE rule_id=? AND revision=? AND end_reason=''`, r.ID, expected); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -160,6 +174,17 @@ type RuleMatchRow struct {
 // together. PostgreSQL locks both keys before reading them; SQLite obtains its
 // write lock before reading state.
 func (s *Store) AdvanceRuleRuntime(ctx context.Context, key, cooldownKey string, expires int64, advance func(string, int64) (string, *RuleMatchRow, error)) error {
+	return s.advanceRuleRuntime(ctx, key, cooldownKey, expires, func(_ *Transaction, raw string, lastAlertMS int64) (RuleFrameAdvance, error) {
+		state, match, err := advance(raw, lastAlertMS)
+		result := RuleFrameAdvance{State: state}
+		if match != nil {
+			result.Matches = []RuleMatchRow{*match}
+		}
+		return result, err
+	})
+}
+
+func (s *Store) advanceRuleRuntime(ctx context.Context, key, cooldownKey string, expires int64, advance func(*Transaction, string, int64) (RuleFrameAdvance, error)) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -203,14 +228,19 @@ func (s *Store) AdvanceRuleRuntime(ctx context.Context, key, cooldownKey string,
 			return err
 		}
 	}
-	next, match, err := advance(raw, lastAlertMS)
+	result, err := advance(tx, raw, lastAlertMS)
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE rule_runtime_state SET state_json=?,expires_at=? WHERE state_key=?`, next, expires, key); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE rule_runtime_state SET state_json=?,expires_at=? WHERE state_key=?`, result.State, expires, key); err != nil {
 		return err
 	}
-	if m := match; m != nil {
+	for _, visit := range result.Visits {
+		if err := saveRuleVisit(ctx, tx, visit); err != nil {
+			return err
+		}
+	}
+	for _, m := range result.Matches {
 		res, err := tx.ExecContext(ctx, `INSERT INTO rule_matches (id,rule_id,stream_id,detection_event_id,pts,occurred_at,candidate_json,created_at,completed_at) VALUES (?,?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`, m.ID, m.RuleID, m.StreamID, m.DetectionEventID, m.PTS, m.OccurredAt, m.CandidateJSON, m.CreatedAt)
 		if err != nil {
 			return err
@@ -263,6 +293,9 @@ func (s *Store) MarkRuleMatchDone(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 func (s *Store) PruneRuleRuntime(ctx context.Context, now int64) error {
+	if err := s.pruneRuleFrames(ctx, now); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM rule_runtime_state WHERE expires_at<?`, now)
 	if err != nil {
 		return err

@@ -285,3 +285,49 @@ func TestRuleMatchRetryEndpointRequeuesAnIsolatedMatch(t *testing.T) {
 	}
 	confidenceRequest(t, h, http.MethodPost, "/api/alert-rule-matches/"+id+"/retry", "", 404)
 }
+
+func TestFrameRuleAPIValidationAndHistoricalSimulation(t *testing.T) {
+	h, _, st, _, cleanup := setupTestRouterWithAnalyzer(t, &calibrationHTTPAnalyzer{})
+	defer cleanup()
+	zone := testCalibrationZone(t, h)
+	record := fmt.Sprintf(`{"schema_version":2,"name":"记录沙发停留","enabled":true,"scope":{"stream_ids":["cam1"]},"when":{"event":"zone.visit_recorded","entity":{"capability":"PET"},"zone_id":%q,"confirmation":{"lost_grace_ms":3000}},"then":{}}`, zone)
+	created := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules", `{"definition":`+record+`}`, 201)
+	if !strings.Contains(created["summary"].(string), "仅记录") {
+		t.Fatal(created)
+	}
+	confidenceRequest(t, h, http.MethodPut, "/api/alert-rules/"+created["id"].(string),
+		`{"definition":`+customRuleJSON(zone)+`,"revision":1}`, 400)
+
+	bad := strings.Replace(record, `"then":{}`, `"then":{"severity":"low"}`, 1)
+	result := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/validate", `{"definition":`+bad+`}`, 200)
+	if result["valid"] != false {
+		t.Fatal(result)
+	}
+	person := `{"schema_version":2,"name":"人员出现","enabled":true,"scope":{"stream_ids":["cam1"]},"when":{"event":"presence.started","entity":{"capability":"PERSON"}},"then":{"event_type":"person_presence","cooldown_seconds":120}}`
+	start := time.Now().Add(-time.Minute).UnixMilli()
+	request := fmt.Sprintf(`{"definition":%s,"from":%d,"to":%d}`, person, start, start+1000)
+	for i := int64(0); i < 3; i++ {
+		frame := rules.FrameInput{Mode: "home", AnalysisFrame: rules.AnalysisFrame{
+			StreamID: "cam1", SessionID: "test-session", FrameID: i + 1, WallTimeMS: start + i*500,
+			Capabilities: map[string]string{"PERSON": "complete", "PET": "not_run"},
+			Targets:      []rules.FrameTarget{{Capability: "PERSON", TrackID: "static", Confidence: .9, Attributes: map[string]bool{"moved": false}}},
+		}}
+		if i > 0 {
+			frame.Targets = append(frame.Targets, rules.FrameTarget{Capability: "PERSON", TrackID: "entrant", Confidence: .9})
+		}
+		raw, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = st.SaveRuleAnalysisFrame(context.Background(), store.RuleAnalysisFrame{StreamID: frame.StreamID,
+			SessionID: frame.SessionID, FrameID: frame.FrameID, TimeMS: frame.WallTimeMS, JSON: string(raw)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	complete := confidenceRequest(t, h, http.MethodPost, "/api/alert-rules/simulate", request, 200)
+	if len(complete["matches"].([]any)) != 1 || complete["observation_count"] != float64(3) ||
+		complete["history_incomplete"] != false {
+		t.Fatal(complete)
+	}
+}

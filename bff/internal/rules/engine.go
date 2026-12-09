@@ -40,16 +40,17 @@ type DetectionInput struct {
 }
 
 type Candidate struct {
-	RuleID      string
-	RuleName    string
-	RuleVersion int
-	Evidence    map[string]any
-	EventType   string
-	Severity    string
-	Summary     string
-	DedupKey    string
-	Cell        string
-	Cooldown    time.Duration
+	MatchIdentity bool `json:",omitempty"`
+	RuleID        string
+	RuleName      string
+	RuleVersion   int
+	Evidence      map[string]any
+	EventType     string
+	Severity      string
+	Summary       string
+	DedupKey      string
+	Cell          string
+	Cooldown      time.Duration
 }
 
 type Engine interface {

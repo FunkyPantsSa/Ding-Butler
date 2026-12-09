@@ -34,6 +34,24 @@
         </ul>
       </div>
 
+      <section v-if="recentEvents" class="recent-events" aria-labelledby="report-recent-events">
+        <h2 id="report-recent-events">最近事件（最多 10 条）</h2>
+        <p v-if="!recentEvents.length" class="muted">当日暂无告警事件</p>
+        <ul v-else class="event-list">
+          <li v-for="event in recentEvents" :key="event.id">
+            <RouterLink :to="eventLink(event.id)" class="event-link">
+              <time :datetime="new Date(event.occurred_at).toISOString()">{{ formatEventTime(event.occurred_at) }}</time>
+              <span class="event-detail">
+                <strong>{{ event.rule_name || eventTypeName(event.event_type) }}</strong>
+                <span v-if="event.summary && event.summary.trim() !== (event.rule_name || eventTypeName(event.event_type)).trim()" class="muted">{{ event.summary }}</span>
+              </span>
+              <span class="muted">{{ severityName(event.severity) }}</span>
+              <span class="play-label">查看详情</span>
+            </RouterLink>
+          </li>
+        </ul>
+      </section>
+
       <div v-show="report" class="charts-grid">
         <div class="chart-card">
           <h2>按小时统计</h2>
@@ -46,16 +64,16 @@
             : '每柱是本小时保存的检测记录数。同一人、宠物或声音可能连续产生多条记录。' }}</p>
           <div ref="barRef" class="chart-el"></div>
         </div>
-        <div class="chart-card">
+        <div v-if="snapshotEvent" class="chart-card">
           <h2>告警快照</h2>
-          <RouterLink v-if="snapshotEvent" :key="snapshotEvent.id" :to="playbackLink(snapshotEvent)" class="snapshot-link">
+          <RouterLink :key="snapshotEvent.id" :to="eventLink(snapshotEvent.id)" class="snapshot-link">
             <img :src="snapshotEvent.snapshot_url" alt="" @error="unavailableSnapshots.add(snapshotEvent.id)" />
             <span class="snapshot-caption">
               <span>{{ formatEventTime(snapshotEvent.occurred_at) }} · {{ snapshotEvent.rule_name || snapshotEvent.summary || eventTypeName(snapshotEvent.event_type) }}</span>
-              <span class="play-label">播放录像</span>
+              <span class="play-label">查看详情</span>
             </span>
           </RouterLink>
-          <div v-else class="snapshot-empty muted">当日暂无可用的告警快照</div>
+          <RouterLink :to="playbackLink(snapshotEvent)" class="btn snapshot-play">播放录像</RouterLink>
         </div>
       </div>
 
@@ -75,32 +93,23 @@
       </section>
       <div v-else-if="report" class="md-box" v-html="renderedHtml"></div>
 
-      <section v-if="recentEvents" class="recent-events" aria-labelledby="report-recent-events">
-        <h2 id="report-recent-events">最近事件（最多 10 条）</h2>
-        <p v-if="!recentEvents.length" class="muted">当日暂无告警事件</p>
-        <ul v-else class="event-list">
-          <li v-for="event in recentEvents" :key="event.id">
-            <RouterLink :to="playbackLink(event)" class="event-link">
-              <time :datetime="new Date(event.occurred_at).toISOString()">{{ formatEventTime(event.occurred_at) }}</time>
-              <span class="event-detail">
-                <strong>{{ event.rule_name || eventTypeName(event.event_type) }}</strong>
-                <span v-if="event.summary" class="muted">{{ event.summary }}</span>
-              </span>
-              <span class="muted">{{ severityName(event.severity) }}</span>
-              <span class="play-label">播放录像</span>
-            </RouterLink>
-          </li>
-        </ul>
-      </section>
+
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import * as echarts from 'echarts'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { eventLink } from '../router/navigation'
+import { effectiveTheme } from '../theme'
+import { init, use, type EChartsType } from 'echarts/core'
+import { BarChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import { api, type DailyReport, type RecentReportEvent } from '../api/client'
 import { eventTypeName, severityName } from '../utils/eventLabels'
+
+use([BarChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 const now = new Date()
 const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
@@ -114,7 +123,7 @@ let loadSequence = 0
 let loadController: AbortController | undefined
 let disposed = false
 const barRef = ref<HTMLElement | null>(null)
-let barChart: echarts.ECharts | undefined
+let barChart: EChartsType | undefined
 let chartObserver: ResizeObserver | undefined
 let mounted = false
 
@@ -143,7 +152,7 @@ const renderedHtml = computed(() => {
       if (line.startsWith('## ')) return `<h3 class="report-text-section">${line.slice(3)}</h3>`
       const fmt = line
         .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-        .replace(/`(.+?)`/g, '<code style="background:#1e293b;padding:1px 5px;border-radius:4px">$1</code>')
+        .replace(/`(.+?)`/g, '<code style="background:var(--panel-alt);padding:1px 5px;border-radius:4px">$1</code>')
       if (line.startsWith('- ')) return `<div style="padding-left:10px;line-height:1.7">• ${fmt.slice(2)}</div>`
       return fmt ? `<div style="line-height:1.7">${fmt}</div>` : '<div style="height:6px"></div>'
     })
@@ -193,17 +202,21 @@ async function load() {
 
 function renderActivityChart() {
   if (!report.value || !barRef.value) return
-  barChart ??= echarts.init(barRef.value)
+  barChart ??= init(barRef.value)
+  const palette = getComputedStyle(barRef.value)
+  const color = (name: string) => palette.getPropertyValue(name).trim()
   const alerts = hourlyMetric.value === 'alerts' && report.value.hourly_alerts
   barChart.setOption({
     backgroundColor: 'transparent',
     grid: { left: 56, right: 18, top: 18, bottom: 28 },
-    tooltip: { trigger: 'axis' },
-    xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`), axisLabel: { color: '#94a3b8' } },
-    yAxis: { type: 'value', minInterval: 1, axisLabel: { color: '#94a3b8' }, splitLine: { lineStyle: { color: '#1e293b' } } },
-    series: [{ name: alerts ? '告警数' : '检测记录数', type: 'bar', data: alerts || report.value.hourly_active || [], itemStyle: { color: '#38bdf8' } }],
+    tooltip: { trigger: 'axis', backgroundColor: color('--panel'), borderColor: color('--border'), textStyle: { color: color('--text') } },
+    xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`), axisLabel: { color: color('--muted') } },
+    yAxis: { type: 'value', minInterval: 1, axisLabel: { color: color('--muted') }, splitLine: { lineStyle: { color: color('--border') } } },
+    series: [{ name: alerts ? '告警数' : '检测记录数', type: 'bar', data: alerts || report.value.hourly_active || [], itemStyle: { color: color('--accent') } }],
   })
 }
+
+watch(effectiveTheme, renderActivityChart, { flush: 'post' })
 
 onMounted(() => {
   mounted = true
@@ -233,36 +246,36 @@ onUnmounted(() => {
 .report-table th, .report-table td { padding: 8px 5px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .stat-box { background: var(--panel-alt); padding: 14px; border-radius: 10px; border: 1px solid var(--border); min-width: 0; }
 .stat-num { font-size: 26px; font-weight: 700; margin-top: 4px; color: var(--accent); overflow-wrap: anywhere; }
-.insights-box { background: rgba(56,189,248,.08); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
+.insights-box { background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
 .insights-box h2 { margin: 0; font-size: 15px; }
 .insights-box ul { margin: 6px 0 0 18px; padding: 0; }
-.charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-bottom: 16px; }
+.charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-top: 16px; align-items: start; }
 .chart-card { background: var(--panel-alt); border-radius: 10px; padding: 12px; border: 1px solid var(--border); min-width: 0; }
 .chart-card h2 { margin: 4px 0 12px; font-size: 15px; }
 .chart-el { height: 240px; width: 100%; min-width: 0; }
-.snapshot-link, .snapshot-empty { min-height: 240px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.snapshot-link { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
 .snapshot-link { display: flex; flex-direction: column; overflow: hidden; color: inherit; text-decoration: none; }
 .snapshot-link img { display: block; width: 100%; height: 196px; object-fit: contain; }
 .snapshot-caption { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 42px; padding: 8px 12px; border-top: 1px solid var(--border); font-size: 13px; overflow-wrap: anywhere; }
-.snapshot-empty { display: grid; place-items: center; padding: 12px; text-align: center; }
+.snapshot-play { display: inline-flex; align-items: center; margin-top: 8px; }
 .md-box {
-  background: #020617; border: 1px solid var(--border); border-radius: 10px;
-  padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.75;
+  background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px;
+  padding: 16px; margin-top: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.75;
 }
 .md-box :deep(.report-text-title) { margin: 0 0 8px; font-size: 17px; }
-.md-box :deep(.report-text-section) { margin: 12px 0 6px; color: #7dd3fc; font-size: 14px; }
+.md-box :deep(.report-text-section) { margin: 12px 0 6px; color: var(--accent); font-size: 14px; }
 .recent-events { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-alt); }
 .recent-events h2 { margin: 0 0 10px; font-size: 15px; }
 .event-list { list-style: none; margin: 0; padding: 0; }
 .event-list li + li { border-top: 1px solid var(--border); }
 .event-link { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px 14px; min-height: 48px; padding: 8px; border-radius: 6px; color: inherit; text-decoration: none; }
-.event-link:hover, .snapshot-link:hover .snapshot-caption { background: rgba(56,189,248,.08); }
+.event-link:hover, .snapshot-link:hover .snapshot-caption { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .event-link:focus-visible, .snapshot-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .event-link time { color: var(--accent); font-size: 13px; font-variant-numeric: tabular-nums; }
 .event-detail { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; font-size: 14px; }
 .play-label { color: var(--accent); font-size: 13px; white-space: nowrap; }
 .muted { color: var(--muted); font-size: 13px; }
-.report-error { color: var(--danger, #f87171); overflow-wrap: anywhere; }
+.report-error { color: var(--danger); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .top-bar { align-items: flex-start; }
   .top-bar .row { width: 100%; }

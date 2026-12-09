@@ -38,7 +38,7 @@ func TestPostgresDatabaseManagement(t *testing.T) {
 		}
 	}
 	overview, err := s.DatabaseOverview(ctx)
-	if err != nil || overview.Driver != "postgres" || overview.SizeBytes == 0 || len(overview.Tables) != 17 {
+	if err != nil || overview.Driver != "postgres" || overview.SizeBytes == 0 || len(overview.Tables) != 19 {
 		t.Fatalf("overview: %+v %v", overview, err)
 	}
 	if overview.Postgres == nil || overview.Postgres.Version == "" || overview.Postgres.Connections < 1 || overview.SQLite != nil {

@@ -38,22 +38,30 @@ test('cleanup center shows database effects and keeps history deletion and media
   assert.doesNotMatch(source, /api\.|clearEvents|confirm: true/)
 })
 
-test('data navigation opens the cleanup center and preserves existing management routes', () => {
+test('management directories keep named landing pages and existing detail paths', () => {
   const source = readFileSync(new URL('../src/router/index.ts', import.meta.url), 'utf8')
   const module = { exports: {} }
   vm.runInNewContext(transformSync(source, { loader: 'ts', format: 'cjs' }).code, {
     module, exports: module.exports,
     require(id) {
       if (id === 'vue-router') return { createRouter: value => value, createWebHistory: () => ({}) }
+      if (id === './navigation') return requireViewModule('../router/navigation')
       if (id.endsWith('.vue')) return {}
       return requireViewModule(id)
     },
   })
   const routes = module.exports.default
-  const data = routes.routes.find(item => item.path === '/data')
-  assert.equal(data.redirect.name, 'cleanup')
-  assert.equal(data.props.tabs[0].routeName, 'cleanup')
-  assert.deepEqual(Array.from(data.children, item => item.path), ['/cleanup', '/database', '/storage', '/redis'])
+  for (const [path, defaultTarget, paths] of [
+    ['/data', 'cleanup', ['/cleanup', '/database', '/storage', '/redis']],
+    ['/intelligence', 'alert-rules', ['/alert-rules', '/alerts', '/calibration', '/models']],
+    ['/settings', 'settings', ['', 'analysis-service', 'stream-relay', 'media-processing']],
+  ]) {
+    const group = routes.routes.find(item => item.path === path)
+    assert.equal(group.redirect, undefined)
+    assert.equal(group.name || group.children[0].name, group.props.directoryName)
+    assert.equal(group.props.defaultEntry.name, defaultTarget)
+    assert.deepEqual(Array.from(group.children, item => item.path), paths)
+  }
 })
 
 test('unified cleanup renders separate automatic policy and manual preview controls', async () => {

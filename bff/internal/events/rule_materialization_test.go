@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/ding-butler/mi-butler/bff/internal/rules"
 	"github.com/ding-butler/mi-butler/bff/internal/store"
+	"github.com/ding-butler/mi-butler/bff/migrations"
 )
 
 func TestTwoRulesOnOneObservationRetainIndependentAlertsAndEvidence(t *testing.T) {
@@ -232,4 +234,155 @@ func TestInvalidRuleMatchIsIsolatedAndCanBeRequeued(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAlertCount(t, st, 2)
+}
+
+func TestFrameVisitsAndEmptyExitUseDurableHandoff(t *testing.T) {
+	consumer, st, _ := setupConsumer(t)
+	ctx := context.Background()
+	cal, err := st.SaveCalibration(ctx, "cam1", 0, 640, 480, map[string]any{"custom": []any{map[string]any{
+		"id": "sofa", "name": "沙发区", "points": [][]float64{{.4, .3}, {.8, .3}, {.8, .75}, {.4, .75}},
+	}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var start int64
+	submit := func(id, offset int64, targets ...rules.FrameTarget) {
+		t.Helper()
+		raw, err := json.Marshal(rules.AnalysisFrame{
+			Kind: rules.AnalysisFrameKind, Version: 1, FrameID: id, WallTimeMS: start + offset,
+			StreamID: "cam1", SessionID: "real-session", CalibrationVersion: cal.Version,
+			Capabilities: map[string]string{"PET": "complete", "PERSON": "not_run"},
+			Targets:      append([]rules.FrameTarget{}, targets...), PTS: rules.FramePTS{Value: offset, Timebase: "1/1000"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := consumer.HandleRawDetection(ctx, string(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func(trigger string, action rules.RuleAction) *rules.Rule {
+		t.Helper()
+		rule, err := rules.CreateRule(ctx, st, rules.Definition{
+			SchemaVersion: 2, Name: trigger, Enabled: true,
+			Scope: rules.RuleScope{StreamIDs: []string{"cam1"}},
+			When:  rules.RuleTrigger{Event: trigger, Entity: rules.RuleEntity{Capability: "PET"}, ZoneID: "sofa"},
+			Then:  action,
+		}, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rule
+	}
+	record := create("zone.visit_recorded", rules.RuleAction{})
+	start = time.Now().UnixMilli()
+	cat := rules.FrameTarget{Capability: "PET", TrackID: "p1", RawSpecies: "cat", StableSpecies: "cat",
+		Confidence: .95, BBox: &rules.BBox{X: .32, Y: .4, W: .2, H: .2}}
+	dog := cat
+	dog.TrackID, dog.RawSpecies, dog.StableSpecies = "p2", "dog", "dog"
+	submit(1, 0)
+	submit(2, 500)
+	submit(3, 1000, cat)
+	submit(4, 1500, cat)
+	submit(5, 2000, cat, dog)
+	submit(5, 2000, dog, cat)
+	submit(6, 2500)
+	submit(7, 3000)
+	assertAlertCount(t, st, 0)
+	for _, table := range []string{"notification_outbox", "event_clip_jobs", "rule_matches"} {
+		var count int
+		if err := st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("record-only changed %s: %d %v", table, count, err)
+		}
+	}
+	page, err := st.ListBusinessEventPage(ctx, store.BusinessEventFilter{StreamID: "cam1", ZoneID: "sofa",
+		EventType: store.RuleVisitEventType, FromMS: start + 2000, ToMS: start + 3000}, 1, 10)
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("timeline: %+v %v", page, err)
+	}
+	detail, err := st.GetTimelineEvent(ctx, page.Events[0].ID)
+	if err != nil || detail.RuleID != record.ID || detail.TriggerEvidence["observed_duration_ms"] != int64(1500) {
+		t.Fatalf("visit: %+v %v", detail, err)
+	}
+	if counts := detail.TriggerEvidence["counts"].(map[string]any); counts["frames"] != float64(3) || counts["dog"] != float64(1) {
+		t.Fatal(counts)
+	}
+
+	exit := create("zone.exited", rules.RuleAction{EventType: "frame_exit"})
+	submit(8, 3500, cat)
+	submit(9, 4000)
+	submit(10, 4500)
+	consumer = NewConsumer(st, nil, nil, nil, nil)
+	submit(10, 4500)
+	matches, err := st.ListPendingRuleMatches(ctx, 10)
+	if err != nil || len(matches) != 1 || matches[0].DetectionEventID != "" || matches[0].PTS != 4500 {
+		t.Fatalf("handoff: %+v %v", matches, err)
+	}
+	if _, err := st.DB().Exec(`CREATE TRIGGER fail_frame_outbox BEFORE INSERT ON notification_outbox BEGIN SELECT RAISE(ABORT,'temporary failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := consumer.ProcessPendingRuleMatches(ctx); err == nil {
+		t.Fatal("expected outbox error")
+	}
+	assertAlertCount(t, st, 0)
+	if _, err := st.DB().Exec(`DROP TRIGGER fail_frame_outbox`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE rule_match_failures SET next_attempt_at=0`); err != nil {
+		t.Fatal(err)
+	}
+	changed := exit.Definition
+	changed.Name = "renamed after confirmation"
+	if _, err := rules.UpdateRule(ctx, st, exit.ID, exit.Revision, changed, "test"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := consumer.ProcessPendingRuleMatches(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertAlertCount(t, st, 1)
+	alerts, err := st.ListBusinessEvents(ctx, "cam1", "frame_exit", 0, 0, 10)
+	if err != nil || len(alerts) != 1 || len(alerts[0].DetectionEventIDs) != 0 ||
+		alerts[0].RuleVersion != 1 || alerts[0].RuleName != exit.Definition.Name {
+		t.Fatalf("history: %+v %v", alerts, err)
+	}
+}
+
+// At the five-Hz sample interval, measure SQL evaluation and the growth of the
+// live rolling window for a single continuously occupied camera.
+func BenchmarkCumulativeFrameRule(b *testing.B) {
+	st, err := store.Open(filepath.Join(b.TempDir(), "frames.db"), migrations.Schema)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	d := rules.Definition{SchemaVersion: 2, Name: "cumulative bench", Enabled: true,
+		Scope: rules.RuleScope{StreamIDs: []string{"cam1"}},
+		When: rules.RuleTrigger{Event: "presence.accumulated_dwell", Entity: rules.RuleEntity{Capability: "PET"},
+			DurationMS: 600000, AccumulationWindowMS: 3600000},
+		Then: rules.RuleAction{EventType: "cumulative_pet"}}
+	if _, err := rules.CreateRule(ctx, st, d, "benchmark"); err != nil {
+		b.Fatal(err)
+	}
+	start := time.Now().UnixMilli()
+	frame := rules.FrameInput{Mode: "home", AnalysisFrame: rules.AnalysisFrame{
+		StreamID: "cam1", SessionID: "benchmark", Capabilities: map[string]string{"PERSON": "not_run", "PET": "complete"},
+		Targets: []rules.FrameTarget{{Capability: "PET", TrackID: "p1", RawSpecies: "cat", Confidence: .95}},
+	}}
+	evaluator := rules.NewCustomEvaluator(st)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		frame.FrameID, frame.WallTimeMS = int64(i+1), start+int64(i)*200
+		if err := evaluator.EvaluateFrame(ctx, frame); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	var size int64
+	if err := st.DB().QueryRowContext(ctx, `SELECT COALESCE(SUM(LENGTH(state_json)),0) FROM rule_runtime_state`).Scan(&size); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportMetric(float64(size), "state_bytes")
 }

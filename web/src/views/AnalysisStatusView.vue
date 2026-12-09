@@ -409,14 +409,14 @@ onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort(
 .heading-actions { gap: 12px; flex-wrap: wrap; }
 .update-time { font-size: 12px; white-space: nowrap; }
 .service-banner { flex-wrap: wrap; gap: 14px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); }
-.service-ok { border-color: color-mix(in srgb, var(--ok, #21a179) 35%, var(--border)); }
-.service-warn { border-color: color-mix(in srgb, var(--warning, #d89614) 55%, var(--border)); }
-.service-down { border-color: color-mix(in srgb, var(--danger, #d64545) 55%, var(--border)); }
+.service-ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
+.service-warn { border-color: color-mix(in srgb, var(--warning, var(--warn)) 55%, var(--border)); }
+.service-down { border-color: color-mix(in srgb, var(--danger) 55%, var(--border)); }
 .service-indicator, .camera-dot { flex: 0 0 auto; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
-.service-ok .service-indicator, .ok-dot { background: #24a178; box-shadow: 0 0 0 4px rgb(36 161 120 / 12%); }
-.service-warn .service-indicator, .warn-dot { background: #d89a20; box-shadow: 0 0 0 4px rgb(216 154 32 / 12%); }
-.service-down .service-indicator { background: #d74b4b; box-shadow: 0 0 0 4px rgb(215 75 75 / 12%); }
-.muted-dot { background: #8a94a6; }
+.service-ok .service-indicator, .ok-dot { background: var(--ok); box-shadow: 0 0 0 4px rgb(36 161 120 / 12%); }
+.service-warn .service-indicator, .warn-dot { background: var(--warn); box-shadow: 0 0 0 4px rgb(216 154 32 / 12%); }
+.service-down .service-indicator { background: var(--danger); box-shadow: 0 0 0 4px rgb(215 75 75 / 12%); }
+.muted-dot { background: var(--muted); }
 .service-copy { display: grid; flex: 1 1 230px; gap: 3px; min-width: 0; }
 .service-copy strong { font-size: 15px; }
 .service-copy span, .service-meta { color: var(--muted); font-size: 12px; }
@@ -446,7 +446,7 @@ onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort(
 .performance-card .muted { font-size: 11px; }
 .meter { height: 4px; overflow: hidden; border-radius: 99px; background: var(--border); }
 .meter i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .25s ease; }
-.infer-meter i { background: #23a287; }
+.infer-meter i { background: var(--ok); }
 .detail-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 16px; margin: 0; }
 .detail-grid > div { min-width: 0; }
 .detail-grid dt { color: var(--muted); font-size: 11px; }
@@ -457,8 +457,8 @@ onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort(
 .tag-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .tag-label { width: 42px; color: var(--muted); font-size: 10px; }
 .detector-tag { padding: 3px 7px; border: 1px solid var(--border); border-radius: 99px; color: var(--muted); font-size: 10px; }
-.detector-tag.loaded { border-color: color-mix(in srgb, #24a178 35%, var(--border)); color: #86efac; background: color-mix(in srgb, #24a178 7%, var(--panel)); }
-.inline-warning { padding: 9px 11px; border: 1px solid color-mix(in srgb, #d89a20 35%, var(--border)); border-radius: 8px; background: color-mix(in srgb, #d89a20 7%, var(--panel)); color: var(--text); font-size: 12px; }
+.detector-tag.loaded { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); color: var(--ok); background: color-mix(in srgb, var(--ok) 7%, var(--panel)); }
+.inline-warning { padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--warn) 7%, var(--panel)); color: var(--text); font-size: 12px; }
 .inactive-session { display: grid; gap: 5px; padding: 14px 2px; }
 .inactive-session p { margin: 0; font-size: 13px; font-weight: 600; }
 .inactive-session span { font-size: 12px; }
@@ -474,7 +474,7 @@ onUnmounted(() => { disposed = true; clearTimeout(pollTimer); controller?.abort(
 .empty-card p { margin: 6px 0 14px; }
 .empty-card .btn { margin-top: 10px; }
 .message { padding: 11px 14px; border: 1px solid var(--border); border-radius: 9px; font-size: 13px; }
-.message.error { border-color: color-mix(in srgb, #d74b4b 40%, var(--border)); background: rgba(239,68,68,.06); color: #fca5a5; overflow-wrap: anywhere; }
+.message.error { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); background: rgba(239,68,68,.06); color: var(--danger); overflow-wrap: anywhere; }
 @media (max-width: 1000px) { .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .session-grid { grid-template-columns: 1fr; } }
 @media (max-width: 680px) {
   .analysis-page { gap: 16px; }

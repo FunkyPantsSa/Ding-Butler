@@ -8,6 +8,8 @@ import { transformSync } from 'esbuild'
 import * as vue from 'vue'
 import { createPinia } from 'pinia'
 
+import { requireViewModule } from './source-loader.mjs'
+
 const require = createRequire(import.meta.url)
 const root = new URL('../src/', import.meta.url)
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r }); return { promise, resolve } }
@@ -146,10 +148,11 @@ function mount(overrides = {}, runtime = {}) {
       if (id === '../api/client') return { api, subscribeEvents: () => () => {} }
       if (id === '../stores/butler') return { useButlerStore: () => store }
       if (id === '../components/CameraPicker.vue') return load('components/CameraPicker.vue')
+      if (id === '../components/NavIcon.vue') return load('components/NavIcon.vue')
       if (id === '../components/XiaomiPresetManager.vue') return load('components/XiaomiPresetManager.vue')
       if (id === '../api/xiaomiPresets') return { xiaomiPresetsAPI: runtime.xiaomiPresetsAPI }
-      if (id === 'vue-router') return { useRoute: () => ({ query: runtime.query || {} }), RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
-      return require(id)
+      if (id === 'vue-router') return { useRoute: () => ({ query: runtime.query || {} }), useRouter: () => ({ replace() {} }), RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }) }
+      return requireViewModule(id)
     } })
     return module.exports
   }

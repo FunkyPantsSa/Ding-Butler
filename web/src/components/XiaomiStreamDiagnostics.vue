@@ -331,7 +331,7 @@ dd { margin:6px 0 0; font-size:13px; font-weight:500; overflow-wrap:anywhere; }
 .probe-table thead { background:var(--panel-alt); color:var(--muted); }
 .probe-table small { display:block; max-width:240px; color:var(--muted); margin-top:5px; line-height:1.5; }
 .probe-table .btn { white-space:nowrap; }
-.error { color:#fca5a5; }.success { color:#86efac; }.notice { color:#fbbf24; }
+.error { color:var(--danger); }.success { color:var(--ok); }.notice { color:var(--warn); }
 @container(max-width:800px) {
   .diagnostic-workspace { grid-template-columns:minmax(0,1fr); gap:14px; }
 }

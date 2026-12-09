@@ -9,28 +9,16 @@
             <span v-if="!active.enabled" class="badge badge-medium">已停用</span>
           </span>
         </div>
-        <div class="row-gap">
-          <button class="btn" :disabled="snapshotBusy || !active" @click="takeSnapshot">{{ snapshotBusy ? '抓拍中…' : '抓拍' }}</button>
-          <details v-if="active" class="camera-tools">
-            <summary>设备操作</summary>
-            <div class="row-gap">
-              <button class="btn" @click="openEdit">编辑摄像头</button>
-              <button class="btn" @click="openAdd">添加摄像头</button>
-              <button v-if="store.streams.length > 1" class="btn" @click="removeStream">删除摄像头</button>
-            </div>
-          </details>
-          <button v-else class="btn btn-primary" @click="openAdd">添加摄像头</button>
-        </div>
+        <span v-if="active" :class="['badge', videoReady || imgLoaded || shownFrame ? 'badge-ok' : 'badge-medium']">
+          {{ resumingLive || frameStale || (shownFrame && detectionFrameStatus === 'stale') ? '恢复中' : videoReady || imgLoaded || shownFrame ? '画面已连接' : '等待画面' }}
+        </span>
       </div>
-
-      <CameraPicker v-if="store.streams.length" class="live-camera-picker" :cameras="store.streams"
-        :selected-id="store.activeStreamId" label="切换摄像头" @select="selectStream" />
 
       <div v-if="active?.calibration_stale" class="stale-banner">
         ⚠️ 检测到云台已转动，当前标定区域可能偏移，请前往 <RouterLink to="/calibration" style="text-decoration:underline">区域标定</RouterLink> 重新确认！
       </div>
 
-      <div ref="videoBoxRef" class="video-box">
+      <div v-show="active" ref="videoBoxRef" class="video-box">
         <canvas ref="heldFrameRef" v-show="holdingFrame && !videoReady && !imgLoaded" class="video-img held-frame" aria-hidden="true" />
         <video
           v-for="player in videoPlayers"
@@ -59,9 +47,10 @@
         </template>
         <div v-if="!videoReady && !shownFrame && !imgLoaded" class="video-loading" role="status">
           {{ holdingFrame ? '正在恢复实时画面…' : liveError || (active?.internal_rtsp_url.startsWith('mock://') ? '正在加载测试画面…' : '正在连接摄像头，等待真实画面…') }}
+          <span v-if="lastFrameAt" class="last-frame">上次收到画面 {{ frameTimeLabel }}</span>
         </div>
         <div v-else-if="resumingLive || (shownFrame && detectionFrameStatus === 'stale') || (imgLoaded && frameStale)" class="preview-recovering" role="status">
-          画面暂未更新，正在恢复…
+          画面暂未更新，正在恢复…<span v-if="lastFrameAt" class="last-frame">上次收到画面 {{ frameTimeLabel }}</span>
         </div>
         <div v-if="showDetectionBoxes && shownFrame && boxes.length" class="det-overlay" :style="overlayStyle">
           <div v-for="d in boxes" :key="d.event_id" class="det-box" :class="'det-' + d.type.toLowerCase()" :style="boxStyle(d)">
@@ -79,7 +68,7 @@
           <polygon
             v-for="zone in visibleCalibrationZones"
             :key="zone.id"
-            :points="zone.points.map((point) => point.join(',')).join(' ')"
+            :points="zone.points.map((point: number[]) => point.join(',')).join(' ')"
             :fill="zoneColor(zone.type, 0.18)"
             :stroke="zoneColor(zone.type, 0.95)"
             stroke-width="0.003"
@@ -93,7 +82,27 @@
           </label>
         </div>
       </div>
-      <div class="preview-controls">
+      <div v-if="!active" class="live-empty">
+        <p class="muted">{{ streamListError || '暂无摄像头，添加设备后可查看实时画面。' }}</p>
+        <button v-if="streamListError" class="btn" @click="loadCameraList">重试加载</button>
+        <button v-else class="btn btn-primary" @click="openAdd">添加摄像头</button>
+      </div>
+      <div v-if="active" class="live-actions">
+        <CameraPicker class="live-camera-picker" :cameras="store.streams"
+          :selected-id="store.activeStreamId" label="切换摄像头" @select="selectStream" />
+        <button class="btn" :disabled="snapshotBusy" @click="takeSnapshot">{{ snapshotBusy ? '抓拍中…' : '抓拍' }}</button>
+        <button v-if="canFullscreen" class="btn" @click="fullscreen">全屏</button>
+        <details class="camera-tools">
+          <summary>设备操作</summary>
+          <div class="row-gap">
+            <button class="btn" @click="openEdit">编辑摄像头</button>
+            <button class="btn" @click="openAdd">添加摄像头</button>
+            <button v-if="store.streams.length > 1" class="btn" @click="removeStream">删除摄像头</button>
+            <RouterLink class="btn" :to="{ name: 'stream-relay', query: { stream_id: active.id } }">中转诊断</RouterLink>
+          </div>
+        </details>
+      </div>
+      <div v-if="active" class="preview-controls">
         <label class="box-toggle">
           <input v-model="showDetectionBoxes" type="checkbox" />
           显示检测框
@@ -102,7 +111,7 @@
           <input v-model="showCalibrationRegions" type="checkbox" />
           显示标定区域
         </label>
-        <span class="muted overlay-hint" role="status">{{ detectionOverlayHint }}</span>
+        <span v-if="showDetectionBoxes" class="muted overlay-hint" role="status">{{ detectionOverlayHint }}</span>
         <span v-if="showCalibrationRegions" class="muted overlay-hint" role="status">{{ calibrationOverlayHint }}</span>
       </div>
       <div v-if="snapshotError" class="snapshot-error" role="alert">{{ snapshotError }}</div>
@@ -110,17 +119,16 @@
           {{ videoError }}{{ imgLoaded ? (frameStale ? ' 实时帧暂未更新。' : ' 当前使用实时帧预览。') : frameUnavailable ? ' 暂时也没有可用的实时帧，正在重试。' : ' 正在尝试实时帧预览。' }}
       </div>
 
-      <div v-if="telemetry" class="telemetry-bar">
-        <span>分析服务: <strong :class="telemetry.analyzer?.status === 'ok' ? 'ok-txt' : ''">{{ telemetry.analyzer?.status }}</strong></span>
-        <span>分析状态: <strong :class="active?.analysis_active ? 'ok-txt' : 'stopped-txt'">{{ active?.analysis_active ? '运行中' : '已停止' }}</strong></span>
-        <span>帧率: <strong>{{ telemetry.analyzer?.details?.decode_fps || '0' }} fps</strong></span>
-        <span>已处理帧（会话启动以来）: <strong>{{ telemetry.analyzer?.details?.frames_processed || '0' }}</strong></span>
-        <span>模型状态: <strong>{{ analyzerModelStatus }}</strong></span>
-        <span>媒体模式: <strong>{{ telemetry.media?.details?.mode || '未知' }}</strong></span>
-      </div>
-
-      <details class="card stream-info-card">
-        <summary>视频流详细信息</summary>
+      <details v-if="active" class="card stream-info-card">
+        <summary>视频与分析诊断</summary>
+        <div v-if="telemetry" class="telemetry-bar">
+          <span>分析服务: <strong :class="telemetry.analyzer?.status === 'ok' ? 'ok-txt' : ''">{{ telemetry.analyzer?.status }}</strong></span>
+          <span>分析状态: <strong :class="active?.analysis_active ? 'ok-txt' : 'stopped-txt'">{{ active?.analysis_active ? '运行中' : '已停止' }}</strong></span>
+          <span>帧率: <strong>{{ telemetry.analyzer?.details?.decode_fps || '0' }} fps</strong></span>
+          <span>已处理帧（会话启动以来）: <strong>{{ telemetry.analyzer?.details?.frames_processed || '0' }}</strong></span>
+          <span>模型状态: <strong>{{ analyzerModelStatus }}</strong></span>
+          <span>媒体模式: <strong>{{ telemetry.media?.details?.mode || '未知' }}</strong></span>
+        </div>
         <div class="top-bar">
           <div>
             <div class="muted info-caption">播放器与媒体链路实时采样，切换摄像头后自动刷新</div>
@@ -234,76 +242,128 @@
       </div>
     </div>
 
-    <div class="side-col">
-      <div class="card">
-        <h2>值守模式</h2>
-        <div class="mode-grid">
-          <button
-            v-for="m in modes"
-            :key="m.id"
-            :class="['btn', active?.mode === m.id ? 'btn-primary' : '']"
-            @click="switchMode(m.id)"
-          >{{ m.label }}</button>
-        </div>
+    <aside class="live-sidebar" aria-label="摄像头控制与最近告警">
+      <div v-if="active" class="card camera-controls">
+        <section aria-labelledby="duty-mode-title">
+          <h2 id="duty-mode-title">值守模式</h2>
+          <div class="mode-grid">
+            <button v-for="mode in modes" :key="mode.id" type="button" class="btn"
+              :aria-pressed="active.mode === mode.id" :disabled="modeUpdating" @click="switchMode(mode.id)">{{ mode.label }}</button>
+          </div>
+          <p v-if="modeError" class="snapshot-error control-feedback" role="alert">{{ modeError }}</p>
+        </section>
+
+        <section v-if="active.internal_rtsp_url.startsWith('xiaomi://')" aria-label="小米摄像头预置位">
+          <XiaomiPresetManager :camera="active" compact @pointing-changed="xiaomiPointingChanged" />
+          <RouterLink class="control-link" :to="{ name: 'cameras', query: { stream_id: active.id } }">管理预置位</RouterLink>
+        </section>
+        <section v-else aria-labelledby="ptz-title">
+          <header class="control-heading">
+            <h2 id="ptz-title">云台控制 <small>ONVIF</small></h2>
+            <button type="button" class="btn stop-motion" @click="sendPTZ('stop')">停止</button>
+          </header>
+          <div class="ptz-controls">
+            <div class="ptz-pad" role="group" aria-label="云台方向">
+              <button v-for="direction in ptzDirections" :key="direction.command" type="button" class="btn"
+                :class="'ptz-' + direction.command" :aria-label="direction.label" :title="direction.label"
+                @click="sendPTZ(direction.command)">
+                <NavIcon :path="direction.icon" />
+                <span v-if="direction.command === 'home'">归位</span>
+              </button>
+            </div>
+            <div class="ptz-presets" role="group" aria-label="快速预置位">
+              <div class="preset-buttons">
+                <template v-if="presets.length">
+                  <button v-for="preset in presets" :key="preset.preset_id" type="button" class="btn"
+                    @click="gotoNamedPreset(preset.preset_id)">{{ preset.name }}</button>
+                </template>
+                <template v-else>
+                  <button type="button" class="btn" @click="sendPTZ('preset', 1)">预置位 1</button>
+                  <button type="button" class="btn" @click="sendPTZ('preset', 2)">预置位 2</button>
+                </template>
+              </div>
+              <RouterLink class="control-link" :to="{ name: 'cameras', query: { stream_id: active.id } }">管理预置位</RouterLink>
+            </div>
+          </div>
+          <p v-if="ptzMsg" class="control-feedback" :class="ptzFailed ? 'snapshot-error' : 'muted'" :role="ptzFailed ? 'alert' : 'status'">{{ ptzMsg }}</p>
+        </section>
+
+        <section aria-labelledby="live-analysis-title">
+          <header class="control-heading">
+            <h2 id="live-analysis-title">智能分析</h2>
+            <span :class="['badge', active.analysis_active ? 'badge-ok' : 'analysis-stopped']" role="status">
+              {{ analysisActionBusy ? '更新中…' : active.analysis_active ? '运行中' : '已停止' }}
+            </span>
+          </header>
+          <div class="analysis-actions">
+            <p class="muted">停止分析后，直播与录像继续。</p>
+            <button type="button" :class="['btn', active.analysis_active ? '' : 'btn-primary']" :disabled="analysisActionBusy"
+              @click="toggleAnalysis(!active.analysis_active)">{{ active.analysis_active ? '停止分析' : '开始分析' }}</button>
+          </div>
+          <p v-if="analysisActionError" class="snapshot-error control-feedback" role="alert">{{ analysisActionError }}</p>
+        </section>
       </div>
 
-      <div v-if="active?.internal_rtsp_url.startsWith('xiaomi://')" class="card">
-        <XiaomiPresetManager :camera="active" compact @pointing-changed="xiaomiPointingChanged" />
-        <RouterLink to="/cameras" class="muted">管理预置位 →</RouterLink>
-      </div>
-      <div v-else class="card">
-        <h2>云台控制 (ONVIF PTZ)</h2>
-        <div class="ptz-pad">
-          <div></div><button class="btn" @click="sendPTZ('up')">▲ 上</button><div></div>
-          <button class="btn" @click="sendPTZ('left')">◀ 左</button>
-          <button class="btn" @click="sendPTZ('home')">⌖ 归位</button>
-          <button class="btn" @click="sendPTZ('right')">▶ 右</button>
-          <div></div><button class="btn" @click="sendPTZ('down')">▼ 下</button><div></div>
-        </div>
-        <div class="row-gap" style="margin-top:8px">
-          <template v-if="presets.length">
-            <button
-              v-for="p in presets"
-              :key="p.preset_id"
-              class="btn mini-btn"
-              @click="gotoNamedPreset(p.preset_id)"
-            >{{ p.name }}</button>
-          </template>
-          <template v-else>
-            <button class="btn mini-btn" @click="sendPTZ('preset', 1)">预置位1</button>
-            <button class="btn mini-btn" @click="sendPTZ('preset', 2)">预置位2</button>
-          </template>
-          <button class="btn mini-btn" @click="sendPTZ('stop')">停止</button>
-          <RouterLink to="/cameras" class="muted" style="font-size:12px;margin-left:auto;text-decoration:underline">管理预置位 →</RouterLink>
-        </div>
-        <div v-if="ptzMsg" class="muted" style="margin-top:8px;font-size:12px">{{ ptzMsg }}</div>
-      </div>
-
-      <div class="card">
-        <h2>智能分析</h2>
-        <div class="row-gap">
-          <span>分析状态: <strong :class="active?.analysis_active ? 'ok-txt' : 'stopped-txt'">{{ active?.analysis_active ? '运行中' : '已停止' }}</strong></span>
-          <button v-if="active?.analysis_active" class="btn btn-danger" :disabled="analysisActionBusy" @click="toggleAnalysis(false)">⏹ 停止分析</button>
-          <button v-else class="btn btn-primary" :disabled="analysisActionBusy" @click="toggleAnalysis(true)">▶ 开始分析</button>
-        </div>
-        <p v-if="analysisActionError" class="snapshot-error" role="alert">{{ analysisActionError }}</p>
-        <div class="muted" style="font-size:12px;margin-top:8px">停止分析会释放解码和检测资源，继续直播与录像</div>
-      </div>
-    </div>
+      <section class="card live-alerts" aria-labelledby="live-alerts-title">
+        <header><h2 id="live-alerts-title">最近告警</h2><RouterLink to="/events">全部事件 ›</RouterLink></header>
+        <p v-if="recentAlertsLoading" class="muted" role="status">正在加载告警…</p>
+        <p v-if="recentAlertsError" class="snapshot-error" role="alert">{{ recentAlertsError }}
+          <button class="btn" @click="loadRecentAlerts">重试</button>
+        </p>
+        <p v-else-if="!recentAlertsLoading && !recentAlerts.length" class="muted">暂无告警事件</p>
+        <ul v-if="recentAlerts.length">
+          <li v-for="event in recentAlerts" :key="event.id">
+            <RouterLink :to="eventLink(event.id)">
+              <div><strong>{{ event.rule_name || eventTypeName(event.event_type) }}</strong>
+                <span :class="['badge', `badge-${event.severity}`]">{{ severityLabels[event.severity] }}</span></div>
+              <div class="alert-meta">
+                <span class="muted">{{ store.streams.find(camera => camera.id === event.stream_id)?.name || event.stream_id }}</span>
+                <time class="muted">{{ new Date(event.occurred_at).toLocaleString('zh-CN') }}</time>
+              </div>
+            </RouterLink>
+          </li>
+        </ul>
+      </section>
+    </aside>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, shallowReactive, watch, type ComponentPublicInstance } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { eventLink } from '../router/navigation'
+import { eventTypeName, severityLabels } from '../utils/eventLabels'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, type AnalyzerRuntimeStatus, type AnalyzerSessionStatus, type DetectionEvent, type StreamPreset } from '../api/client'
 import CameraPicker from '../components/CameraPicker.vue'
+import NavIcon from '../components/NavIcon.vue'
 import XiaomiPresetManager from '../components/XiaomiPresetManager.vue'
 import { useButlerStore } from '../stores/butler'
 
 const store = useButlerStore()
 const route = useRoute()
+const router = useRouter()
 const active = computed(() => store.activeStream)
+const streamListError = ref('')
+const lastFrameAt = ref(0)
+const frameTimeLabel = computed(() => new Date(lastFrameAt.value).toLocaleTimeString('zh-CN', { hour12: false }))
+const recentAlerts = computed(() => store.events.slice(0, 6))
+const recentAlertsLoading = ref(false)
+const recentAlertsError = ref('')
+const canFullscreen = typeof document !== 'undefined' && document.fullscreenEnabled
+
+async function loadRecentAlerts() {
+  if (recentAlertsLoading.value) return
+  recentAlertsLoading.value = true
+  recentAlertsError.value = ''
+  try { await store.loadEvents({ page_size: '6' }) }
+  catch { if (mounted) recentAlertsError.value = '无法加载最近告警。' }
+  finally { recentAlertsLoading.value = false }
+}
+
+async function fullscreen() {
+  try { await videoBoxRef.value?.requestFullscreen() }
+  catch { snapshotError.value = '当前无法进入全屏。' }
+}
 const frameUrl = ref('')
 const imgLoaded = ref(false)
 const frameStale = ref(false)
@@ -329,6 +389,10 @@ const videoBoxRef = ref<HTMLElement | null>(null)
 const previewSize = ref({ width: 0, height: 0 })
 let previewObserver: ResizeObserver | undefined
 const ptzMsg = ref('')
+const ptzFailed = ref(false)
+let ptzSequence = 0
+const modeUpdating = ref(false)
+const modeError = ref('')
 const presets = ref<StreamPreset[]>([])
 const telemetry = ref<any>(null)
 const analyzerRuntime = ref<AnalyzerRuntimeStatus | null>(null)
@@ -435,10 +499,18 @@ function measurePreview() {
 }
 
 const modes = [
-  { id: 'home', label: '🏠 在家照护' },
-  { id: 'away', label: '🛡️ 无人值守' },
-  { id: 'pet', label: '🐾 宠物模式' },
-  { id: 'night', label: '🌙 夜间加强' },
+  { id: 'home', label: '在家照护' },
+  { id: 'away', label: '无人值守' },
+  { id: 'pet', label: '宠物模式' },
+  { id: 'night', label: '夜间加强' },
+]
+
+const ptzDirections = [
+  { command: 'up', label: '向上', icon: 'm6 15 6-6 6 6' },
+  { command: 'left', label: '向左', icon: 'm15 6-6 6 6 6' },
+  { command: 'home', label: '归位', icon: 'M18 12a6 6 0 1 1-12 0 6 6 0 0 1 12 0ZM12 3v4m0 10v4M3 12h4m10 0h4' },
+  { command: 'right', label: '向右', icon: 'm9 6 6 6-6 6' },
+  { command: 'down', label: '向下', icon: 'm6 9 6 6 6-6' },
 ]
 
 function setVideoElement(id: number, element: Element | ComponentPublicInstance | null) {
@@ -529,6 +601,7 @@ function onVideoLoaded(player: LiveVideo, event: Event) {
   const previous = videoPlayers.value[0]
   if (previous && previous.id !== player.id) removeVideoPlayer(previous.id)
   videoReady.value = true
+  lastFrameAt.value = Date.now()
   if (resumingLive.value) clearAnalyzedPreview()
   clearHeldFrame()
   stopFramePreview()
@@ -570,6 +643,7 @@ function updateVideoStats() {
       }
     }
   }
+  if (video.currentTime !== videoStats.value.currentTime && video.readyState >= 2) lastFrameAt.value = Date.now()
   videoStats.value = {
     ...videoStats.value,
     width: video.videoWidth,
@@ -656,6 +730,7 @@ function onFrameLoaded(event: Event) {
   frameUrl.value = ''
   void nextTick(() => URL.revokeObjectURL(url))
   imgLoaded.value = true
+  lastFrameAt.value = Date.now()
   frameStale.value = false
   if (frameStaleTimer !== undefined) window.clearTimeout(frameStaleTimer)
   frameStaleTimer = window.setTimeout(() => {
@@ -915,7 +990,12 @@ async function refreshToken(warmVideo = false) {
   const switched = lastStreamId !== streamId
   lastStreamId = streamId
   if (switched) {
+    lastFrameAt.value = 0
+    snapshotError.value = ''
     analysisActionError.value = ''
+    modeError.value = ''
+    ptzMsg.value = ''
+    ptzSequence++
     videoStats.value = { width: 0, height: 0, fps: 0, dropped: 0, total: 0, bufferAhead: 0, bitrateKbps: 0, currentTime: 0 }
     previousQuality = { time: 0, total: 0 }
     videoError.value = ''
@@ -967,19 +1047,40 @@ async function refreshToken(warmVideo = false) {
 }
 
 function selectStream(streamId: string) {
-  if (streamId === store.activeStreamId || !store.streams.some(stream => stream.id === streamId)) return
-  store.activeStreamId = streamId
+  store.rememberStream(streamId)
+  if (route.query.stream_id && route.query.stream_id !== streamId) {
+    const { stream_id, ...query } = route.query
+    void router.replace({ name: 'live', query, hash: route.hash })
+  }
+}
+
+function applyLinkedStream() {
+  const id = typeof route.query.stream_id === 'string' ? route.query.stream_id : ''
+  if (store.streams.some(stream => stream.id === id)) {
+    store.activeStreamId = id
+  } else {
+    store.activeStreamId = store.streams.find(stream => stream.id === store.preferredStreamId)?.id
+      || store.streams.find(stream => stream.enabled)?.id || store.streams[0]?.id || ''
+  }
+}
+
+async function loadCameraList() {
+  streamListError.value = ''
+  try { await store.loadStreams() }
+  catch { if (mounted) streamListError.value = '无法读取摄像头列表，请检查连接。' }
+  if (mounted) applyLinkedStream()
 }
 
 async function takeSnapshot() {
   if (!active.value || snapshotBusy.value) return
   snapshotBusy.value = true
   snapshotError.value = ''
+  const streamId = active.value.id
   try {
-    const res = await api.getSnapshot(active.value.id)
-    snapPreview.value = res.snapshot_url
+    const res = await api.getSnapshot(streamId)
+    if (mounted && store.activeStreamId === streamId) snapPreview.value = res.snapshot_url
   } catch {
-    snapshotError.value = '抓拍失败：当前没有可用的清晰画面，请稍后重试。'
+    if (mounted && store.activeStreamId === streamId) snapshotError.value = '抓拍失败：当前没有可用的清晰画面，请稍后重试。'
   } finally {
     snapshotBusy.value = false
   }
@@ -1032,16 +1133,51 @@ async function onStreamSourceChanged() {
 }
 
 async function switchMode(mode: string) {
-  if (!active.value) return
-  await api.setMode(active.value.id, mode)
-  await store.loadStreams()
+  if (!active.value || active.value.mode === mode || modeUpdating.value) return
+  const id = active.value.id
+  modeUpdating.value = true
+  modeError.value = ''
+  try {
+    await api.setMode(id, mode)
+    await store.loadStreams()
+  } catch {
+    if (active.value?.id === id) modeError.value = '无法更新值守模式，请重试。'
+  } finally {
+    modeUpdating.value = false
+  }
 }
 
-async function sendPTZ(cmd: string, presetId = 0) {
+async function runPTZ(action: (id: string) => Promise<{ ok: boolean; message: string }>) {
   if (!active.value) return
-  const res = await api.ptz(active.value.id, cmd, presetId)
-  ptzMsg.value = res.message
-  await store.loadStreams()
+  const id = active.value.id
+  const sequence = ++ptzSequence
+  const isCurrent = () => mounted && sequence === ptzSequence && active.value?.id === id
+  ptzMsg.value = ''
+  try {
+    const result = await action(id)
+    if (isCurrent()) {
+      ptzFailed.value = !result.ok
+      ptzMsg.value = result.message
+    }
+  } catch {
+    if (isCurrent()) {
+      ptzFailed.value = true
+      ptzMsg.value = '云台操作失败，请检查摄像头连接后重试。'
+    }
+    return
+  }
+  if (!mounted) return
+  try { await store.loadStreams() }
+  catch {
+    if (isCurrent()) {
+      ptzFailed.value = true
+      ptzMsg.value = ptzMsg.value ? `${ptzMsg.value} · 摄像头状态刷新失败` : '摄像头状态刷新失败'
+    }
+  }
+}
+
+function sendPTZ(cmd: string, presetId = 0) {
+  return runPTZ(id => api.ptz(id, cmd, presetId))
 }
 
 async function loadPresets() {
@@ -1063,11 +1199,8 @@ function xiaomiPointingChanged() {
   void store.loadStreams()
 }
 
-async function gotoNamedPreset(pid: number) {
-  if (!active.value) return
-  const res = await api.gotoPreset(active.value.id, pid)
-  ptzMsg.value = res.message
-  await store.loadStreams()
+function gotoNamedPreset(pid: number) {
+  return runPTZ(id => api.gotoPreset(id, pid))
 }
 
 async function toggleAnalysis(enabled: boolean) {
@@ -1140,6 +1273,7 @@ function showAnalyzedFrame(frame: AnalyzedFrame, event: Event) {
   }
   const first = !shownFrame.value || resumingLive.value
   shownFrameID.value = frame.id
+  lastFrameAt.value = Date.now()
   analyzedFrames.value = [frame]
   clearAnalyzedFallbackTimer()
   resumingLive.value = false
@@ -1443,18 +1577,22 @@ onMounted(async () => {
   frameTimer = window.setInterval(frameTick, 900)
   stallTimer = window.setInterval(checkVideoStall, 2000)
   metricsTimer = window.setInterval(updateVideoStats, 1000)
-  await store.loadStreams()
+  void loadRecentAlerts()
+  if (!store.streamsLoaded) await loadCameraList()
   if (!mounted) return
-  if (typeof route.query.stream_id === 'string') selectStream(route.query.stream_id)
-  await refreshToken()
+  // The watcher handles a linked camera change. Only start here when the target stays the same.
+  const initial = store.activeStreamId
+  applyLinkedStream()
+  if (initial === store.activeStreamId && !tokenController) await refreshToken()
   if (!mounted) return
   await loadTelemetry()
   loadDetections()
 })
 
 watch(() => store.activeStreamId, () => { void refreshToken() }, { flush: 'sync' })
-watch(() => route.query.stream_id, id => {
-  if (typeof id === 'string') selectStream(id)
+watch(() => route.query.stream_id, applyLinkedStream)
+watch(() => store.sseConnected, (connected, previous) => {
+  if (connected && !previous && mounted) void loadRecentAlerts()
 })
 watch(showDetectionBoxes, (visible) => {
   try { window.localStorage.setItem('ding-butler.live.show-detection-boxes', String(visible)) } catch { /* Storage may be disabled. */ }
@@ -1492,7 +1630,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.live-grid { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 20px; align-items: start; }
+.live-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
 .player-card { min-width: 0; overflow-wrap: anywhere; }
 .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap; }
 .header-row > div { min-width: 0; max-width: 100%; }
@@ -1501,9 +1639,23 @@ onUnmounted(() => {
   background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; width: 100%; min-width: 0; max-width: 100%;
 }
 .header-row .select { width: auto; max-width: min(240px, 100%); }
-.live-camera-picker { margin-bottom: 12px; }
+.live-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: start; margin-top: 12px; }
+.live-camera-picker { flex: 1 1 170px; min-width: 0; }
+.live-sidebar { display: grid; gap: 14px; min-width: 0; align-items: start; }
+.live-alerts header, .live-alerts li a > div, .control-heading {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; justify-content: space-between;
+}
+.live-alerts h2, .camera-controls h2 { margin: 0; font-size: 16px; }
+.live-alerts header a { color: var(--accent); font-size: 14px; }
+.live-alerts ul { list-style: none; padding: 0; margin: 10px 0 0; }
+.live-alerts li a { display: grid; gap: 3px; padding: 10px 0; border-top: 1px solid var(--border); }
+.live-alerts .alert-meta { justify-content: flex-start; font-size: 12px; }
+.live-alerts li a:hover { color: var(--accent); }
+.live-empty { padding: 18px 0; }
+.video-box:fullscreen { background: var(--media-background); border: 0; border-radius: 0; max-height: none; }
+
 .video-box {
-  position: relative; background: #020617; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9;
+  position: relative; width: 100%; background: var(--media-background); border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9;
   display: flex; align-items: center; justify-content: center; border: 1px solid var(--border);
 }
 .video-img { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -1511,8 +1663,9 @@ onUnmounted(() => {
 .live-video-pending { opacity: 0; pointer-events: none; }
 .held-frame { position: absolute; inset: 0; }
 .snapshot-error { margin-top: 8px; color: var(--danger); font-size: 13px; }
-.playback-warning { margin-top: 8px; color: var(--warning, var(--muted)); font-size: 13px; }
-.video-loading { position: absolute; color: var(--muted); font-size: 13px; padding: 12px; text-align: center; }
+.playback-warning { margin-top: 8px; color: var(--warn); font-size: 13px; }
+.video-loading { position: absolute; color: var(--media-text); font-size: 14px; padding: 12px; text-align: center; }
+.last-frame { display: block; }
 .preview-recovering { position: absolute; left: 10px; bottom: 10px; z-index: 6; padding: 4px 8px; border-radius: 6px; background: #020617cc; color: #fff; font-size: 12px; }
 .preview-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; font-size: 13px; }
 .box-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; flex-shrink: 0; }
@@ -1531,9 +1684,9 @@ onUnmounted(() => {
 .zone-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zone-toggle span::before { content: ''; display: inline-block; width: 7px; height: 7px; margin: 0 5px 1px 0; border-radius: 50%; background: var(--zone-color, var(--accent)); }
 .det-box { position: absolute; border: 2px solid; border-radius: 4px; box-sizing: border-box; }
-.det-box.det-pet { border-color: #f59e0b; }
-.det-box.det-person { border-color: #38bdf8; }
-.det-box.det-fire { border-color: #ef4444; }
+.det-box.det-pet { border-color: var(--warn); }
+.det-box.det-person { border-color: var(--accent); }
+.det-box.det-fire { border-color: var(--danger); }
 .det-box.det-smoke { border-color: #c4b5fd; }
 .det-label { position: absolute; top: 0; left: 0; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 2px; white-space: nowrap; }
 .telemetry-bar {
@@ -1541,7 +1694,7 @@ onUnmounted(() => {
   background: var(--panel-alt); border-radius: 8px; font-size: 12px; color: var(--muted);
 }
 .telemetry-bar strong { color: var(--text); }
-.stream-info-card { margin-top: 14px; padding: 14px; background: var(--panel-alt); }
+.stream-info-card { margin-top: 12px; padding: 10px 0 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; box-shadow: none; background: transparent; }
 .info-caption { margin-top: 4px; font-size: 12px; }
 .info-link { flex-shrink: 0; font-size: 12px; text-decoration: underline; }
 .stream-info-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
@@ -1556,14 +1709,40 @@ onUnmounted(() => {
 .ok-txt { color: var(--ok) !important; }
 .stopped-txt { color: var(--warn) !important; }
 .stale-banner {
-  background: rgba(245,158,11,.15); border: 1px solid var(--warn); color: #fde68a;
+  background: rgba(245,158,11,.15); border: 1px solid var(--warn); color: var(--warn);
   padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px;
 }
-.side-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.side-col > .card { min-width: 0; overflow-wrap: anywhere; }
-.mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.ptz-pad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.mode-grid .btn, .ptz-pad .btn { min-width: 0; padding-inline: 8px; white-space: normal; }
+.camera-controls { padding: 0; overflow-wrap: anywhere; }
+.camera-controls > section { padding: 12px 14px; }
+.camera-controls > section + section { border-top: 1px solid var(--border); }
+.camera-controls .btn { min-height: 44px; font-size: 13px; }
+.mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+.mode-grid .btn { min-width: 0; padding-inline: 6px; }
+.mode-grid .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); color: var(--accent); font-weight: 650; }
+.control-heading small { color: var(--muted); font-size: 11px; font-weight: 500; margin-left: 3px; }
+.ptz-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; margin-top: 8px; }
+.ptz-pad {
+  display: grid; grid-template-areas: ". up ." "left home right" ". down .";
+  grid-template-columns: repeat(3, 44px); grid-auto-rows: 44px; gap: 4px;
+}
+.ptz-pad .btn { display: grid; align-content: center; justify-items: center; padding: 0; border-radius: 9px; }
+.ptz-up { grid-area: up; }
+.ptz-left { grid-area: left; }
+.ptz-right { grid-area: right; }
+.ptz-down { grid-area: down; }
+.ptz-home { grid-area: home; background: var(--selected); color: var(--accent); }
+.ptz-home svg { width: 16px; height: 16px; }
+.ptz-home span { font-size: 10px; }
+.stop-motion { background: var(--panel); color: var(--muted); }
+.ptz-presets { flex: 1 1 96px; min-width: 0; display: grid; gap: 4px; }
+.preset-buttons { display: grid; gap: 4px; max-height: 136px; overflow-y: auto; padding: 3px; scrollbar-width: thin; }
+.preset-buttons .btn { min-width: 0; padding: 5px 8px; overflow-wrap: anywhere; }
+.control-link { display: inline-flex; align-items: center; justify-self: start; min-height: 36px; color: var(--accent); font-size: 13px; }
+.control-link:hover { text-decoration: underline; }
+.analysis-stopped { background: var(--panel-alt); color: var(--muted); }
+.analysis-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; margin-top: 8px; }
+.analysis-actions p, .control-feedback { margin: 0; font-size: 12px; }
+.control-feedback { margin-top: 6px; }
 .add-box { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; min-width: 0; }
 .disc-list { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -1572,25 +1751,27 @@ onUnmounted(() => {
 .modal-mask {
   --modal-pad-top: max(12px, env(safe-area-inset-top, 0px));
   --modal-pad-bottom: max(12px, env(safe-area-inset-bottom, 0px));
-  position: fixed; inset: 0; background: rgba(0,0,0,.72); display: flex; align-items: center; justify-content: center; z-index: 120;
+  position: fixed; inset: 0; background: var(--modal-overlay); display: flex; align-items: center; justify-content: center; z-index: 120;
   padding: var(--modal-pad-top) max(12px, env(safe-area-inset-right, 0px)) var(--modal-pad-bottom) max(12px, env(safe-area-inset-left, 0px));
 }
 .modal-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; width: min(680px, 100%); min-width: 0; max-height: calc(100vh - var(--modal-pad-top) - var(--modal-pad-bottom)); max-height: calc(100dvh - var(--modal-pad-top) - var(--modal-pad-bottom)); overflow-y: auto; overscroll-behavior: contain; }
 .modal-card img { display: block; max-height: 70vh; object-fit: contain; }
 .muted { color: var(--muted); }
-.side-col h2 { margin: 0 0 12px; font-size: 16px; }
-@media (max-width: 1200px) {
-  .live-grid { grid-template-columns: minmax(0, 1fr); }
-  .side-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .side-col > .card:last-child { grid-column: 1 / -1; }
+@media (min-width: 1000px) {
+  .live-grid { grid-template-columns: minmax(0, 1fr) clamp(290px, 23%, 370px); }
+  .live-camera-picker { flex: 0 1 280px; }
+  .video-box { max-height: 67svh; }
+}
+@media (650px <= width < 1000px) {
+  .live-sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live-sidebar > :only-child { grid-column: 1 / -1; }
 }
 @media (max-width: 640px) {
   .live-grid { gap: 12px; }
   .header-row { align-items: flex-start; }
   .header-row > .row-gap { width: 100%; }
   .header-row .select { width: 100%; max-width: none; flex-basis: 100%; }
-  .side-col, .add-box { grid-template-columns: minmax(0, 1fr); }
-  .side-col { gap: 12px; }
+  .add-box { grid-template-columns: minmax(0, 1fr); }
   .telemetry-bar { gap: 8px 12px; }
   .stream-info-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .modal-card { padding: 14px; }

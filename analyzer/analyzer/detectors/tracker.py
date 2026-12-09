@@ -17,10 +17,12 @@ class Track:
         "centers",
         "posture",
         "last_posture_ts",
+        "observation",
     )
 
     def __init__(self, tid: int, det: dict, now: float) -> None:
         self.tid = tid
+        self.observation = det
         self.cls = int(det["cls"])
         self.bbox = list(det["bbox"])
         self.score = float(det["score"])
@@ -43,10 +45,12 @@ class Track:
 class SimpleTracker:
     """Lightweight IoU + center-distance fallback tracker for multi-fps streams."""
 
-    def __init__(self, iou_th: float = 0.3, max_misses: float = 1.5, min_hits: int = 2) -> None:
+    def __init__(self, iou_th: float = 0.3, max_misses: float = 1.5, min_hits: int = 2, conservative: bool = False) -> None:
         self.iou_th = iou_th
         self.max_misses = max_misses
         self.min_hits = min_hits
+        self.conservative = conservative
+        self.observed: list[Track] = []
         self.tracks: Dict[int, Track] = {}
         self._next_id = 1
 
@@ -64,6 +68,7 @@ class SimpleTracker:
 
     def reset(self) -> None:
         self.tracks.clear()
+        self.observed = []
         self._next_id = 1
 
     def update(self, dets: List[dict], now: Optional[float] = None) -> List[Track]:
@@ -74,6 +79,46 @@ class SimpleTracker:
             if now - self.tracks[tid].last_seen > self.max_misses:
                 del self.tracks[tid]
         unmatched = list(range(len(dets)))
+        observed: list[Track] = []
+        if self.conservative:
+            # Keep ambiguous overlaps independent instead of selecting a target
+            # based on detection order. Project the latest observed movement.
+            predicted = {t.tid: self._project(t, now) for t in self.tracks.values()}
+            choices = {
+                t.tid: [i for i, det in enumerate(dets)
+                        if det["cls"] == t.cls and self._iou(predicted[t.tid], det["bbox"]) > self.iou_th]
+                for t in self.tracks.values()
+            }
+            for tid, candidates in choices.items():
+                if len(candidates) == 1 and sum(candidates[0] in other for other in choices.values()) == 1:
+                    i = candidates[0]
+                    unmatched.remove(i)
+                    track = self.tracks[tid]
+                    self._refresh(track, dets[i], now)
+                    observed.append(track)
+        else:
+            observed = self._associate(dets, unmatched, now)
+
+        for di in unmatched:
+            t = Track(self._next_id, dets[di], now)
+            self._next_id += 1
+            self.tracks[t.tid] = t
+            observed.append(t)
+
+        self.observed = observed
+        return [t for t in self.tracks.values() if t.hits >= self.min_hits and t in observed]
+
+    @staticmethod
+    def _project(t: Track, now: float) -> list[float]:
+        if len(t.centers) < 2 or now - t.last_seen > 1.5:
+            return t.bbox
+        cx, cy = t.centers[-1]
+        px, py = t.centers[-2]
+        return [t.bbox[0] + cx - px, t.bbox[1] + cy - py,
+                t.bbox[2] + cx - px, t.bbox[3] + cy - py]
+
+    def _associate(self, dets: list[dict], unmatched: list[int], now: float) -> list[Track]:
+        observed = []
 
         for t in list(self.tracks.values()):
             best = None
@@ -87,12 +132,13 @@ class SimpleTracker:
             if best is not None:
                 unmatched.remove(best)
                 self._refresh(t, dets[best], now)
+                observed.append(t)
             else:
                 t.misses = now - t.last_seen
 
         # Center-distance fallback so sudden falls (vertical -> horizontal bbox) preserve track_id
         for t in list(self.tracks.values()):
-            if t.last_seen == now or not unmatched:
+            if t in observed or not unmatched:
                 continue
             x1, y1, x2, y2 = t.bbox
             diag = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
@@ -109,20 +155,13 @@ class SimpleTracker:
             if best is not None:
                 unmatched.remove(best)
                 self._refresh(t, dets[best], now)
+                observed.append(t)
 
-        for di in unmatched:
-            t = Track(self._next_id, dets[di], now)
-            self._next_id += 1
-            self.tracks[t.tid] = t
-
-        for tid in list(self.tracks):
-            if self.tracks[tid].misses > self.max_misses:
-                del self.tracks[tid]
-
-        return [t for t in self.tracks.values() if t.hits >= self.min_hits and t.misses == 0]
+        return observed
 
     @staticmethod
     def _refresh(t: Track, det: dict, now: float) -> None:
+        t.observation = det
         t.bbox = list(det["bbox"])
         t.score = float(det["score"])
         t.hits += 1

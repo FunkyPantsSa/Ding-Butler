@@ -180,6 +180,7 @@ func (c *Consumer) handleMessage(ctx context.Context, msg redis.XMessage) bool {
 }
 
 type rawDetectionPayload struct {
+	Kind       string      `json:"kind"`
 	EventID    string      `json:"event_id"`
 	SessionID  string      `json:"session_id"`
 	StreamID   string      `json:"stream_id"`
@@ -201,6 +202,9 @@ func (c *Consumer) HandleRawDetection(ctx context.Context, rawJSON string) error
 	var p rawDetectionPayload
 	if err := json.Unmarshal([]byte(rawJSON), &p); err != nil {
 		return permanentDetectionError{err}
+	}
+	if p.Kind == rules.AnalysisFrameKind {
+		return c.handleAnalysisFrame(ctx, rawJSON)
 	}
 	if p.StreamID == "" || p.Type == "" {
 		return permanentDetectionError{errors.New("stream_id and type are required")}
@@ -292,18 +296,9 @@ func (c *Consumer) HandleRawDetection(ctx context.Context, rawJSON string) error
 		Payload:            p.Payload,
 	}
 	customCalibration := cal
-	pending, err := c.st.CalibrationPending(ctx, p.StreamID)
+	stale, err := c.calibrationViewBlocked(ctx, p.StreamID, p.WallTimeMS, cal != nil)
 	if err != nil {
 		return err
-	}
-	patrolAway, err := c.st.PatrolViewBlocked(ctx, p.StreamID, p.WallTimeMS)
-	if err != nil {
-		return err
-	}
-	stale := pending || patrolAway
-	if c.rdb != nil && cal != nil {
-		value, redisErr := c.rdb.Get(ctx, "stream:calibration:stale:"+p.StreamID).Result()
-		stale = stale || value == "1" || redisErr != nil && redisErr != redis.Nil
 	}
 	if stale {
 		// Durable pending work also invalidates the spatial baseline when Redis
@@ -339,6 +334,9 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 	if cand.RuleID != "" {
 		identityInput += ":" + cand.RuleID
 	}
+	if cand.MatchIdentity {
+		identityInput = "match:" + cand.DedupKey
+	}
 	identity := sha256.Sum256([]byte(identityInput))
 	beID := "be_" + hex.EncodeToString(identity[:16])
 	be := store.BusinessEvent{
@@ -347,7 +345,7 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 		EventType:         cand.EventType,
 		Severity:          cand.Severity,
 		DedupKey:          cand.DedupKey,
-		DetectionEventIDs: []string{detEventID},
+		DetectionEventIDs: []string{},
 		Summary:           cand.Summary,
 		Status:            "open",
 		OccurredAt:        occurredAt,
@@ -356,6 +354,9 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 		RuleName:          cand.RuleName,
 		RuleVersion:       cand.RuleVersion,
 		TriggerEvidence:   maps.Clone(cand.Evidence),
+	}
+	if detEventID != "" {
+		be.DetectionEventIDs = append(be.DetectionEventIDs, detEventID)
 	}
 	if ids, ok := cand.Evidence["detection_event_ids"].([]string); ok && len(ids) > 0 {
 		be.DetectionEventIDs = ids
@@ -371,9 +372,14 @@ func (c *Consumer) MaterializeBusinessEvent(ctx context.Context, streamID string
 	if be.TriggerEvidence == nil {
 		be.TriggerEvidence = make(map[string]any)
 	}
-	geometry, detectionType, err := c.st.AlertDetectionGeometry(ctx, streamID, detEventID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+	var geometry *store.BBox
+	var detectionType string
+	if detEventID != "" {
+		var err error
+		geometry, detectionType, err = c.st.AlertDetectionGeometry(ctx, streamID, detEventID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 	}
 	evidence := store.AlertSnapshotEvidence{
 		DetectionID: detEventID, BBox: geometry, Type: detectionType,

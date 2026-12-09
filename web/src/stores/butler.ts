@@ -16,11 +16,26 @@ function mergeEvent(previous: BusinessEvent | undefined, update: BusinessEvent):
   return merged
 }
 
+interface EventListBrowsing {
+  stream: string
+  type: string
+  zone?: string
+  highRisk: boolean
+  from: string
+  to: string
+  page: number
+  pageSize: number
+}
+
 export const useButlerStore = defineStore('butler', {
   state: () => ({
     streams: [] as StreamItem[],
-    activeStreamId: 'cam1',
+    activeStreamId: '',
+    preferredStreamId: '',
+    viewerKey: '',
+    streamsLoaded: false,
     events: [] as BusinessEvent[],
+    eventListBrowsing: null as EventListBrowsing | null,
     toasts: [] as BusinessEvent[],
     systemStatus: null as any,
     sseConnected: false,
@@ -39,16 +54,31 @@ export const useButlerStore = defineStore('butler', {
     },
   },
   actions: {
+    setViewer(username: string | null) {
+      const scope = username === null ? 'anonymous' : 'user.' + encodeURIComponent(username)
+      this.viewerKey = 'ding-butler.live.camera.' + scope
+      this.preferredStreamId = ''
+      try { this.preferredStreamId = window.localStorage.getItem(this.viewerKey) || '' } catch { /* Optional preference. */ }
+      this.activeStreamId = this.preferredStreamId
+    },
+    rememberStream(id: string) {
+      if (!this.streams.some(stream => stream.id === id)) return
+      this.preferredStreamId = id
+      this.activeStreamId = id
+      if (!this.viewerKey) return
+      try { window.localStorage.setItem(this.viewerKey, id) } catch { /* Keep the selection for this session. */ }
+    },
     async loadStreams() {
       const generation = this._sessionGeneration
       const sequence = ++this._streamSequence
       const res = await api.getStreams()
       if (generation !== this._sessionGeneration || sequence !== this._streamSequence) return
       this.streams = res.streams || []
-      if (this.streams.length && !this.streams.some((s) => s.id === this.activeStreamId)) {
-        this.activeStreamId = this.streams[0].id
+      this.streamsLoaded = true
+      if (!this.streams.some(stream => stream.id === this.activeStreamId)) {
+        this.activeStreamId = this.streams.find(stream => stream.id === this.preferredStreamId)?.id
+          || this.streams.find(stream => stream.enabled)?.id || this.streams[0]?.id || ''
       }
-      if (!this.streams.length) this.activeStreamId = ''
     },
     async loadEvents(params: Record<string, string> = {}) {
       const generation = this._sessionGeneration
@@ -85,7 +115,8 @@ export const useButlerStore = defineStore('butler', {
         const toastIndex = this.toasts.findIndex((t) => t.id === ev.id)
         if (toastIndex >= 0) this.toasts[toastIndex] = mergeEvent(this.toasts[toastIndex], ev)
         // A clip becoming ready updates the existing event; it is not a new alarm.
-        if (previous || toastIndex >= 0 || ev.clip_status === 'ready' || ev.clip_status === 'failed') return
+        if (previous || toastIndex >= 0 || ev.clip_status === 'ready' || ev.clip_status === 'failed'
+          || ['acked', 'confirmed', 'false_positive'].includes(ev.status)) return
         this.toasts = [merged, ...this.toasts]
         const timer = setTimeout(() => {
           if (generation !== this._sessionGeneration || sequence !== this._sseSequence) return
@@ -106,6 +137,11 @@ export const useButlerStore = defineStore('butler', {
       this._toastTimers.clear()
       this.toasts = []
     },
+    dismissToast(id: string) {
+      clearTimeout(this._toastTimers.get(id))
+      this._toastTimers.delete(id)
+      this.toasts = this.toasts.filter(event => event.id !== id)
+    },
     resetEvents() {
       const connected = Boolean(this._unsubSSE)
       // A new EventSource has no Last-Event-ID, so cleared history cannot be
@@ -120,8 +156,12 @@ export const useButlerStore = defineStore('butler', {
       this.stopSSE()
       this.streams = []
       this.activeStreamId = ''
+      this.preferredStreamId = ''
+      this.viewerKey = ''
+      this.streamsLoaded = false
       this.events = []
       this._eventParams = {}
+      this.eventListBrowsing = null
       this.toasts = []
       this.systemStatus = null
     },

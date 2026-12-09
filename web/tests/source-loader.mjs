@@ -32,6 +32,8 @@ export function loadTypeScript(file, globals = {}) {
 
 // Vue harnesses stub service imports and load shared display logic from source.
 export function requireViewModule(id) {
-  if (id.startsWith('../utils/')) return loadTypeScript(`src/${id.slice(3)}.ts`)
+  if (/^\.\.?\/(?:utils\/|router\/navigation$|theme$)/.test(id)) {
+    return loadTypeScript(`src/${id.replace(/^\.\.?\//, '')}.ts`)
+  }
   return require(id)
 }

@@ -286,8 +286,8 @@ h3 { font-size: 17px; }
 .muted, dt { color: var(--muted); }
 .hint { font-size: 12px; line-height: 1.7; }
 .message { padding: 12px 14px; border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
-.error { background: rgba(239,68,68,.12); border: 1px solid var(--danger); color: #fca5a5; }
-.success { background: rgba(34,197,94,.1); border: 1px solid var(--ok); color: #86efac; }
+.error { background: rgba(239,68,68,.12); border: 1px solid var(--danger); color: var(--danger); }
+.success { background: rgba(34,197,94,.1); border: 1px solid var(--ok); color: var(--ok); }
 .environment-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 24px; margin: 16px 0; font-size: 13px; }
 .environment-grid dt { font-size: 12px; margin-bottom: 4px; }
 dd { margin: 0; overflow-wrap: anywhere; }
@@ -309,7 +309,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .job-status { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 8px; background: var(--bg); }
 .progress-heading { font-size: 12px; }
 progress { width: 100%; height: 9px; accent-color: var(--accent); }
-.job-error { color: #fca5a5; }
+.job-error { color: var(--danger); }
 .model-action { align-self: flex-start; margin-top: auto; }
 .reload-panel { align-items: flex-start; }
 .reload-panel > div { flex: 1 1 260px; }

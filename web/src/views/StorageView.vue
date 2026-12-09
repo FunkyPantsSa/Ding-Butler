@@ -27,7 +27,7 @@
       <template v-else-if="objectPage">
         <p v-if="!entryCount" class="empty">当前目录为空。</p>
         <div v-if="objectKinds.length > 1" class="admin-table-tools object-filters"><label>本页文件用途<select v-model="kindFilter" class="input" @change="selectedObject = null"><option value="">全部用途</option><option v-for="kind in objectKinds" :key="kind" :value="kind">{{ kindLabel(kind) }}</option></select></label></div>
-        <div v-if="entryCount" class="table-scroll" tabindex="0" aria-label="媒体存储文件夹与文件列表"><table><thead><tr><th>名称</th><th>用途</th><th>大小</th><th>最后修改时间</th><th>清理说明</th></tr></thead><tbody>
+        <div v-if="entryCount" class="table-scroll object-table" tabindex="0" aria-label="媒体存储文件夹与文件列表"><table><thead><tr><th>名称</th><th>用途</th><th>大小</th><th>最后修改时间</th><th>清理说明</th></tr></thead><tbody>
           <tr v-for="folder in objectPage.directories" :key="folder.key" class="folder-row"><td class="key-cell"><button class="folder-button" :disabled="objectsLoading || cleaning" @click="openDirectory(folder.key)"><span aria-hidden="true">📁</span><span>{{ folder.name }}</span><span aria-hidden="true">›</span></button></td><td class="nowrap">文件夹</td><td class="nowrap">{{ folder.size_partial ? (folder.objects_count > 0 ? '至少 ' + formatBytes(folder.size_bytes) : '统计未完成') : formatBytes(folder.size_bytes) }}<small class="muted protection-reason">{{ folderSizeDetail(folder) }}</small></td><td class="nowrap">{{ formatTime(folder.last_modified) }}</td><td class="muted">进入文件夹查看各文件的清理条件</td></tr>
           <tr v-for="item in visibleObjects" :key="item.key"><td class="key-cell"><button class="folder-button" type="button" :aria-pressed="selectedObject?.key === item.key" @click="selectedObject = item"><span aria-hidden="true">📄</span><code>{{ fileName(item.key) }}</code></button></td><td class="nowrap">{{ kindLabel(item.kind) }}</td><td class="nowrap">{{ formatBytes(item.size_bytes) }}</td><td class="nowrap">{{ formatTime(item.last_modified) }}</td><td><span :class="['badge', item.protected || item.referenced ? 'badge-neutral' : 'badge-low']">{{ cleanupLabel(item) }}</span><small v-if="item.protection_reason" class="muted protection-reason">{{ protectionLabel(item.protection_reason) }}</small></td></tr>
         </tbody></table></div>
@@ -42,7 +42,7 @@
     <section v-if="overview" class="card" aria-labelledby="storage-usage">
       <div class="top-bar"><div><h3 id="storage-usage">按用途查看用量</h3><p class="muted">统计口径为项目范围内的当前对象。{{ overview.driver === 's3' ? '桶的历史版本和集群容量由存储服务统计。' : '' }}</p></div><span v-if="scanLimited" class="badge badge-medium">部分扫描</span></div>
       <p v-if="overview.unverified_count" class="warning">{{ formatCount(overview.unverified_count) }} 个对象的引用暂未核验，已计入受保护。</p>
-      <div v-if="overview.kinds?.length" class="table-scroll" tabindex="0" aria-label="对象用途与占用">
+      <div v-if="overview.kinds?.length" class="table-scroll usage-table" tabindex="0" aria-label="对象用途与占用">
         <table><thead><tr><th>用途</th><th>对象数</th><th>占用</th><th>占本次统计</th><th>受保护 / 已引用</th><th>最近修改</th></tr></thead>
           <tbody><tr v-for="item in overview.kinds" :key="item.kind">
             <th scope="row">{{ kindLabel(item.kind) }}</th><td>{{ formatCount(item.objects_count) }}</td><td class="nowrap">{{ formatBytes(item.size_bytes) }}</td>
@@ -180,7 +180,7 @@ onUnmounted(() => { active = false; pageRead.abort() })
 <style scoped src="../styles/management.css"></style>
 <style scoped src="../styles/admin-dashboard.css"></style>
 <style scoped>
-.storage-dashboard { --admin-accent: #34d399; }
+.storage-dashboard { --admin-accent: var(--ok); }
 .usage-cell { min-width: 108px; font-variant-numeric: tabular-nums; }
 .object-filters { margin-top: 12px; }
 .admin-drawer > .recording-management { box-shadow: none; }
@@ -192,4 +192,15 @@ onUnmounted(() => { active = false; pageRead.abort() })
 .parent-directory { margin-top: 12px; }
 .folder-button { display: inline-flex; align-items: center; gap: 8px; width: 100%; }
 .folder-row { background: var(--panel-alt); }
+@container management-panel (max-width: 640px) {
+  .storage-dashboard .table-scroll .key-cell { min-width: 0; }
+  .storage-dashboard .table-scroll :is(th, td) { padding-inline: 7px; }
+  .storage-dashboard .table-scroll table { table-layout: fixed; min-width: 0; width: 100%; }
+  .object-table :is(th, td):nth-child(3) { width: 42%; white-space: normal; }
+  .object-table :is(th, td):is(:nth-child(2), :nth-child(n+4)),
+  .usage-table :is(th, td):nth-child(n+4) { display: none; }
+  .storage-dashboard .table-scroll .folder-button { min-height: 44px; }
+  .storage-dashboard .folder-button code { min-width: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+}
+
 </style>

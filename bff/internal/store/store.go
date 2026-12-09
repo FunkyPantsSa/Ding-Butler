@@ -73,29 +73,33 @@ type DetectionEventRow struct {
 }
 
 type BusinessEvent struct {
-	ID                string         `json:"id"`
-	StreamID          string         `json:"stream_id"`
-	EventType         string         `json:"event_type"`
-	Severity          string         `json:"severity"`
-	DedupKey          string         `json:"dedup_key"`
-	DetectionEventIDs []string       `json:"detection_event_ids"`
-	Summary           string         `json:"summary"`
-	Status            string         `json:"status"`
-	SnapshotURL       string         `json:"snapshot_url,omitempty"`
-	ClipURL           string         `json:"clip_url,omitempty"`
-	ClipMIMEType      string         `json:"clip_mime_type,omitempty"`
-	ClipStatus        string         `json:"clip_status,omitempty"`
-	ClipStartWallMS   int64          `json:"clip_start_wall_ms,omitempty"`
-	ClipEndWallMS     int64          `json:"clip_end_wall_ms,omitempty"`
-	BBox              *BBox          `json:"bbox,omitempty"`
-	BBoxType          string         `json:"bbox_type,omitempty"`
-	OccurredAt        int64          `json:"occurred_at"`
-	CreatedAt         int64          `json:"created_at"`
-	RuleID            string         `json:"rule_id,omitempty"`
-	RuleName          string         `json:"rule_name,omitempty"`
-	RuleVersion       int            `json:"rule_version,omitempty"`
-	TriggerEvidence   map[string]any `json:"trigger_evidence,omitempty"`
-	snapshotMatched   bool
+	RecordType           string                 `json:"record_type,omitempty"`
+	Visit                map[string]any         `json:"visit,omitempty"`
+	SuppressedVisits     []TimelineVisitLink    `json:"suppressed_visits,omitempty"`
+	NotificationDelivery []NotificationDelivery `json:"notification_delivery,omitempty"`
+	ID                   string                 `json:"id"`
+	StreamID             string                 `json:"stream_id"`
+	EventType            string                 `json:"event_type"`
+	Severity             string                 `json:"severity"`
+	DedupKey             string                 `json:"dedup_key"`
+	DetectionEventIDs    []string               `json:"detection_event_ids"`
+	Summary              string                 `json:"summary"`
+	Status               string                 `json:"status"`
+	SnapshotURL          string                 `json:"snapshot_url,omitempty"`
+	ClipURL              string                 `json:"clip_url,omitempty"`
+	ClipMIMEType         string                 `json:"clip_mime_type,omitempty"`
+	ClipStatus           string                 `json:"clip_status,omitempty"`
+	ClipStartWallMS      int64                  `json:"clip_start_wall_ms,omitempty"`
+	ClipEndWallMS        int64                  `json:"clip_end_wall_ms,omitempty"`
+	BBox                 *BBox                  `json:"bbox,omitempty"`
+	BBoxType             string                 `json:"bbox_type,omitempty"`
+	OccurredAt           int64                  `json:"occurred_at"`
+	CreatedAt            int64                  `json:"created_at"`
+	RuleID               string                 `json:"rule_id,omitempty"`
+	RuleName             string                 `json:"rule_name,omitempty"`
+	RuleVersion          int                    `json:"rule_version,omitempty"`
+	TriggerEvidence      map[string]any         `json:"trigger_evidence,omitempty"`
+	snapshotMatched      bool
 }
 
 const MatchedSnapshotKind = "analysis_snapshot"

@@ -58,6 +58,7 @@ function page(apiOverrides = {}, storeOverrides = {}, inlineTemplate = false) {
         onMounted: callback => hooks.mounted.push(callback),
         onUnmounted: callback => hooks.unmounted.push(callback),
       }
+      if (id === 'vue-router') return { useRoute: () => ({ query: {} }) }
       if (id === '../api/client') return { api }
       if (id === '../stores/butler') return { useButlerStore: () => store }
       if (id === '../components/CalibrationHistory.vue') return { default: history, __esModule: true }

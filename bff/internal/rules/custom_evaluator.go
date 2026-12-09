@@ -76,7 +76,7 @@ func (e *CustomEvaluator) Evaluate(ctx context.Context, d DetectionInput, mode s
 		return err
 	}
 	for _, row := range rows {
-		if row.BuiltinKey != "" || !row.Enabled {
+		if row.BuiltinKey != "" || !row.Enabled || row.SchemaVersion != 1 {
 			continue
 		}
 		r, err := ruleFromRow(row)
@@ -388,24 +388,13 @@ func advanceRule(r Rule, s *runtimeState, d DetectionInput, mode string, cal *st
 	default:
 		return nil, "unsupported_trigger"
 	}
-	if len(def.Scope.Modes) > 0 && !contains(def.Scope.Modes, mode) {
-		return nil, "mode_mismatch"
+	if reason := ruleTimeScope(def.Scope, mode, d.WallTimeMS); reason != "" {
+		return nil, reason
 	}
 	if sch := def.Scope.Schedule; sch != nil {
-		loc, err := time.LoadLocation(sch.Timezone)
-		if err != nil {
-			return nil, "invalid_schedule"
-		}
-		clock := time.UnixMilli(d.WallTimeMS).In(loc).Format("15:04")
-		within := clock >= sch.Start && clock < sch.End
-		if sch.Start > sch.End {
-			within = clock >= sch.Start || clock < sch.End
-		}
-		if !within {
-			return nil, "outside_schedule"
-		}
+		loc, _ := time.LoadLocation(sch.Timezone)
 		ev["timezone"] = sch.Timezone
-		ev["local_time"] = clock
+		ev["local_time"] = time.UnixMilli(d.WallTimeMS).In(loc).Format("15:04")
 	}
 	if def.Then.Deduplication == "once_per_visit" {
 		lastAlertMS = s.CooldownMS

@@ -116,6 +116,11 @@ class StreamSession:
         self._snapshot_frame: Optional[np.ndarray] = None
         self._preview_jpeg: Optional[bytes] = None
         self._frame_number = 0
+        self._sample_number = 0
+        self.publish_rule_frames = os.getenv("ANALYZER_PUBLISH_RULE_FRAMES", "1").lower() not in {"0", "false", "off"}
+        self._source_epoch = 0
+        self._inferred_source_epoch = 0
+        self._last_inference_synthetic = False
         self._evidence = deque()
         self._evidence_bytes = 0
         self._generation = 0
@@ -431,6 +436,7 @@ class StreamSession:
     def _release_cap(self) -> None:
         cap = self._cap_ref.get("cap")
         if cap is not None:
+            self._source_epoch += 1
             try:
                 cap.release()
             except Exception:
@@ -581,7 +587,11 @@ class StreamSession:
                     self.analysis_height, self.analysis_width = analysis_frame.shape[:2]
                     self._update_latest_jpeg(analysis_frame, frame_is_synthetic)
                     if not self._stop.is_set():
-                        self._enqueue_drop_oldest((analysis_frame, pts_ms, now, generation, frame_is_synthetic, time.monotonic()))
+                        self._sample_number += 1
+                        self._enqueue_drop_oldest((
+                            analysis_frame, pts_ms, now, generation, frame_is_synthetic,
+                            time.monotonic(), self._source_epoch, self._sample_number,
+                        ))
                     fps_count += 1
                     if now - fps_t0 >= 2.0:
                         self.decode_fps = round(fps_count / (now - fps_t0), 2)
@@ -612,7 +622,16 @@ class StreamSession:
                     if len(flags) > 1 and time.monotonic() - flags[1] > FRAME_MAX_AGE:
                         self.frames_dropped += 1
                         continue
-                    self._infer_frame(frame, pts_ms, now, frame_is_synthetic=flags[0] if flags else False)
+                    if len(flags) > 2:
+                        source_epoch = flags[2]
+                        if source_epoch != self._inferred_source_epoch:
+                            self.pipeline.pet_tracker.reset()
+                            self.pipeline.pet_species.clear()
+                            self._inferred_source_epoch = source_epoch
+                    self._infer_frame(
+                        frame, pts_ms, now, frame_is_synthetic=flags[0] if flags else False,
+                        frame_number=flags[3] if len(flags) > 3 else None,
+                    )
                     self._failures.recovered("inference")
                     fps_count += 1
                     elapsed = time.time() - fps_t0
@@ -624,16 +643,28 @@ class StreamSession:
                 self._clear_live_detections()
                 self._failures.failed("inference", type(exc).__name__)
 
-    def _infer_frame(self, frame: np.ndarray, pts_ms: int, now: float, frame_is_synthetic: bool = False) -> None:
+    def _infer_frame(
+        self, frame: np.ndarray, pts_ms: int, now: float,
+        frame_is_synthetic: bool = False, frame_number: int | None = None,
+    ) -> None:
         t0 = time.perf_counter()
-        events = self.pipeline.process_frame(
-            frame=frame,
-            session_id=self.session_id,
-            stream_id=self.stream_id,
-            calibration_version=self.calibration_version,
-            pts_ms=pts_ms,
-            now=now,
-        )
+        self._frame_number = frame_number if frame_number is not None else self._frame_number + 1
+        if self._last_inference_synthetic and not frame_is_synthetic:
+            self.pipeline.pet_tracker.reset()
+            self.pipeline.pet_species.clear()
+        self._last_inference_synthetic = frame_is_synthetic
+        try:
+            events = self.pipeline.process_frame(
+                frame=frame,
+                session_id=self.session_id,
+                stream_id=self.stream_id,
+                calibration_version=self.calibration_version,
+                pts_ms=pts_ms,
+                now=now,
+            )
+        except Exception:
+            self._publish_frame_summary(pts_ms, now, "failed")
+            raise
         self.infer_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         frame_index = self.frames_processed
         self.frames_processed += 1
@@ -644,7 +675,6 @@ class StreamSession:
         with self._live_lock:
             if self._stop.is_set():
                 return
-            self._frame_number += 1
             detections = copy.deepcopy(self.pipeline.live_detections)
             self._live_frame = {
                 "wall_time_ms": int(now * 1000), "frame_width": frame.shape[1], "frame_height": frame.shape[0],
@@ -684,6 +714,20 @@ class StreamSession:
 
         for evt in events:
             self._publish_detection(evt)
+        self._publish_frame_summary(pts_ms, now, "synthetic" if frame_is_synthetic else "")
+
+    def _publish_frame_summary(self, pts_ms: int, now: float, status: str) -> None:
+        if self._stop.is_set() or not self.publish_rule_frames:
+            return
+        self.publisher.publish_frame({
+            "kind": "analysis_frame", "version": 1, "stream_id": self.stream_id,
+            "session_id": self.session_id, "frame_id": self._frame_number,
+            "source_epoch": self._inferred_source_epoch,
+            "wall_time_ms": int(now * 1000), "pts": {"value": pts_ms, "timebase": "1/1000"},
+            "calibration_version": self.calibration_version,
+            "capabilities": {"PERSON": status, "PET": status} if status else self.pipeline.frame_capabilities,
+            "targets": [] if status else self.pipeline.frame_targets,
+        })
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.wait(10.0):

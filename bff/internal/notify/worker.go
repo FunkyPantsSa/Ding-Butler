@@ -33,11 +33,12 @@ const (
 )
 
 type Worker struct {
-	st            *store.Store
-	client        *http.Client
-	qq            *qqClient
-	snapshots     AlertSnapshots
-	fetchFailedAt time.Time
+	st                *store.Store
+	client            *http.Client
+	qq                *qqClient
+	snapshots         AlertSnapshots
+	fetchFailedAt     time.Time
+	consolePublicBase string
 }
 
 func (w *Worker) WithSnapshotSource(media mediav1.MediaServiceClient, internalBase string) *Worker {
@@ -143,6 +144,9 @@ func (w *Worker) deliver(ctx context.Context, it store.OutboxItem, cfg Settings)
 		if cfg.WebhookURL == "" {
 			return fmt.Errorf("webhook URL is not configured")
 		}
+		if eventURL := w.eventURL(it.BusinessEventID); eventURL != "" && payload != nil {
+			payload["event_url"] = eventURL
+		}
 		return w.postJSON(ctx, cfg.WebhookURL, payload)
 	case "feishu":
 		if cfg.FeishuWebhook == "" {
@@ -151,6 +155,17 @@ func (w *Worker) deliver(ctx context.Context, it store.OutboxItem, cfg Settings)
 		msg := map[string]any{
 			"msg_type": "text",
 			"content":  map[string]string{"text": fmt.Sprintf("【Ding-Butler 告警】%s", summary)},
+		}
+		if eventURL := w.eventURL(it.BusinessEventID); eventURL != "" {
+			msg = map[string]any{
+				"msg_type": "post",
+				"content": map[string]any{"post": map[string]any{"zh_cn": map[string]any{
+					"content": [][]map[string]string{{
+						{"tag": "text", "text": "【Ding-Butler 告警】" + summary + "\n"},
+						{"tag": "a", "text": "查看事件", "href": eventURL},
+					}},
+				}}},
+			}
 		}
 		return w.postJSON(ctx, cfg.FeishuWebhook, msg, true)
 	case QQChannel:

@@ -13,14 +13,22 @@
         </div>
       </div>
 
-      <div v-if="banner" class="info-banner">{{ banner }}</div>
+      <p v-if="cameraError" class="err-banner" role="alert">{{ cameraError }}</p>
+      <div v-if="banner" class="info-banner" role="status">{{ banner }}</div>
 
       <div v-if="!store.streams.length" class="muted" style="padding:36px;text-align:center">
         暂无摄像头配置，请点击右上角添加或导入。
       </div>
 
-      <div class="cam-list">
-        <article v-for="cam in store.streams" :key="cam.id" class="cam-card">
+      <div v-if="store.streams.length" class="camera-workspace">
+        <nav class="camera-index" aria-label="选择设备">
+          <RouterLink v-for="cam in store.streams" :key="cam.id" :to="{ name: 'cameras', query: { stream_id: cam.id } }"
+            :aria-current="selectedId === cam.id ? 'true' : undefined">
+            <strong>{{ cam.name }}</strong><span class="muted">{{ cam.enabled ? cam.id : '已停用' }}</span>
+          </RouterLink>
+        </nav>
+        <div class="cam-list">
+        <article v-for="cam in store.streams" :key="cam.id" class="cam-card" :class="{ 'camera-selected': selectedId === cam.id }">
           <div class="cam-overview">
             <button class="cam-thumb" type="button" :aria-label="`查看${cam.name}看护画面`" @click="goLive(cam.id)">
               <img v-if="thumbs[cam.id]" :src="thumbs[cam.id]" :alt="`${cam.name}预览`" />
@@ -44,7 +52,7 @@
 
             <div class="cam-quick-actions">
               <button class="btn btn-primary mini-btn" @click="goLive(cam.id)">看护画面</button>
-              <button class="btn mini-btn" @click="reconnect(cam.id)">重连流</button>
+              <button class="btn mini-btn" :disabled="Boolean(cameraBusy)" @click="reconnect(cam.id)">{{ cameraBusy === cam.id ? '处理中…' : '重连流' }}</button>
             </div>
           </div>
 
@@ -70,17 +78,18 @@
                   <button class="btn mini-btn" @click="openEdit(cam)">重命名 / 接入配置</button>
                   <button class="btn mini-btn" @click="openPresets(cam)">预置位管理</button>
                   <button class="btn mini-btn" @click="goCalibrate(cam.id)">区域标定</button>
-                  <button class="btn btn-danger mini-btn delete-camera" @click="removeCam(cam)">删除摄像头</button>
+                  <button class="btn btn-danger mini-btn delete-camera" :disabled="Boolean(cameraBusy)" @click="removeCam(cam)">删除摄像头</button>
                 </div>
               </section>
               <CameraAnalysisSettings :stream="cam" @changed="onCameraSettingsChanged" />
               <section v-if="isXiaomi(cam)" class="relay-settings-link">
                 <div><h3>小米拉流与中转</h3><p class="muted">查看 go2rtc 转换详情，调整源流清晰度、镜头通道与 Hub 子设备。</p></div>
-                <RouterLink to="/settings/stream-relay" class="btn mini-btn" @click="store.activeStreamId = cam.id">打开中转设置 →</RouterLink>
+                <RouterLink :to="{ name: 'stream-relay', query: { stream_id: cam.id } }" class="btn mini-btn">打开中转设置 →</RouterLink>
               </section>
             </div>
           </details>
         </article>
+        </div>
       </div>
     </div>
 
@@ -267,14 +276,19 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, type StreamItem, type StreamPreset } from '../api/client'
 import { useButlerStore } from '../stores/butler'
 import CameraAnalysisSettings from '../components/CameraAnalysisSettings.vue'
 import XiaomiPresetManager from '../components/XiaomiPresetManager.vue'
 
 const router = useRouter()
+const route = useRoute()
+const selectedId = computed(() => store.streams.find(cam => cam.id === route.query.stream_id)?.id || store.streams[0]?.id)
+const cameraBusy = ref('')
+const cameraError = ref('')
+let thumbnailSequence = 0
 const store = useButlerStore()
 const banner = ref('')
 const thumbs = ref<Record<string, string>>({})
@@ -356,17 +370,27 @@ function isImported(id: string) {
 }
 
 async function refreshThumbs() {
-  for (const s of store.streams) {
+  const sequence = ++thumbnailSequence
+  for (const camera of store.streams) {
+    if (sequence !== thumbnailSequence) return
+    if (!camera.enabled) continue
     try {
-      const res = await api.getSnapshot(s.id)
-      thumbs.value[s.id] = res.snapshot_url
-    } catch {}
+      const res = await api.getSnapshot(camera.id)
+      if (sequence === thumbnailSequence) thumbs.value[camera.id] = res.snapshot_url
+    } catch {
+      if (sequence === thumbnailSequence) delete thumbs.value[camera.id]
+    }
   }
 }
 
 async function refreshAll() {
-  await store.loadStreams()
-  refreshThumbs()
+  cameraError.value = ''
+  try {
+    await store.loadStreams()
+    void refreshThumbs()
+  } catch {
+    cameraError.value = '摄像头列表加载失败，请重试。'
+  }
 }
 
 function openAdd() {
@@ -412,25 +436,39 @@ async function toggleEnabled(cam: StreamItem) {
 }
 
 async function reconnect(id: string) {
-  await api.reconnectStream(id)
-  banner.value = `已触发 ${id} 重新拉流与重建分析会话`
-  await refreshAll()
+  if (cameraBusy.value) return
+  cameraBusy.value = id
+  banner.value = ''
+  cameraError.value = ''
+  try {
+    await api.reconnectStream(id)
+    banner.value = `已触发 ${id} 重新拉流与重建分析会话`
+    await refreshAll()
+  } catch {
+    cameraError.value = `重连 ${id} 失败，请检查摄像头连接后重试。`
+  } finally { cameraBusy.value = '' }
 }
 
 async function removeCam(cam: StreamItem) {
-  await api.deleteStream(cam.id)
-  banner.value = `已删除摄像头「${cam.name}」`
-  await refreshAll()
+  if (cameraBusy.value || !window.confirm(`删除摄像头「${cam.name}」并停止这台设备的看护？`)) return
+  cameraBusy.value = cam.id
+  banner.value = ''
+  cameraError.value = ''
+  try {
+    await api.deleteStream(cam.id)
+    banner.value = `已删除摄像头「${cam.name}」`
+    await refreshAll()
+  } catch {
+    cameraError.value = `无法删除摄像头「${cam.name}」，请重试。`
+  } finally { cameraBusy.value = '' }
 }
 
 function goLive(id: string) {
-  store.activeStreamId = id
-  router.push('/')
+  router.push({ name: 'live', query: { stream_id: id } })
 }
 
 function goCalibrate(id: string) {
-  store.activeStreamId = id
-  router.push('/calibration')
+  router.push({ name: 'calibration', query: { stream_id: id } })
 }
 
 async function openImport(tab: 'xiaomi' | 'lan' | 'batch') {
@@ -620,22 +658,33 @@ async function delPreset(pid: number) {
 }
 
 onMounted(refreshAll)
+onUnmounted(() => { thumbnailSequence++ })
 </script>
 
 <style scoped>
 .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; gap: 8px; flex-wrap: wrap; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.info-banner { background: rgba(56,189,248,.12); border: 1px solid var(--accent); padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
-.err-banner { background: rgba(239,68,68,.15); border: 1px solid var(--danger); color: #fca5a5; border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-bottom: 8px; }
+.info-banner { background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid var(--accent); padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+.err-banner { background: rgba(239,68,68,.15); border: 1px solid var(--danger); color: var(--danger); border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-bottom: 8px; }
 .cams-page { min-width: 0; }
 .cams-page > .card { container: cameras / inline-size; }
 .top-bar > div, .top-bar > strong, .row > strong { min-width: 0; overflow-wrap: anywhere; }
 .info-banner, .err-banner, .sub-item, .preset-right, .preset-layout { overflow-wrap: anywhere; }
+.camera-index { display: none; }
+@container cameras (min-width: 840px) {
+  .camera-workspace { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 3fr); gap: 14px; align-items: start; }
+  .camera-index { display: grid; gap: 4px; }
+  .camera-index a { display: grid; gap: 2px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+  .camera-index a[aria-current], .camera-index a:hover { background: var(--selected); color: var(--accent); }
+  .cam-card:not(.camera-selected) { display: none; }
+  .cam-overview { grid-template-columns: 150px minmax(0, 1fr); }
+  .cam-quick-actions { grid-column: 1 / -1; max-width: none; }
+}
 .cam-list { display: flex; flex-direction: column; gap: 12px; }
 .cam-card { min-width: 0; background: var(--panel-alt); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
 .cam-overview { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 18px; align-items: center; }
 .cam-thumb {
-  width: 150px; height: 84px; padding: 0; background: #020617; border-radius: 8px; overflow: hidden;
+  width: 150px; height: 84px; padding: 0; background: var(--media-background); border-radius: 8px; overflow: hidden;
   display: flex; align-items: center; justify-content: center; cursor: pointer; border: 1px solid var(--border); font-size: 12px;
 }
 .cam-thumb img { width: 100%; height: 100%; object-fit: cover; }
@@ -644,7 +693,7 @@ onMounted(refreshAll)
 .cam-title-row h2 { margin: 0 5px 0 0; font-size: 17px; min-width: 0; }
 .cam-meta { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
 .cam-summary { margin-top: 8px; gap: 5px 16px; font-size: 12px; }
-.calibration-warning { color: #fcd34d; }
+.calibration-warning { color: var(--warn); }
 .cam-quick-actions { justify-content: flex-end; max-width: 200px; }
 .camera-settings { min-width: 0; margin-top: 16px; border-top: 1px solid var(--border); }
 .camera-settings > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; padding: 12px 0 0; list-style: none; }
@@ -684,7 +733,7 @@ onMounted(refreshAll)
 .batch-box { display: flex; flex-direction: column; gap: 10px; }
 .preset-layout { display: grid; grid-template-columns: minmax(0, 280px) minmax(0, 1fr); gap: 16px; }
 .preset-layout > div { min-width: 0; }
-.preset-preview { background: #020617; border-radius: 8px; min-height: 158px; display: flex; align-items: center; justify-content: center; overflow: hidden; border: 1px solid var(--border); }
+.preset-preview { background: var(--media-background); border-radius: 8px; min-height: 158px; display: flex; align-items: center; justify-content: center; overflow: hidden; border: 1px solid var(--border); }
 .ptz-mini { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
 .preset-right { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .preset-add { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; align-items: center; }
@@ -692,7 +741,7 @@ onMounted(refreshAll)
 .preset-name { display: flex; align-items: center; flex: 1 1 160px; min-width: 0; }
 .rename-inline { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 6px; margin-left: 6px; width: 100%; min-width: 0; }
 .rename-inline:focus { background: var(--bg); border-color: var(--accent); outline: none; }
-.modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.72); display: flex; align-items: center; justify-content: center; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); z-index: 120; overflow-y: auto; overscroll-behavior: contain; }
+.modal-mask { position: fixed; inset: 0; background: var(--modal-overlay); display: flex; align-items: center; justify-content: center; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); z-index: 120; overflow-y: auto; overscroll-behavior: contain; }
 .modal-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; width: 640px; min-width: 0; max-width: 100%; max-height: calc(100vh - 24px); max-height: calc(100dvh - max(12px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom))); overflow-y: auto; overscroll-behavior: contain; }
 .modal-wide { width: 780px; }
 .modal-card > .top-bar > strong { flex: 1; }
@@ -738,5 +787,5 @@ onMounted(refreshAll)
   .sub-item > .row { width: 100%; }
   .sub-item > .row .btn { flex: 1; }
 }
-.batch-error { color: #fca5a5; margin: 0; font-size: 13px; }
+.batch-error { color: var(--danger); margin: 0; font-size: 13px; }
 </style>

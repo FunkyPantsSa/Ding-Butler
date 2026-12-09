@@ -73,6 +73,9 @@ class DummyPublisher:
     def __init__(self):
         self.events = []
 
+    def publish_frame(self, frame):
+        return "1-0"
+
     def publish_detection(self, event):
         self.events.append(event)
         return "1-0"

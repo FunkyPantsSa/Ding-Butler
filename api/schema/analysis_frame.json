@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mi-butler.local/schema/analysis_frame.json",
+  "title": "AnalysisFrame",
+  "type": "object",
+  "required": ["kind", "version", "stream_id", "session_id", "frame_id", "wall_time_ms", "pts", "calibration_version", "capabilities", "targets"],
+  "properties": {
+    "kind": { "const": "analysis_frame" },
+    "version": { "const": 1 },
+    "stream_id": { "type": "string", "minLength": 1 },
+    "session_id": { "type": "string", "minLength": 1 },
+    "frame_id": { "type": "integer", "minimum": 1 },
+    "source_epoch": { "type": "integer", "minimum": 0 },
+    "wall_time_ms": { "type": "integer", "minimum": 1 },
+    "pts": {
+      "type": "object",
+      "required": ["value", "timebase"],
+      "properties": { "value": { "type": "integer" }, "timebase": { "const": "1/1000" } }
+    },
+    "calibration_version": { "type": "integer", "minimum": 0 },
+    "capabilities": {
+      "type": "object",
+      "required": ["PET", "PERSON"],
+      "properties": { "PET": { "$ref": "#/$defs/execution" }, "PERSON": { "$ref": "#/$defs/execution" } }
+    },
+    "targets": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/target" } }
+  },
+  "$defs": {
+    "execution": { "enum": ["complete", "not_run", "failed", "synthetic"] },
+    "target": {
+      "type": "object",
+      "required": ["capability", "confidence"],
+      "properties": {
+        "capability": { "enum": ["PET", "PERSON"] },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "event_id": { "type": "string", "description": "Existing legacy detection reference when available." },
+        "track_id": { "type": "string", "description": "Omitted for an unconfirmed candidate." },
+        "bbox": { "anyOf": [{ "$ref": "detection_event.json#/properties/bbox" }, { "type": "null" }] },
+        "raw_species": { "enum": ["", "cat", "dog"] },
+        "stable_species": { "enum": ["", "cat", "dog"] },
+        "species_confirmed_at_ms": { "type": "integer", "minimum": 0 },
+        "attributes": { "type": "object", "additionalProperties": { "type": "boolean" } }
+      }
+    }
+  }
+}

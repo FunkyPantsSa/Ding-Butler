@@ -129,6 +129,6 @@ onBeforeUnmount(() => { alive = false; ++sequence })
 .confidence-actions { flex-wrap: wrap; }
 .draft-notice { font-size: 12px; }
 .confidence-success, .confidence-error { margin: 0; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
-.confidence-success { color: var(--ok, #21a179); }
-.confidence-error { color: #c34343; }
+.confidence-success { color: var(--ok); }
+.confidence-error { color: var(--danger); }
 </style>

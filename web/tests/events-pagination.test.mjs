@@ -20,6 +20,7 @@ const counts = (overrides = {}) => ({ total: 41, pending: 20, acked: 15, false_p
 function mount(overrides = {}, initialStore = {}) {
   const source = readFileSync(new URL('../src/views/EventsView.vue', import.meta.url), 'utf8')
   const code = transformSync(compileScript(parse(source).descriptor, { id: 'events-pagination' }).content, { loader: 'ts', format: 'cjs' }).code
+  const route = vue.reactive({ params: {} })
   const module = { exports: {} }, mounted = [], unmounted = [], timers = new Map()
   const calls = { pages: [], stats: [], marks: [], clears: 0 }
   const store = vue.reactive({ streams: [], events: [], toasts: [], sseConnected: false,
@@ -47,14 +48,15 @@ function mount(overrides = {}, initialStore = {}) {
       if (id === 'vue') return { ...vue, onMounted(fn) { mounted.push(fn) }, onUnmounted(fn) { unmounted.push(fn) } }
       if (id === '../api/client') return { api: instrumented }
       if (id === '../stores/butler') return { useButlerStore: () => store }
-      if (id === 'vue-router' || id.endsWith('.vue')) return {}
+      if (id === 'vue-router') return { useRoute: () => route, useRouter: () => ({}) }
+      if (id.endsWith('.vue')) return {}
       return requireViewModule(id)
     },
   })
   const scope = vue.effectScope()
   const state = scope.run(() => module.exports.default.setup({}, { expose() {} }))
   return {
-    state, store, calls, mounted, timers,
+    state, store, calls, mounted, timers, route,
     async flushTimers() {
       for (const [id, run] of [...timers]) {
         timers.delete(id)
@@ -69,8 +71,8 @@ function mount(overrides = {}, initialStore = {}) {
 test('event timeline loads bounded pages and gets full-filter statistics only once while paging', async () => {
   const view = mount()
   await view.mounted[0]()
-  assert.deepEqual(view.calls.pages[0].params, { page: '1', page_size: '10' })
-  assert.deepEqual(view.calls.stats[0].params, {})
+  assert.deepEqual(view.calls.pages[0].params, { include_visits: 'true', page: '1', page_size: '10' })
+  assert.deepEqual(view.calls.stats[0].params, { include_visits: 'true' })
   assert.equal(view.state.stats.value.total, 41)
   assert.equal(view.state.totalPages.value, 5)
   await view.state.changePage(2)
@@ -91,12 +93,15 @@ test('the preview follows the selected event and updates when that event leaves 
   const first = event('first', { snapshot_url: '/first.jpg' })
   const second = event('second', { snapshot_url: '/second.jpg' })
   const noSnapshot = event('missing')
-  const view = mount({ getEvents: async ({ page }) => ({ events: page === '1' ? [first, second, noSnapshot] : [noSnapshot], has_more: page === '1' }) })
+  const view = mount({ getEventDetail: async () => second, getEvents: async ({ page }) => ({ events: page === '1' ? [first, second, noSnapshot] : [noSnapshot], has_more: page === '1' }) })
   await view.state.reload()
   assert.equal(view.state.selectedEvent.value.id, 'first')
-  await view.state.selectEvent('second')
+  view.route.params.eventId = 'second'
+  await new Promise(setImmediate)
   assert.equal(view.state.selectedEvent.value.id, 'second')
   assert.match(view.state.snapshotKey.value, /second\.jpg/)
+  delete view.route.params.eventId
+  await vue.nextTick()
   await view.state.changePage(2)
   assert.equal(view.state.selectedEvent.value.id, 'missing')
   assert.equal(view.state.snapshotKey.value, '')
@@ -110,7 +115,7 @@ test('filters reset to page one, include the whole time range in statistics, and
   view.state.streamFilter.value = 'cam2'
   view.state.typeFilter.value = 'fire'
   await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-02T11:00' })
-  const filters = { stream_id: 'cam2', type: 'fire', from: String(new Date('2026-12-01T10:00').getTime()), to: String(new Date('2026-12-02T11:00').getTime()) }
+  const filters = { include_visits: 'true', stream_id: 'cam2', type: 'fire', from: String(new Date('2026-12-01T10:00').getTime()), to: String(new Date('2026-12-02T11:00').getTime()) }
   assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '10' })
   assert.deepEqual(view.calls.stats.at(-1).params, filters)
   assert.equal(view.state.page.value, 1)
@@ -138,6 +143,7 @@ test('custom time edits apply together and an invalid draft keeps the current ev
   view.state.draftToTime.value = '2026-12-04T11:00:37'
   await view.state.submitCustomRange()
   const range = {
+    include_visits: 'true',
     from: String(new Date('2026-12-04T10:00:14').getTime()),
     to: String(new Date('2026-12-04T11:00:37').getTime()),
   }
@@ -147,7 +153,7 @@ test('custom time edits apply together and an invalid draft keeps the current ev
   view.state.toggleCustomRange()
   assert.equal(view.state.draftToTime.value, '2026-12-04T11:00:37')
   await view.state.applyTimeRange({ from: '', to: '' })
-  assert.deepEqual(view.calls.stats.at(-1).params, {})
+  assert.deepEqual(view.calls.stats.at(-1).params, { include_visits: 'true' })
   view.dispose()
 })
 
@@ -160,7 +166,7 @@ test('high-risk filtering keeps the other filters and ignores medium-risk live a
   await view.state.applyTimeRange({ from, to: '' })
   await view.state.changePage(2)
   await view.state.toggleHighRisk()
-  const filters = { stream_id: 'cam2', type: 'fire', from: String(new Date(from).getTime()) }
+  const filters = { include_visits: 'true', stream_id: 'cam2', type: 'fire', from: String(new Date(from).getTime()) }
   assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, severity: 'high', page: '1', page_size: '10' })
   assert.deepEqual(view.calls.stats.at(-1).params, { ...filters, severity: 'high' })
 
@@ -372,8 +378,8 @@ test('page changes preserve a statistics failure until the counts are retried', 
 test('detail selection ignores old replies and reports missing records without showing stale fallback data', async () => {
   const old = deferred(), current = deferred()
   const view = mount({ getEventDetail: id => id === 'old' ? old.promise : current.promise })
-  const first = view.state.inspectEvent(event('old'))
-  const second = view.state.inspectEvent(event('current'))
+  const first = view.state.inspectEvent('old')
+  const second = view.state.inspectEvent('current')
   current.resolve(event('current', { summary: 'fresh-detail' }))
   await second
   old.resolve(event('old'))
@@ -382,34 +388,30 @@ test('detail selection ignores old replies and reports missing records without s
   assert.equal(view.state.detailLoading.value, false)
   const pending = deferred()
   const closing = mount({ getEventDetail: () => pending.promise })
-  const load = closing.state.inspectEvent(event('closed'))
+  const load = closing.state.inspectEvent('closed')
   closing.state.closeDetail()
   pending.resolve(event('closed'))
   await load
   assert.equal(closing.state.detailEv.value, null)
   const missing = mount({ getEventDetail: async () => { throw Object.assign(new Error('event not found'), { status: 404 }) } })
-  await missing.state.inspectEvent(event('deleted'))
+  await missing.state.inspectEvent('deleted')
   assert.equal(missing.state.detailEv.value, null)
   assert.match(missing.state.actionError.value, /已被删除或清理/)
   view.dispose(); closing.dispose(); missing.dispose()
 })
 
-test('media opening refreshes the event and cannot reopen a dismissed or unmounted player', async () => {
-  const view = mount({ getEventDetail: async id => event(id, { clip_url: '/fresh-clip', clip_status: 'ready', clip_mime_type: 'video/mp4' }) })
-  await view.state.openMedia(event('visible', { clip_url: '/stale-clip' }), true)
-  assert.equal(view.state.mediaModal.value.url, '/fresh-clip')
-  const firstKey = view.state.mediaModal.value.key
-  view.state.closeMedia()
-  await view.state.openMedia(event('visible'), true)
-  assert.notEqual(view.state.mediaModal.value.key, firstKey, 'each opening creates a fresh player')
-  const pending = deferred()
-  const late = mount({ getEventDetail: () => pending.promise })
-  const load = late.state.openMedia(event('late'), true)
-  late.dispose()
-  pending.resolve(event('late', { clip_url: '/private-clip' }))
-  await load
-  assert.equal(late.state.mediaModal.value, null)
-  assert.equal(late.state.mediaLoading.value, false)
+test('snapshot zoom stays bound to its event and closes on navigation', async () => {
+  const record = event('visible', { snapshot_url: '/private-signed-snapshot' })
+  const view = mount({ getEventDetail: async () => record })
+  view.state.openSnapshot(event('without-snapshot'))
+  assert.equal(view.state.enlargedSnapshot.value, null)
+  view.state.openSnapshot(record)
+  assert.equal(view.state.enlargedSnapshot.value.id, 'visible')
+  assert.equal(view.state.alertSnapshotURL('visible'), '/api/events/visible/snapshot')
+  view.route.params.eventId = 'visible'
+  await new Promise(setImmediate)
+  assert.equal(view.state.enlargedSnapshot.value, null)
+  assert.equal(view.state.detailEv.value.id, 'visible')
   view.dispose()
 })
 
@@ -426,7 +428,7 @@ test('failed actions keep a successfully loaded timeline and separate action err
 
 test('event timeline routes historical cleanup through the protected cleanup center', () => {
   const source = readFileSync(new URL('../src/views/EventsView.vue', import.meta.url), 'utf8')
-  assert.match(source, /<RouterLink class="btn" to="\/cleanup">历史数据清理<\/RouterLink>/)
+  assert.match(source, /<RouterLink\b[^>]*\bto="\/cleanup">历史数据清理<\/RouterLink>/)
   assert.doesNotMatch(source, /clearEvents|清空全部事件|doClear|onClearClick/)
   const view = mount()
   assert.equal(view.calls.clears, 0)

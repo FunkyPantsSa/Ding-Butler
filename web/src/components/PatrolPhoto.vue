@@ -67,13 +67,13 @@ function cancel() {
 </script>
 
 <style scoped>
-.patrol-photo { position: relative; overflow: hidden; border-radius: 8px; background: var(--panel, #141b28); }
+.patrol-photo { position: relative; overflow: hidden; border-radius: 8px; background: var(--panel, var(--bg)); }
 img { display: block; width: 100%; }
 .editable { cursor: crosshair; touch-action: none; user-select: none; }
 .change-box, .region-box { position: absolute; pointer-events: none; box-sizing: border-box; }
-.change-box { border: 2px solid #ffb957; background: #ffb95725; }
-.region-box { border: 2px solid #38bdf8; background: #38bdf820; }
+.change-box { border: 2px solid var(--warn); background: #ffb95725; }
+.region-box { border: 2px solid var(--accent); background: #38bdf820; }
 .photo-open { position: absolute; inset: 0; display: grid; align-items: end; justify-items: end; padding: 8px; background: transparent; border: 0; color: white; text-shadow: 0 1px 4px black; cursor: zoom-in; }
 .photo-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
-.photo-placeholder { min-height: 90px; display: grid; place-items: center; opacity: .68; border: 1px dashed var(--border, #384258); border-radius: 8px; }
+.photo-placeholder { min-height: 90px; display: grid; place-items: center; opacity: .68; border: 1px dashed var(--border); border-radius: 8px; }
 </style>

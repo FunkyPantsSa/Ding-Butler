@@ -11,10 +11,13 @@
 | BFF 和 media 调用 analyzer | `BFF_ANALYZER_GRPC=127.0.0.1:9092`，`BFF_ANALYZER_HTTP` 和 `MEDIA_ANALYZER_HTTP` 默认均为 `http://127.0.0.1:8092` |
 | media 监听和中转 | `MEDIA_HTTP_ADDR=127.0.0.1:8091`，`MEDIA_GRPC_ADDR=127.0.0.1:9091`，`MEDIA_GO2RTC_API=127.0.0.1:1984`，`MEDIA_INTERNAL_RTSP=127.0.0.1:8554`。跨服务访问时用 `MEDIA_ADVERTISED_RTSP_BASE` 公告可达的 RTSP 地址 |
 | 浏览器媒体 | `BFF_MEDIA_PUBLIC_BASE=auto`，`MEDIA_PUBLIC_BASE` 配置用于签名或公开的媒体地址。WebRTC 使用 `MEDIA_WEBRTC_ADDR`，跨网络时配置 `MEDIA_WEBRTC_CANDIDATE` |
+| 通知中的控制台链接 | 可选 `BFF_CONSOLE_PUBLIC_BASE`。填写通知收件端可访问的控制台 HTTP(S) 源，例如 `https://butler.example.com`，可带端口。 |
 | 数据库 | `BFF_DB_DRIVER`、`MEDIA_DB_DRIVER` 默认 `sqlite`，两套 `*_DB_PATH` 指向同一文件。选择 `postgres` 时两套 `*_DATABASE_URL` 应使用同一个数据库和 schema |
 | Redis | BFF 和 analyzer 的 `*_REDIS_ADDR`、`*_REDIS_PASSWORD`、`*_REDIS_DB` 对齐。本地默认嵌入式内存服务，外部服务设置 `BFF_EMBEDDED_REDIS=false` |
 
 「设置与状态 → 系统设置 → 媒体访问」可切换图片、回放与 HTTP 直播是否通过 BFF 转发。代理关闭时，浏览器须能访问 media 或对象存储的签名地址。WebRTC 连通性仍需按媒体网络配置验收。
+
+`BFF_CONSOLE_PUBLIC_BASE` 生效后，Webhook 告警载荷带可选字段 `event_url`，飞书自定义机器人以富文本发送摘要和「查看事件」。配置留空或无效时，渠道使用原有载荷和摘要格式。部署时从收件端打开控制台地址，确认登录与事件页可用，再启用该变量。QQ 延续现有文本和图片消息。 [飞书自定义机器人消息格式](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN)
 
 ## 凭据对应关系
 

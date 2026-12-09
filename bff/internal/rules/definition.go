@@ -33,14 +33,16 @@ type RuleSchedule struct {
 	Timezone string `json:"timezone"`
 }
 type RuleTrigger struct {
-	Event               string              `json:"event"`
-	Entity              RuleEntity          `json:"entity"`
-	ZoneID              string              `json:"zone_id,omitempty"`
-	ConfidenceThreshold float64             `json:"confidence_threshold,omitempty"`
-	Confirmation        *Confirmation       `json:"confirmation,omitempty"`
-	DurationMS          int64               `json:"duration_ms,omitempty"`
-	Window              *RuleWindow         `json:"window,omitempty"`
-	Attribute           *AttributeThreshold `json:"attribute,omitempty"`
+	StatisticsScope      string              `json:"statistics_scope,omitempty"`
+	AccumulationWindowMS int64               `json:"accumulation_window_ms,omitempty"`
+	Event                string              `json:"event"`
+	Entity               RuleEntity          `json:"entity"`
+	ZoneID               string              `json:"zone_id,omitempty"`
+	ConfidenceThreshold  float64             `json:"confidence_threshold,omitempty"`
+	Confirmation         *Confirmation       `json:"confirmation,omitempty"`
+	DurationMS           int64               `json:"duration_ms,omitempty"`
+	Window               *RuleWindow         `json:"window,omitempty"`
+	Attribute            *AttributeThreshold `json:"attribute,omitempty"`
 }
 type RuleEntity struct {
 	Capability string            `json:"capability"`
@@ -66,6 +68,9 @@ func windowTracksTargets(capability string) bool {
 // NewWindowDefaults is used for new definitions only. Stored windows without
 // these fields retain the original per-hit and cooldown-based grouping rules.
 func NewWindowDefaults(d Definition) Definition {
+	if d.SchemaVersion == 2 {
+		return frameRuleDefaults(d)
+	}
 	if d.When.Event != "window.count_reached" || d.When.Window == nil {
 		return d
 	}
@@ -89,6 +94,7 @@ type AttributeThreshold struct {
 	Value    float64 `json:"value"`
 }
 type RuleAction struct {
+	Action             string `json:"action,omitempty"`
 	EventType          string `json:"event_type"`
 	Severity           string `json:"severity"`
 	Channels           string `json:"channels"`
@@ -124,7 +130,10 @@ func DecodeDefinition(raw []byte) (Definition, error) {
 	if err := json.Unmarshal(raw, &tree); err != nil {
 		return d, err
 	}
-	required := []string{"schema_version", "name", "enabled", "scope", "when", "then", "scope.stream_ids", "when.event", "when.entity", "when.entity.capability", "then.event_type", "then.severity", "then.channels", "then.deduplication", "then.cooldown_seconds"}
+	required := []string{"schema_version", "name", "enabled", "scope", "when", "then", "scope.stream_ids", "when.event", "when.entity", "when.entity.capability"}
+	if d.SchemaVersion != 2 {
+		required = append(required, "then.event_type", "then.severity", "then.channels", "then.deduplication", "then.cooldown_seconds")
+	}
 	errors := []FieldError{}
 	for _, path := range required {
 		var node any = tree
@@ -167,12 +176,29 @@ func DecodeDefinition(raw []byte) (Definition, error) {
 	if len(errors) > 0 {
 		return d, &DefinitionError{errors}
 	}
-	if d.When.Confirmation != nil && d.When.Confirmation.MaxObservationGapMS == 0 {
+	if c := d.When.Confirmation; c != nil {
 		when, _ := tree["when"].(map[string]any)
 		confirmation, _ := when["confirmation"].(map[string]any)
-		if _, present := confirmation["max_observation_gap_ms"]; !present {
-			d.When.Confirmation.MaxObservationGapMS = d.When.Confirmation.LostGraceMS
+		if d.SchemaVersion == 2 {
+			defaults := DefaultConfirmation()
+			if _, present := confirmation["inside_hits"]; !present {
+				c.InsideHits = defaults.InsideHits
+			}
+			if _, present := confirmation["outside_hits"]; !present {
+				c.OutsideHits = defaults.OutsideHits
+			}
+			if _, present := confirmation["lost_grace_ms"]; !present {
+				c.LostGraceMS = defaults.LostGraceMS
+			}
+			if _, present := confirmation["max_observation_gap_ms"]; !present {
+				c.MaxObservationGapMS = defaults.MaxObservationGapMS
+			}
+		} else if _, present := confirmation["max_observation_gap_ms"]; !present && c.MaxObservationGapMS == 0 {
+			c.MaxObservationGapMS = c.LostGraceMS
 		}
+	}
+	if d.SchemaVersion == 2 {
+		d = frameRuleDefaults(d)
 	}
 	if errs := ValidateDefinition(d); len(errs) > 0 {
 		return d, &DefinitionError{errs}
@@ -182,8 +208,14 @@ func DecodeDefinition(raw []byte) (Definition, error) {
 func ValidateDefinition(d Definition) []FieldError {
 	out := []FieldError{}
 	add := func(field, message string) { out = append(out, FieldError{field, message}) }
-	if d.SchemaVersion != 1 {
-		add("schema_version", "仅支持规则定义版本 1")
+	if d.SchemaVersion != 1 && d.SchemaVersion != 2 {
+		add("schema_version", "仅支持规则定义版本 1 或 2")
+	}
+	if d.SchemaVersion == 2 {
+		d = frameRuleDefaults(d)
+		validateFrameRule(d, add)
+	} else if d.When.StatisticsScope != "" || d.When.AccumulationWindowMS != 0 || d.Then.Action != "" {
+		add("schema_version", "采样帧设置需要规则定义版本 2")
 	}
 	if strings.TrimSpace(d.Name) == "" || utf8.RuneCountInString(d.Name) > 100 || strings.ContainsRune(d.Name, 0) {
 		add("name", "名称应为 1–100 个字符")
@@ -245,6 +277,10 @@ func ValidateDefinition(d Definition) []FieldError {
 	}
 	switch d.When.Event {
 	case "detection.match", "window.count_reached", "attribute.threshold", "zone.entered", "zone.exited", "zone.dwell_threshold":
+	case "presence.started", "zone.visit_recorded", "presence.accumulated_dwell":
+		if d.SchemaVersion != 2 {
+			add("when.event", "此触发类型需要规则定义版本 2")
+		}
 	case "legacy.builtin":
 		if d.Legacy == nil {
 			add("when.event", "内置适配器需要原始参数")
@@ -255,7 +291,7 @@ func ValidateDefinition(d Definition) []FieldError {
 	if !finiteUnit(d.When.ConfidenceThreshold) {
 		add("when.confidence_threshold", "置信度必须在 0–1 之间")
 	}
-	zone := strings.HasPrefix(d.When.Event, "zone.") || d.When.ZoneID != ""
+	zone := (strings.HasPrefix(d.When.Event, "zone.") && (d.SchemaVersion == 1 || d.When.Event != "zone.dwell_threshold")) || d.When.ZoneID != ""
 	if zone {
 		if cap != "PERSON" && cap != "PET" && cap != "POSE" && cap != "FIRE" && cap != "SMOKE" {
 			add("when.zone_id", "该能力没有空间坐标，不能使用区域")
@@ -313,6 +349,9 @@ func ValidateDefinition(d Definition) []FieldError {
 	} else if d.When.Event == "attribute.threshold" {
 		add("when.attribute", "请设置数值属性条件")
 	}
+	if d.SchemaVersion == 2 && d.Then.Action == "record_only" {
+		return out
+	}
 	if !identifier.MatchString(d.Then.EventType) {
 		add("then.event_type", "事件类型无效")
 	}
@@ -344,7 +383,12 @@ func SummaryForZone(d Definition, zoneName string) string {
 	} else if species == "dog" {
 		label = "狗"
 	}
-	if zoneName == "" {
+	if d.SchemaVersion == 2 && d.When.Entity.Capability == "PERSON" && d.When.Entity.Attributes["moved"] == "true" {
+		label = "移动人员"
+	}
+	if d.SchemaVersion == 2 && d.When.ZoneID == "" {
+		zoneName = "整个画面"
+	} else if zoneName == "" {
 		zoneName = "选定区域"
 	}
 	confirmation := d.When.Confirmation
@@ -353,6 +397,12 @@ func SummaryForZone(d Definition, zoneName string) string {
 	}
 	event := ""
 	switch d.When.Event {
+	case "presence.started":
+		event = fmt.Sprintf("首次出现在「%s」", zoneName)
+	case "zone.visit_recorded":
+		return fmt.Sprintf("「%s」· %s · %s，每次记录停留起止和时长，仅记录", zoneName, label, statisticsLabel(d))
+	case "presence.accumulated_dwell":
+		event = fmt.Sprintf("在「%s」最近 %.1f 秒累计停留达到 %.1f 秒", zoneName, float64(d.When.AccumulationWindowMS)/1000, float64(d.When.DurationMS)/1000)
 	case "detection.match":
 		event = "检测命中"
 	case "zone.entered":
@@ -379,6 +429,9 @@ func SummaryForZone(d Definition, zoneName string) string {
 		event = "内置检测条件满足"
 	}
 	filters := ""
+	if d.SchemaVersion == 2 {
+		filters = "（" + statisticsLabel(d) + "）"
+	}
 	if len(d.Scope.Modes) > 0 {
 		filters += "，模式为 " + strings.Join(d.Scope.Modes, "/")
 	}
@@ -389,6 +442,9 @@ func SummaryForZone(d Definition, zoneName string) string {
 	if d.Then.CooldownSeconds > 0 {
 		scope := map[string]string{"rule_camera": "同一摄像头", "rule_entity_session": "同一跟踪目标", "rule_zone": "同一区域", "once_per_visit": "本次区域访问"}[d.Then.Deduplication]
 		result += fmt.Sprintf("，%s冷却 %d 秒", scope, d.Then.CooldownSeconds)
+	}
+	if d.Then.RepeatEverySeconds > 0 && d.SchemaVersion == 2 {
+		result += fmt.Sprintf("，重复提醒间隔 %d 秒", d.Then.RepeatEverySeconds)
 	}
 	return result
 }

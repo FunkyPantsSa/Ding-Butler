@@ -24,6 +24,8 @@ type databaseTable struct {
 var databaseTables = []databaseTable{
 	{"alert_rules", "告警规则", "内置与自定义规则的当前修订；完整定义通过规则管理接口读取。配置受到清理保护。", "updated_at", "updated_at DESC, id ASC", []string{"id", "name", "enabled", "schema_version", "revision", "builtin_key", "created_at", "updated_at", "deleted_at"}},
 	{"alert_rule_revisions", "规则修订", "保留规则变更审计与历史版本；定义内容通过规则接口管理，历史受到清理保护。", "changed_at", "changed_at DESC, rule_id ASC, revision DESC", []string{"rule_id", "revision", "changed_at", "change_source"}},
+	{"rule_analysis_frames", "完整分析采样帧", "供新版告警规则试运行读取，最多保留 24 小时。目标与检测详情已隐藏。", "wall_time_ms", "wall_time_ms DESC, frame_id DESC", []string{"stream_id", "session_id", "frame_id", "wall_time_ms"}},
+	{"rule_visits", "停留记录", "新版规则的观察访问。已结束访问可随手动事件清理删除。", "start_ms", "start_ms DESC, id DESC", []string{"id", "rule_id", "revision", "stream_id", "zone_id", "start_ms", "last_ms", "end_ms", "end_reason"}},
 	{"rule_runtime_state", "规则临时状态", "区域访问、确认、窗口与冷却的临时进度；过期状态由后台清理。内容隐藏。", "expires_at", "expires_at ASC, state_key ASC", []string{"expires_at"}},
 	{"rule_matches", "待物化告警", "与状态变化在同一事务保存的确认结果；待处理结果受到清理保护，完成记录保留七天。", "created_at", "created_at DESC, id ASC", []string{"id", "rule_id", "stream_id", "detection_event_id", "occurred_at", "created_at", "completed_at"}},
 	{"rule_match_failures", "告警交付故障", "正在退避重试或已隔离的告警。原始告警内容已隐藏。", "updated_at", "updated_at DESC, match_id ASC", []string{"match_id", "attempts", "reason", "updated_at", "next_attempt_at", "failed_at"}},
@@ -251,7 +253,10 @@ func validateCleanupRequest(request CleanupRequest) error {
 // The same predicates drive preview and execution. Dependencies are removed
 // before their parent alert; only terminal alerts without pending work qualify.
 func cleanupOperations(scope string, beforeMS, nowMS int64) []cleanupOperation {
-	ops := []cleanupOperation{{"detection_events", "wall_time_ms < ?", []any{beforeMS}}}
+	ops := []cleanupOperation{
+		{"detection_events", "wall_time_ms < ?", []any{beforeMS}},
+		{"rule_analysis_frames", "wall_time_ms < ?", []any{beforeMS}},
+	}
 	if scope == "detections" {
 		return ops
 	}
@@ -262,6 +267,7 @@ func cleanupOperations(scope string, beforeMS, nowMS int64) []cleanupOperation {
 		AND NOT EXISTS (SELECT 1 FROM media_refs m WHERE m.business_event_id = b.id AND ` + protectedMediaReference("m") + `)`
 	oldTemporaryRefs := expiredTemporaryMediaReferences()
 	return append(ops,
+		cleanupOperation{"rule_visits", "end_reason<>'' AND end_ms < ?", []any{beforeMS}},
 		cleanupOperation{"media_refs", "business_event_id IN (" + targetEvents + ") OR (" + oldTemporaryRefs + ")", []any{beforeMS, beforeMS, nowMS}},
 		cleanupOperation{"false_positive_feedback", "business_event_id IN (" + targetEvents + ")", []any{beforeMS}},
 		cleanupOperation{"event_clip_jobs", "business_event_id IN (" + targetEvents + ")", []any{beforeMS}},

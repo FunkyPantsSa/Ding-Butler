@@ -129,9 +129,9 @@ onUnmounted(() => { requestSequence++; controller?.abort() })
 <style scoped>
 .det-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 5; overflow: hidden; border-radius: 8px; }
 .det-box { position: absolute; border: 2px solid; border-radius: 4px; box-sizing: border-box; }
-.det-person { border-color: #38bdf8; }
-.det-pet { border-color: #f59e0b; }
+.det-person { border-color: var(--accent); }
+.det-pet { border-color: var(--warn); }
 .det-label { position: absolute; top: 0; left: 0; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 2px; white-space: nowrap; }
-.det-status { position: absolute; top: 8px; right: 8px; color: #e2e8f0; background: rgba(0,0,0,.65); padding: 4px 8px; border: 0; border-radius: 4px; font: inherit; font-size: 12px; }
+.det-status { position: absolute; top: 8px; right: 8px; color: var(--text); background: rgba(0,0,0,.65); padding: 4px 8px; border: 0; border-radius: 4px; font: inherit; font-size: 12px; }
 .det-retry { pointer-events: auto; cursor: pointer; }
 </style>

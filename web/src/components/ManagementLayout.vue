@@ -1,44 +1,131 @@
 <template>
-  <div class="management-layout">
-    <header class="section-switcher">
-      <h1 class="page-title">{{ title }}</h1>
-      <nav class="management-tabs" :aria-label="`${title}功能`">
-        <RouterLink v-for="tab in tabs" :key="tab.routeName" :to="{ name: tab.routeName }">
-          {{ tab.label }}
-        </RouterLink>
-      </nav>
+  <div class="management-layout" :class="{ 'detail-open': activeEntry }">
+    <header class="workspace-heading">
+      <ParentLink v-if="activeEntry" mobile-only :to="directory" :label="`返回${directoryTitle}`" />
+      <ParentLink v-else mobile-only to="/more" label="返回更多" />
+      <h1 ref="heading" class="page-title" tabindex="-1">{{ title }}</h1>
     </header>
-    <RouterView />
+
+    <nav class="card workspace-directory" :aria-label="directoryTitle">
+      <h2>{{ directoryTitle }}</h2>
+      <div v-for="group in groups" :key="group.label || directoryTitle" class="directory-group">
+        <h3 v-if="group.label">{{ group.label }}</h3>
+        <ul>
+          <li v-for="entry in group.entries" :key="entry.section || entry.routeName">
+            <RouterLink :to="entryTarget(entry)" custom v-slot="{ href, navigate }">
+              <a :href="href" :aria-current="activeEntry === entry ? 'page' : undefined" @click="navigate">
+                <span>
+                  <strong>{{ entry.label }}</strong>
+                  <small>{{ (entry.section && settingsValues[entry.section]) || entry.description }}</small>
+                </span>
+                <NavIcon path="m10 6 6 6-6 6" />
+              </a>
+            </RouterLink>
+          </li>
+        </ul>
+      </div>
+    </nav>
+
+    <div v-show="activeEntry" ref="panel" class="workspace-detail" role="region" :aria-label="activeEntry?.label" tabindex="-1">
+      <RouterView v-slot="{ Component }">
+        <KeepAlive include="AlertRulesView">
+          <component :is="Component" v-bind="route.name === 'settings' ? { onDirectoryValues: updateSettingsValues } : {}" />
+        </KeepAlive>
+      </RouterView>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { RouterLink, RouterView } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterLink, RouterView, useRoute, useRouter, type RouteLocationNamedRaw } from 'vue-router'
+import { mobileViewport, type SettingsSection } from '../router/navigation'
+import NavIcon from './NavIcon.vue'
+import ParentLink from './ParentLink.vue'
 
-defineProps<{
+type DirectoryEntry = { routeName: string; section?: SettingsSection; label: string; description: string }
+type DirectoryGroup = { label?: string; entries: DirectoryEntry[] }
+
+const props = defineProps<{
   title: string
-  tabs: { routeName: string; label: string }[]
+  directoryName: string
+  directoryTitle: string
+  defaultEntry: RouteLocationNamedRaw
+  groups: DirectoryGroup[]
 }>()
+
+const route = useRoute()
+const router = useRouter()
+const heading = ref<HTMLElement>()
+const panel = ref<HTMLElement>()
+const settingsValues = ref<Partial<Record<SettingsSection, string>>>({})
+const activeEntry = computed(() => props.groups.flatMap(group => group.entries)
+  .find(entry => entry.routeName === route.name && (!entry.section || entry.section === route.query.section)))
+const directory = computed(() => {
+  const { section, ...query } = route.query
+  return { name: props.directoryName, query: route.name === 'settings' ? query : undefined }
+})
+
+function entryTarget(entry: DirectoryEntry): RouteLocationNamedRaw {
+  return entry.section
+    ? { name: entry.routeName, query: { ...directory.value.query, section: entry.section } }
+    : { name: entry.routeName }
+}
+
+function updateSettingsValues(values: Partial<Record<SettingsSection, string>>) {
+  settingsValues.value = values
+}
+
+const viewport = window.matchMedia(mobileViewport)
+function openDesktopDefault() {
+  if (!viewport.matches && !activeEntry.value && route.name === props.directoryName) {
+    void router.replace({
+      ...props.defaultEntry,
+      query: { ...route.query, ...props.defaultEntry.query },
+      hash: route.hash,
+    })
+  }
+}
+
+onMounted(() => {
+  viewport.addEventListener('change', openDesktopDefault)
+  openDesktopDefault()
+})
+onUnmounted(() => viewport.removeEventListener('change', openDesktopDefault))
+
+watch(() => route.fullPath, () => {
+  openDesktopDefault()
+  if (viewport.matches && !route.hash) (activeEntry.value ? panel.value : heading.value)?.focus({ preventScroll: true })
+}, { flush: 'post' })
 </script>
 
 <style scoped>
-.management-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; min-width: 0; }
-.section-switcher { display: grid; gap: 12px; border-bottom: 1px solid var(--border); }
-.management-tabs { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
-.management-tabs a {
-  display: grid; place-items: center; min-height: 44px; padding: 7px 14px;
-  border-bottom: 2px solid transparent; border-radius: 7px 7px 0 0;
-  color: var(--muted); font-size: 14px; text-align: center; overflow-wrap: anywhere;
+.management-layout {
+  display: grid; grid-template-columns: clamp(164px, 18vw, 244px) minmax(0, 1fr);
+  align-items: start; gap: 20px clamp(16px, 2vw, 30px); min-width: 0;
 }
-.management-tabs a:hover { color: var(--text); background: var(--panel); }
-.management-tabs a.router-link-exact-active {
-  color: var(--accent); border-bottom-color: currentColor; background: var(--panel-alt); font-weight: 650;
+.workspace-heading { display: grid; grid-column: 1 / -1; gap: 8px; }
+.workspace-directory { padding: clamp(12px, 1.4vw, 20px); }
+.workspace-directory h2 { margin: 0 0 14px; font-size: 18px; }
+.directory-group + .directory-group { margin-top: 16px; }
+.directory-group h3 { margin: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.directory-group ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.directory-group a {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px;
+  padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; line-height: 1.4;
 }
-.management-tabs a:focus-visible { outline-offset: -3px; }
-@media (max-width: 640px) {
-  .section-switcher { gap: 8px; }
-  .management-layout { gap: 14px; }
-  .management-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0; }
-  .management-tabs a { padding: 6px 2px; font-size: 13px; }
+.directory-group a:hover { background: var(--panel-alt); }
+.directory-group a[aria-current] { color: var(--accent); background: var(--selected); border-color: color-mix(in srgb, var(--accent) 28%, var(--border)); }
+.directory-group strong { font-size: 15px; font-weight: 650; }
+.directory-group small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.directory-group svg { width: 16px; height: 16px; color: var(--muted); }
+.workspace-detail { min-width: 0; container: management-panel / inline-size; }
+.workspace-detail:focus, .workspace-heading h1:focus { outline: none; }
+
+@media (max-width: 760px), (orientation: landscape) and (max-height: 500px) and (pointer: coarse) {
+  .management-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .detail-open .workspace-directory { display: none; }
+  .detail-open .page-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .directory-group a { min-height: 58px; }
 }
 </style>

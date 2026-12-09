@@ -159,8 +159,8 @@ onBeforeUnmount(() => { alive = false; reset() })
 .probe-note, .probe-guidance { font-size:12px; line-height:1.75; margin:12px 0 0; overflow-wrap:anywhere; }
 .probe-message { padding:11px 13px; margin:12px 0 0; border:1px solid var(--border); border-radius:8px; font-size:13px; line-height:1.7; overflow-wrap:anywhere; }
 .probe-message p { margin:4px 0 0; }
-.warning { color:#fcd34d; border-color:color-mix(in srgb,var(--warn) 45%,var(--border)); }
-.error { color:#fca5a5; border-color:color-mix(in srgb,var(--danger) 45%,var(--border)); }
+.warning { color:var(--warn); border-color:color-mix(in srgb,var(--warn) 45%,var(--border)); }
+.error { color:var(--danger); border-color:color-mix(in srgb,var(--danger) 45%,var(--border)); }
 .success { border-color:color-mix(in srgb,var(--accent) 45%,var(--border)); }
 .probe-meta, .capability-grid { display:grid; gap:12px; margin:16px 0; }
 .probe-meta { grid-template-columns:repeat(3,minmax(0,1fr)); }

@@ -128,13 +128,16 @@ func CreateRule(ctx context.Context, st *store.Store, d Definition, source strin
 	}
 	now := time.Now().UnixMilli()
 	raw, _ := json.Marshal(d)
-	row := store.AlertRuleRow{ID: "ar_" + hex.EncodeToString(token), Name: d.Name, Enabled: d.Enabled, DefinitionJSON: string(raw), SchemaVersion: 1, Revision: 1, CreatedAt: now, UpdatedAt: now}
+	row := store.AlertRuleRow{ID: "ar_" + hex.EncodeToString(token), Name: d.Name, Enabled: d.Enabled, DefinitionJSON: string(raw), SchemaVersion: d.SchemaVersion, Revision: 1, CreatedAt: now, UpdatedAt: now}
 	if _, err := st.InsertAlertRuleRow(ctx, row, source, false); err != nil {
 		return nil, err
 	}
 	return ruleFromRow(row)
 }
 func UpdateRule(ctx context.Context, st *store.Store, id string, expected int, d Definition, source string) (*Rule, error) {
+	if d.SchemaVersion == 2 {
+		d = frameRuleDefaults(d)
+	}
 	if errs := ValidateDefinition(d); len(errs) > 0 {
 		return nil, &DefinitionError{errs}
 	}
@@ -145,7 +148,10 @@ func UpdateRule(ctx context.Context, st *store.Store, id string, expected int, d
 	if expected != row.Revision {
 		return nil, ErrRevisionConflict
 	}
-	if d.When.Event == "window.count_reached" && d.When.Window != nil {
+	if d.SchemaVersion < row.SchemaVersion {
+		return nil, &DefinitionError{[]FieldError{{"schema_version", "当前规则需要支持其定义版本的编辑器"}}}
+	}
+	if d.SchemaVersion == 1 && d.When.Event == "window.count_reached" && d.When.Window != nil {
 		original, err := ruleFromRow(*row)
 		if err != nil {
 			return nil, err
@@ -206,7 +212,7 @@ func UpdateRule(ctx context.Context, st *store.Store, id string, expected int, d
 	row.Name = d.Name
 	row.Enabled = d.Enabled
 	row.DefinitionJSON = string(raw)
-	row.SchemaVersion = 1
+	row.SchemaVersion = d.SchemaVersion
 	row.UpdatedAt = time.Now().UnixMilli()
 	if err := st.UpdateAlertRuleRow(ctx, *row, expected, source); err != nil {
 		return nil, err

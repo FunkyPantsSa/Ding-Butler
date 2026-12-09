@@ -99,9 +99,14 @@ def test_video_fixture_session_decoding(tmp_path):
     class DummyPub:
         def __init__(self):
             self.events = []
+            self.frames = []
 
         def publish_detection(self, evt, trace_id=""):
             self.events.append(evt)
+            return "1-0"
+
+        def publish_frame(self, frame):
+            self.frames.append(frame)
             return "1-0"
 
         def renew_lease(self, *a, **kw):
@@ -128,3 +133,43 @@ def test_video_fixture_session_decoding(tmp_path):
     time.sleep(1.0)
     sess.stop()
     assert sess.frames_processed >= 2
+    assert len(pub.frames) >= 2
+    assert all(frame["kind"] == "analysis_frame" and frame["capabilities"]["PET"] == "not_run" for frame in pub.frames)
+    assert len({frame["frame_id"] for frame in pub.frames}) == len(pub.frames)
+
+
+def test_frame_targets_keep_unified_pet_identity_without_changing_legacy_tracks():
+    from analyzer.models.person_pet import CAT, DOG
+
+    pipe = DetectorPipeline("/nonexistent/models", enabled=["pet"])
+    image = np.zeros((240, 320, 3), dtype=np.uint8)
+    seen = []
+
+    def run(timestamp, *objects):
+        pipe.det = lambda *_args: [
+            {"bbox": list(box), "cls": species, "score": score}
+            for species, box, score in objects
+        ]
+        events = pipe.process_frame(image, "session", "camera", 1, int(timestamp * 1000), timestamp)
+        seen.extend(events)
+        return pipe.frame_targets
+
+    left = [30, 40, 110, 130]
+    right = [170, 40, 250, 130]
+    assert "track_id" not in run(1.0, (CAT, left, .95))[0]
+    dog_first = run(1.5, (DOG, left, .95))[0]
+    unified = dog_first["track_id"]
+    assert dog_first["raw_species"] == "dog" and dog_first["stable_species"] == ""
+    assert seen == []
+    assert run(2.0, (CAT, left, .95))[0]["track_id"] == unified
+    run(2.5, (CAT, left, .95), (DOG, right, .95))
+    pets = run(3.0, (CAT, left, .95), (DOG, right, .95))
+    assert pets[0]["track_id"] == unified and pets[0]["stable_species"] == "cat"
+    assert pets[0]["species_confirmed_at_ms"] == 3000
+    assert pets[0]["track_id"] != pets[1]["track_id"]
+    assert {event["payload"]["species"] for event in seen} == {"cat", "dog"}
+    assert all(event["track_id"].startswith("t") for event in seen)
+    assert run(3.5, (DOG, left, .95))[0]["stable_species"] == "cat"
+    borderline = run(4.0, (DOG, right, .4))
+    assert len(borderline) == 1 and "track_id" not in borderline[0]
+    assert run(4.5) == [] and pipe.frame_capabilities == {"PET": "complete", "PERSON": "not_run"}

@@ -33,7 +33,7 @@
           <table class="distribution-table">
             <thead><tr><th>数据表 / 用途</th><th>记录数</th><th v-if="isPostgres">总占用</th><th v-if="isPostgres">表数据 / 索引</th><th v-if="isPostgres">死元组估计值</th><th>记录时间范围（北京时间）</th><th aria-label="操作"></th></tr></thead>
             <tbody><tr v-for="table in visibleTables" :key="table.name">
-              <td><strong>{{ table.label }}</strong><code>{{ table.name }}</code><small class="muted">{{ table.description }}</small></td>
+              <td><strong>{{ table.label }}</strong><code>{{ table.name }}</code><small class="muted">{{ table.description }}</small><small v-if="table.oldest_at !== null" class="muted compact-table-range">{{ formatTime(table.oldest_at, false) }} 至 {{ formatTime(table.newest_at, false) }}</small></td>
               <td class="number-cell"><strong>{{ formatCount(table.row_count) }}</strong><div class="count-track"><span :style="{ width: `${table.row_count / largestTable * 100}%` }"></span></div></td>
               <td v-if="isPostgres" class="number-cell">{{ table.storage ? formatBytes(table.storage.total_bytes) : '—' }}</td>
               <td v-if="isPostgres" class="number-cell">{{ table.storage ? `${formatBytes(table.storage.table_bytes)} / ${formatBytes(table.storage.index_bytes)}` : '—' }}</td>
@@ -248,7 +248,7 @@ function selectTable(table: string) {
   if (cleaning.value) return
   if (selectedTable.value === table) void loadTable(1)
   else selectedTable.value = table
-  document.getElementById('database-records')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  document.getElementById('database-records')?.scrollIntoView({ block: 'start' })
 }
 async function refresh() {
   if (!active || cleaning.value || overviewLoading.value) return
@@ -315,7 +315,7 @@ onUnmounted(() => { active = false; pageRead.abort() })
 
 <style scoped src="../styles/admin-dashboard.css"></style>
 <style scoped>
-.database-view { --admin-accent: #60a5fa; }
+.database-view { --admin-accent: var(--accent); }
 h2, h3, p { margin: 0; }
 h3 { margin-bottom: 12px; font-size: 17px; }
 p + p { margin-top: 10px; }
@@ -356,10 +356,23 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--accent); margi
 .cleanup-counts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; max-width: 540px; font-size: 13px; }
 .cleanup-counts dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .confirm-label { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; margin: 16px 0; cursor: pointer; }
-.error { color: #fca5a5; font-size: 13px; margin-top: 10px; }
-.success { color: #86efac; font-size: 13px; margin-top: 10px; }
+.error { color: var(--danger); font-size: 13px; margin-top: 10px; }
+.success { color: var(--ok); font-size: 13px; margin-top: 10px; }
 .btn:disabled { opacity: .5; cursor: default; }
-.modal-mask { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.7); z-index: 100; padding: 20px; }
+.modal-mask { position: fixed; inset: 0; display: grid; place-items: center; background: var(--modal-overlay); z-index: 100; padding: 20px; }
 .modal-card { width: min(850px, 100%); max-height: 85dvh; overflow: auto; }
 @media (max-width: 700px) { .table-selector { width: 100%; } .table-selector select { width: 100%; } .modal-mask { padding: 12px; } }
+.distribution-table .compact-table-range { display: none; }
+@container management-panel (max-width: 640px) {
+  .database-view .table-scroll table { min-width: 0; width: 100%; table-layout: fixed; }
+  .distribution-table :is(th, td):nth-child(n+3):not(:last-child),
+  .records-table :is(th, td):nth-child(n+2):not(:last-child) { display: none; }
+  .distribution-table :is(th, td):nth-child(2) { width: 58px; }
+  .distribution-table :is(th, td):last-child { width: 84px; }
+  .records-table :is(th, td):last-child { width: 95px; }
+  .database-view .table-scroll :is(th, td) { min-width: 0; white-space: normal; overflow-wrap: anywhere; padding-inline: 7px; }
+  .database-view .table-scroll .btn { white-space: normal; padding-inline: 6px; }
+  .distribution-table .compact-table-range { display: block; }
+}
+
 </style>

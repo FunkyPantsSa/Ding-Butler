@@ -6,7 +6,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { transformSync } from 'esbuild'
 import * as vue from 'vue'
-import { createSourceLoader, loadTypeScript } from './source-loader.mjs'
+import { createSourceLoader, loadTypeScript, requireViewModule } from './source-loader.mjs'
 
 const require = createRequire(import.meta.url)
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes }); return { promise, resolve } }
@@ -52,10 +52,11 @@ function mountVue(file, overrides) {
     require(id) {
       if (Object.hasOwn(overrides, id)) return overrides[id]
       if (id === 'vue') return { ...vue, onMounted(fn) { hooks.mounted.push(fn) }, onUnmounted(fn) { hooks.unmounted.push(fn) } }
-      return require(id)
+      if (id.endsWith('.vue')) return {}
+      return requireViewModule(id)
     },
   })
-  return { state: module.exports.default.setup({}, { expose() {} }), hooks, dispose: () => hooks.unmounted.forEach(fn => fn()) }
+  return { state: module.exports.default.setup({}, { expose() {}, emit() {} }), hooks, dispose: () => hooks.unmounted.forEach(fn => fn()) }
 }
 
 test('absolute session expiry is not renewed by checks and expires immediately on background restoration', () => {
@@ -219,7 +220,7 @@ test('SSE failure rechecks the session, deduplicates probes and preserves reconn
 test('root clears private state and ignores pending initialization when the session becomes invalid', async () => {
   const pending = deferred(), h = clientHarness(async () => response(200, signedIn()))
   let clearCount = 0, starts = 0
-  const store = { loadStreams: () => pending.promise, loadEvents: async () => {}, startSSE() { starts++ }, clearSession() { clearCount++ } }
+  const store = { setViewer() {}, loadStreams: () => pending.promise, loadEvents: async () => {}, startSSE() { starts++ }, clearSession() { clearCount++ } }
   const page = mountVue('App.vue', {
     './api/client': { api: h.client.api }, './auth/session': { authSession: h.session },
     './stores/butler': { useButlerStore: () => store }, 'vue-router': { useRoute: () => ({ fullPath: '/' }) },
@@ -241,6 +242,7 @@ test('session startup loads cameras without fetching event history and still sub
     const h = clientHarness(async () => response(200, signedIn()))
     let streamLoads = 0, historyLoads = 0, starts = 0
     const store = {
+      setViewer() {},
       async loadStreams() { streamLoads++; if (failStreams) throw new Error('camera list unavailable') },
       async loadEvents() { historyLoads++ },
       startSSE() { starts++ }, clearSession() {},

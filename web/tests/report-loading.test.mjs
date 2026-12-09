@@ -23,15 +23,17 @@ function mount(getDailyReport) {
   let disconnected = false
   vm.runInNewContext(code, {
     module, exports: module.exports, console, AbortController,
+    getComputedStyle: () => ({ getPropertyValue: () => '#21322d' }),
     ResizeObserver: class { observe() {} disconnect() { disconnected = true } },
     require(id) {
       if (id === 'vue') return { ...vue, onMounted(fn) { mounted.push(fn) }, onUnmounted(fn) { unmounted.push(fn) } }
       if (id === '../api/client') return { api: { getDailyReport(date, signal) { calls.push({ date, signal }); return getDailyReport(date, signal) } } }
-      if (id === 'echarts') return { init() {
+      if (id === 'echarts/core') return { use() {}, init() {
         const chart = { options: [], disposed: false, clears: 0, setOption(option) { this.options.push(option) }, clear() { this.clears++ }, resize() {}, dispose() { this.disposed = true } }
         charts.push(chart)
         return chart
       } }
+      if (id.startsWith('echarts/')) return {}
       return requireViewModule(id)
     },
   })

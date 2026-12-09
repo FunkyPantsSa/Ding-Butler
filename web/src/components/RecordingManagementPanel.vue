@@ -409,9 +409,9 @@ onUnmounted(() => { recordingCleanupActive = false; recordingPreviewSequence++; 
 .cleanup-summary { border: 1px solid #92400e; border-radius: 8px; padding: 12px; margin-top: 12px; }
 .cleanup-confirm { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; }
 .cleanup-confirm input { margin-top: 3px; flex-shrink: 0; }
-.cleanup-error { color: #f87171; }
-.cleanup-warning { color: #fbbf24; }
-.cleanup-success { color: #4ade80; }
+.cleanup-error { color: var(--danger); }
+.cleanup-warning { color: var(--warn); }
+.cleanup-success { color: var(--ok); }
 .cleanup-help { line-height: 1.7; margin-bottom: 0; }
 .cleanup-help a { color: var(--accent); }
 

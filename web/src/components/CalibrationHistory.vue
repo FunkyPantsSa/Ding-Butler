@@ -312,12 +312,12 @@ function onImageLoad(url: string, event: Event) {
 .version-button .muted { display: block; font-size: 12px; }
 .version-name { display: flex; align-items: center; justify-content: space-between; gap: 4px 8px; flex-wrap: wrap; }
 .history-detail { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
-.history-delete { color: #fca5a5; }
+.history-delete { color: var(--danger); }
 .history-previews { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 10px; }
 .history-previews.is-comparing { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .history-preview { min-width: 0; margin: 0; }
 .history-preview figcaption { display: grid; gap: 2px; margin-bottom: 8px; font-size: 13px; }
-.history-canvas { position: relative; background: #020617; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.history-canvas { position: relative; background: var(--media-background); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .history-previews:not(.is-comparing) .history-canvas { max-width: 720px; }
 .history-canvas img, .history-canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .history-canvas img { object-fit: contain; }
@@ -329,7 +329,7 @@ function onImageLoad(url: string, event: Event) {
 .history-confirmation { display: grid; gap: 7px; }
 .history-confirmation p { margin: 0; }
 .history-message { color: var(--text); }
-.history-error { color: #fca5a5; }
+.history-error { color: var(--danger); }
 @media (max-width: 760px) {
   .history-layout { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .version-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); max-height: 10rem; }

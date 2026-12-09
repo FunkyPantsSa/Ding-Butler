@@ -15,31 +15,34 @@ import (
 )
 
 type capabilityState struct {
-	StreamID string `json:"stream_id"`
-	Status   string `json:"status"`
-	Reason   string `json:"reason,omitempty"`
+	AnalysisFrameVersion int    `json:"analysis_frame_version,omitempty"`
+	StreamID             string `json:"stream_id"`
+	Status               string `json:"status"`
+	Reason               string `json:"reason,omitempty"`
 }
 type alertCapability struct {
-	ID         string              `json:"id"`
-	Label      string              `json:"label"`
-	Attributes map[string][]string `json:"attributes"`
-	Supports   []string            `json:"supports"`
-	Spatial    bool                `json:"spatial"`
-	Status     string              `json:"status"`
-	Reason     string              `json:"reason,omitempty"`
-	Streams    []capabilityState   `json:"streams"`
-	detector   string
-	loaded     string
+	FrameTriggers []string            `json:"frame_triggers,omitempty"`
+	ID            string              `json:"id"`
+	Label         string              `json:"label"`
+	Attributes    map[string][]string `json:"attributes"`
+	Supports      []string            `json:"supports"`
+	Spatial       bool                `json:"spatial"`
+	Status        string              `json:"status"`
+	Reason        string              `json:"reason,omitempty"`
+	Streams       []capabilityState   `json:"streams"`
+	detector      string
+	loaded        string
 }
 type analyzerCapabilitySession struct {
-	Status            string   `json:"status"`
-	HasFrame          bool     `json:"has_frame"`
-	SyntheticFallback bool     `json:"synthetic_fallback"`
-	LastFrameAge      *float64 `json:"last_frame_age_sec"`
-	Enabled           []string `json:"enabled_detectors"`
-	Loaded            []string `json:"loaded_detectors"`
-	AudioActive       bool     `json:"audio_listener_active"`
-	AudioAvailable    bool     `json:"audio_source_available"`
+	AnalysisFrameVersion int      `json:"analysis_frame_version"`
+	Status               string   `json:"status"`
+	HasFrame             bool     `json:"has_frame"`
+	SyntheticFallback    bool     `json:"synthetic_fallback"`
+	LastFrameAge         *float64 `json:"last_frame_age_sec"`
+	Enabled              []string `json:"enabled_detectors"`
+	Loaded               []string `json:"loaded_detectors"`
+	AudioActive          bool     `json:"audio_listener_active"`
+	AudioAvailable       bool     `json:"audio_source_available"`
 }
 
 func (h *Handler) capabilityCatalog(ctx context.Context, selected string) ([]alertCapability, error) {
@@ -100,12 +103,16 @@ func (h *Handler) capabilityCatalog(ctx context.Context, selected string) ([]ale
 		if cap.ID == "PERSON" || cap.ID == "PET" || cap.ID == "POSE" {
 			cap.Supports = append(cap.Supports, "track", "zone_transition", "dwell")
 		}
+		if cap.ID == "PERSON" || cap.ID == "PET" {
+			cap.FrameTriggers = []string{"detection.match", "window.count_reached", "presence.started", "zone.visit_recorded", "zone.entered", "zone.exited", "zone.dwell_threshold", "presence.accumulated_dwell"}
+		}
 		for _, stream := range streams {
 			if selected != "" && stream.ID != selected {
 				continue
 			}
 			state := capabilityState{StreamID: stream.ID, Status: "source_unavailable", Reason: "没有运行中的分析会话"}
 			session, ok := status.Sessions[stream.ID]
+			state.AnalysisFrameVersion = session.AnalysisFrameVersion
 			switch {
 			case !stream.Enabled || !hasString(enabled, cap.detector) || (h.streamMgr != nil && h.streamMgr.IsAnalysisOff(ctx, stream.ID)):
 				state.Status = "disabled"
@@ -190,6 +197,10 @@ func (h *Handler) ruleRuntime(ctx context.Context, def rules.Definition, catalog
 					if stream.StreamID == streamID {
 						current = stream.Status
 						currentReason = stream.Reason
+						if current == "available" && def.SchemaVersion == 2 && stream.AnalysisFrameVersion < 1 {
+							current = "source_unavailable"
+							currentReason = "分析会话未提供完整采样帧"
+						}
 					}
 				}
 			}

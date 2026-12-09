@@ -27,11 +27,11 @@ summary.admin-summary-trigger { color: var(--text); font-size: 16px; font-weight
 .admin-summary-trigger + * { margin-top: 12px; }
 .admin-table-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
 .admin-table-tools label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; max-width: 100%; }
-@media (max-width: 800px) {
+@container management-panel (max-width: 720px) {
   .admin-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .admin-summary { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 440px) {
+@container management-panel (max-width: 440px) {
   .admin-dashboard { gap: 12px; }
   .admin-metrics > div { padding: 10px; }
   .admin-metrics dd { font-size: 18px; }

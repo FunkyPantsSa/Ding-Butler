@@ -1,19 +1,9 @@
 <template>
   <div class="settings-page">
-    <h2 class="settings-title">系统设置</h2>
-    <nav class="card settings-menu" aria-label="系统设置分类">
-      <button v-for="section in sections" :key="section.id" type="button"
-        :aria-current="activeSection === section.id ? 'true' : undefined"
-        :aria-controls="'settings-' + section.id" @click="router.replace({ name: 'settings', query: section.id === 'notifications' ? {} : { section: section.id } })">
-        <span>{{ section.label }}<small>{{ section.description }}</small></span>
-        <span class="chevron" aria-hidden="true">›</span>
-      </button>
-    </nav>
-
     <section v-show="activeSection === 'notifications'" id="settings-notifications" class="card settings-panel" aria-labelledby="notification-title">
       <header class="panel-heading">
         <div>
-          <h3 id="notification-title">通知渠道</h3>
+          <h2 id="notification-title">通知渠道</h2>
           <p>选择告警的发送方式，保存后即可测试投递。</p>
         </div>
         <RouterLink to="/alert-rules" class="text-link">自定义规则 <span aria-hidden="true">↗</span></RouterLink>
@@ -156,13 +146,13 @@
     <section v-show="activeSection === 'security'" id="settings-security" class="card settings-panel" aria-labelledby="security-title">
       <header class="panel-heading">
         <div>
-          <h3 id="security-title">登录安全</h3>
+          <h2 id="security-title">登录安全</h2>
           <p>管理登录有效期和管理员密码。</p>
         </div>
       </header>
 
       <form class="panel-body" @submit.prevent="saveSecuritySettings">
-        <h4>登录有效期</h4>
+        <h3>登录有效期</h3>
         <p class="muted help">到期后需要重新登录。保存新有效期后，当前会话会重新计时。</p>
         <div class="actions">
           <label for="session-timeout-minutes" class="minutes-label">
@@ -203,7 +193,7 @@
     <section v-show="activeSection === 'media-access'" id="settings-media-access" class="card settings-panel" aria-labelledby="media-access-title">
       <header class="panel-heading">
         <div>
-          <h3 id="media-access-title">媒体访问</h3>
+          <h2 id="media-access-title">媒体访问</h2>
           <p>控制所有用户从网页读取图片、回放和实时画面的方式。</p>
         </div>
       </header>
@@ -228,13 +218,13 @@
     <section v-show="activeSection === 'mijia'" id="settings-mijia" class="card settings-panel" aria-labelledby="mijia-title">
       <header class="panel-heading">
         <div>
-          <h3 id="mijia-title">米家接入</h3>
+          <h2 id="mijia-title">米家接入</h2>
           <p>连接小米账号，将米家摄像头添加到系统。</p>
         </div>
         <span v-if="miLoaded" class="badge" :class="miStatus.configured ? 'badge-ok' : 'badge-low'">{{ miStatus.configured ? '已连接' : '未连接' }}</span>
       </header>
 
-      <p v-if="miLoading" class="panel-body muted" role="status">正在读取账号状态…</p>
+      <p v-if="miLoading && !miLoaded" class="panel-body muted" role="status">正在读取账号状态…</p>
       <div v-else-if="!miLoaded" class="panel-body">
         <p v-if="miError" class="feedback error" role="alert">{{ miError }}</p>
         <button type="button" class="btn" @click="loadMiStatus">重新加载</button>
@@ -242,7 +232,7 @@
       <template v-else>
         <div v-if="miStatus.configured" class="panel-body">
           <div class="footer-row">
-            <h4>小米账号</h4>
+            <h3>小米账号</h3>
             <div class="actions">
               <button class="btn" type="button" :disabled="miBusy || devLoading || !!onboarding" @click="toggleMiLogin">{{ miRelogin ? '收起登录表单' : '重新登录' }}</button>
               <button class="btn" type="button" :disabled="miBusy || !!onboarding" @click="logoutMi">断开账号</button>
@@ -300,37 +290,60 @@
           </div>
         </details>
 
+        <details class="panel-disclosure" @toggle="clearMiImportWhenClosed">
+          <summary><span>高级 · 手动导入已有凭据</span><span class="chevron" aria-hidden="true">›</span></summary>
+          <form class="disclosure-body mi-login" autocomplete="off" @submit.prevent="importMiCredentials">
+            <p v-if="miStatus.configured" class="help">导入将替换当前接入的小米账号凭据。</p>
+            <div class="fields-grid">
+              <label class="field">用户 ID<input v-model.trim="miImport.userId" class="input" required :disabled="miBusy" /></label>
+              <label class="field">Service Token<input v-model.trim="miImport.serviceToken" class="input" type="password" autocomplete="off" required :disabled="miBusy" /></label>
+              <label class="field">Ssecurity<input v-model.trim="miImport.ssecurity" class="input" type="password" autocomplete="off" required :disabled="miBusy" /></label>
+              <label class="field">Pass Token（选填）<input v-model.trim="miImport.passToken" class="input" type="password" autocomplete="off" :disabled="miBusy" /></label>
+            </div>
+            <button type="submit" class="btn btn-primary" :disabled="miBusy || devLoading || Boolean(onboarding)">导入凭据</button>
+            <p v-if="miImportError" class="feedback error" role="alert">{{ miImportError }}</p>
+            <p v-if="miImportMessage" class="help" role="status">{{ miImportMessage }}</p>
+          </form>
+        </details>
+
         <footer class="panel-footer">
           <RouterLink to="/settings/stream-relay" class="text-link">查看摄像头中转状态 <span aria-hidden="true">↗</span></RouterLink>
         </footer>
       </template>
     </section>
 
-    <nav class="related-links" aria-labelledby="settings-related-title">
-      <h3 id="settings-related-title">相关管理</h3>
-      <RouterLink to="/settings/analysis-service#analysis-runtime">检测器与分析帧率 <span aria-hidden="true">↗</span></RouterLink>
-      <RouterLink to="/settings/media-processing">录像编码、分段与取帧状态 <span aria-hidden="true">↗</span></RouterLink>
-      <RouterLink to="/cleanup">数据保留与清理 <span aria-hidden="true">↗</span></RouterLink>
-    </nav>
+    <section v-show="activeSection === 'appearance'" id="settings-appearance" class="card settings-panel" aria-labelledby="appearance-title">
+      <header class="panel-heading"><div><h2 id="appearance-title">外观</h2><p>主题偏好保存在此浏览器。</p></div></header>
+      <fieldset class="panel-body theme-options">
+        <legend class="theme-legend">主题</legend>
+        <label v-for="choice in themeChoices" :key="choice.value">
+          <input type="radio" name="appearance" :value="choice.value" :checked="themePreference === choice.value" @change="setTheme(choice.value)" />
+          {{ choice.label }}
+        </label>
+      </fieldset>
+    </section>
+
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, type MiLoginResp, type NotificationOutboxItem, type NotificationSettings, type NotificationSettingsUpdate, type QQNotificationSettings } from '../api/client'
 import { useButlerStore } from '../stores/butler'
+import { setTheme, themePreference, type Theme } from '../theme'
+import { defaultSettingsSection, settingsSections, type SettingsSection } from '../router/navigation'
 
 const props = defineProps<{ section?: string }>()
+const emit = defineEmits<{ directoryValues: [values: Partial<Record<SettingsSection, string>>] }>()
 const router = useRouter()
 const store = useButlerStore()
-const sections = [
-  { id: 'notifications', label: '通知渠道', description: 'Webhook、飞书和 QQ' },
-  { id: 'security', label: '登录安全', description: '会话有效期与管理员密码' },
-  { id: 'media-access', label: '媒体访问', description: '图片、回放和实时画面' },
-  { id: 'mijia', label: '米家接入', description: '小米账号与摄像头' },
-] as const
-const activeSection = ref<(typeof sections)[number]['id']>('notifications')
+const themeChoices: { value: Theme; label: string }[] = [
+  { value: 'system', label: '跟随系统' },
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+]
+const activeSection = ref<SettingsSection>(defaultSettingsSection)
 const channels = [
   { id: 'webhook', label: 'Webhook', description: '向自建服务发送告警' },
   { id: 'feishu', label: '飞书机器人', description: '向飞书群发送告警' },
@@ -419,6 +432,10 @@ const miCode = ref('')
 const miLoginState = ref<MiLoginResp | null>(null)
 const miStatus = ref<{ configured: boolean; user_id?: string }>({ configured: false })
 const miLogin = ref({ username: '', password: '' })
+const blankMiImport = () => ({ userId: '', serviceToken: '', ssecurity: '', passToken: '' })
+const miImport = ref(blankMiImport())
+const miImportMessage = ref('')
+const miImportError = ref('')
 const miDevices = ref<MiDevice[]>([])
 const devLoaded = ref(false)
 const devLoading = ref(false)
@@ -436,6 +453,8 @@ function openSection(section: typeof activeSection.value) {
   resetPasswordForm()
   miLogin.value.password = ''
   miCode.value = ''
+  miImport.value = blankMiImport()
+  miImportError.value = miImportMessage.value = ''
   activeSection.value = section
   if (section === 'security' && !securityLoaded.value) void loadSecuritySettings()
   if (section === 'media-access' && savedMediaProxy.value === null) void loadMediaAccess()
@@ -742,6 +761,35 @@ async function loadMiStatus() {
   }
 }
 
+function clearMiImportWhenClosed(event: Event) {
+  if (!(event.currentTarget as HTMLDetailsElement).open) miImport.value = blankMiImport()
+}
+
+async function importMiCredentials() {
+  if (miBusy.value || devLoading.value || onboarding.value) return
+  const { userId, serviceToken, ssecurity, passToken } = miImport.value
+  if (!userId || !serviceToken || !ssecurity) return
+  miBusy.value = true
+  miImportError.value = miImportMessage.value = ''
+  try {
+    await api.saveMiCreds({ userId, serviceToken, ssecurity, ...(passToken ? { passToken } : {}) })
+    miImport.value = blankMiImport()
+    miLoginState.value = null
+    miCode.value = ''
+    miRelogin.value = false
+    miDevices.value = []
+    devLoaded.value = false
+    miImportMessage.value = '凭据已导入。'
+    // Keep the saved result visible even if verifying the account status fails.
+    miStatus.value = { configured: true }
+    await loadMiStatus()
+  } catch {
+    miImportError.value = '凭据导入失败，请核对字段和服务连接后重试。'
+  } finally {
+    miBusy.value = false
+  }
+}
+
 function toggleMiLogin() {
   miRelogin.value = !miRelogin.value
   miLogin.value.password = ''
@@ -867,8 +915,7 @@ async function onboardMiDevice(device: MiDevice) {
       enabled: true,
     })
     await store.loadStreams()
-    store.activeStreamId = id
-    await router.push('/')
+    await router.push({ name: 'live', query: { stream_id: id } })
   } catch {
     devError.value = '无法接入摄像头，请检查设备状态后重试。'
   } finally {
@@ -878,8 +925,13 @@ async function onboardMiDevice(device: MiDevice) {
 
 onMounted(load)
 watch(() => props.section, value => {
-  openSection(sections.find(section => section.id === value)?.id || 'notifications')
+  openSection(settingsSections.find(section => section.id === value)?.id || defaultSettingsSection)
 }, { immediate: true })
+watchEffect(() => emit('directoryValues', {
+  appearance: themeChoices.find(choice => choice.value === themePreference.value)?.label,
+  mijia: miLoaded.value ? (miStatus.value.configured ? '已连接' : '未连接') : undefined,
+  'media-access': savedMediaProxy.value === null ? undefined : (savedMediaProxy.value ? '通过 BFF 代理' : '直接访问媒体'),
+}))
 onUnmounted(() => {
   qqBindingRequest?.abort()
   securityDisposed = true
@@ -887,61 +939,26 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.settings-page {
-  display: grid;
-  grid-template-areas: "title title" "menu panel" "related panel";
-  grid-template-columns: minmax(175px, 210px) minmax(0, 1fr);
-  grid-template-rows: auto auto 1fr;
-  align-items: start;
-  gap: 16px clamp(16px, 2.2vw, 28px);
-  width: 100%;
-}
-.settings-title { grid-area: title; margin: 0; }
-.settings-menu { display: grid; grid-area: menu; gap: 4px; padding: 6px; }
-.settings-menu button {
-  display: flex;
-  width: 100%;
-  min-height: 62px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 12px;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  background: transparent;
-  text-align: left;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.settings-menu button:hover { background: rgba(255, 255, 255, .045); }
-.settings-menu button[aria-current] {
-  border-color: rgba(56, 189, 248, .28); background: rgba(56, 189, 248, .1);
-  color: #c2edff; box-shadow: inset 3px 0 var(--accent);
-}
-.settings-menu small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.settings-page { width: min(100%, 700px); }
+.theme-options { border: 0; min-width: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.theme-options label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
+.theme-legend { margin-left: var(--section-inset); padding: 8px 0 0; }
 .chevron { color: var(--muted); font-size: 21px; line-height: 1; }
-.settings-menu button[aria-current] .chevron { color: var(--accent); }
-.related-links { display: grid; grid-area: related; gap: 2px; padding-inline: 12px; }
-.related-links h3 { margin: 0 0 3px; color: var(--muted); font-size: 12px; font-weight: 600; }
-.related-links a { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; font-size: 13px; }
-.related-links a span { color: var(--muted); }
-.related-links a:hover, .related-links a:hover span, .text-link { color: #7dd3fc; }
+.text-link { color: var(--accent); }
 .text-link { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
 .text-link:hover { text-decoration: underline; }
 
 .settings-panel {
   --section-inset: clamp(16px, 3vw, 30px);
-  grid-area: panel;
   padding: 0;
   background: var(--panel);
 }
 .panel-heading, .panel-body, .panel-footer, .disclosure-body { padding: 18px var(--section-inset); }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-block: 22px; }
-.panel-heading h3 { margin: 0; font-size: 18px; font-weight: 650; }
+.panel-heading h2 { margin: 0; font-size: 20px; font-weight: 650; }
 .panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .panel-body, .disclosure-body { display: grid; justify-items: start; gap: 12px; margin: 0; }
-.panel-body h4 { margin: 0; font-size: 15px; }
+.panel-body h3 { margin: 0; font-size: 15px; }
 .panel-footer { background: rgba(8, 15, 29, .23); border-top: 1px solid var(--border); font-size: 13px; }
 .panel-footer:last-child { border-radius: 0 0 13px 13px; }
 .footer-row { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; }
@@ -963,17 +980,17 @@ onUnmounted(() => {
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
-  color: #a9ddfa;
+  color: var(--accent);
   font-size: 13px;
   cursor: pointer;
 }
-.configure-button:hover:not(:disabled), .configure-button[aria-expanded="true"] { background: rgba(56, 189, 248, .12); }
+.configure-button:hover:not(:disabled), .configure-button[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .configure-button:disabled { opacity: .55; cursor: default; }
 .switch { position: relative; display: inline-flex; align-items: center; min-height: 44px; cursor: pointer; }
 .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
-.switch span { display: flex; width: 42px; height: 24px; align-items: center; padding: 3px; border: 1px solid #4c5e7d; border-radius: 999px; background: #293a56; }
-.switch span::after { content: ''; width: 16px; height: 16px; border-radius: 50%; background: #b6c5da; transition: transform .15s; }
-.switch input:checked + span { border-color: #47c6f5; background: #187eae; }
+.switch span { display: flex; width: 42px; height: 24px; align-items: center; padding: 3px; border: 1px solid var(--border); border-radius: 999px; background: var(--border); }
+.switch span::after { content: ''; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .15s; }
+.switch input:checked + span { border-color: var(--accent); background: var(--accent); }
 .switch input:checked + span::after { transform: translateX(18px); background: #fff; }
 .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 3px; }
 .switch input:disabled + span { opacity: .55; }
@@ -982,7 +999,7 @@ onUnmounted(() => {
 .fields-grid { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
 .field { display: grid; gap: 6px; min-width: 0; font-size: 13px; font-weight: 600; }
 .input { width: 100%; min-height: 40px; padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg); font-weight: 400; }
-.input::placeholder { color: #8798b2; }
+.input::placeholder { color: var(--muted); }
 .input:disabled { opacity: .6; }
 .check-label, .minutes-label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
 .check-label input { margin: 0; accent-color: var(--accent); }
@@ -992,9 +1009,9 @@ onUnmounted(() => {
 .mi-login, .verification { border-bottom: 1px solid var(--border); }
 .mi-feedback { padding-block: 12px; }
 .help, .success, .feedback { margin: 0; font-size: 13px; }
-.success { color: #86efac; }
-.feedback { width: 100%; padding: 8px 10px; border-radius: 8px; background: rgba(56, 189, 248, .1); }
-.feedback.error { color: #fecaca; background: rgba(239, 68, 68, .12); }
+.success { color: var(--ok); }
+.feedback { width: 100%; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.feedback.error { color: var(--danger); background: rgba(239, 68, 68, .12); }
 .panel-footer .feedback { margin-top: 10px; }
 
 .panel-disclosure { border-top: 1px solid var(--border); }
@@ -1008,22 +1025,9 @@ onUnmounted(() => {
 .record-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--border); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-@media (max-width: 760px) {
-  .settings-page { grid-template: "title" auto "menu" auto "panel" auto "related" auto / minmax(0, 1fr); gap: 14px; }
-  .settings-menu { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .settings-menu button { justify-content: center; min-height: 44px; padding: 4px; text-align: center; font-size: 13px; }
-  .settings-menu button[aria-current] { box-shadow: inset 0 -2px var(--accent); }
-  .settings-menu small, .settings-menu .chevron { display: none; }
-  .related-links { display: flex; gap: 6px 18px; flex-wrap: wrap; padding-inline: 6px; }
-  .related-links h3 { flex-basis: 100%; }
-  .related-links a { min-height: 32px; }
-}
 @media (max-width: 490px) {
   .fields-grid { grid-template-columns: minmax(0, 1fr); }
   .channel-fields { padding: 12px; }
   .record-list li { flex-wrap: wrap; }
-}
-@media (max-width: 420px) {
-  .settings-menu { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

@@ -318,6 +318,10 @@ func (h *Handler) handleSimulateAlertRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 	def.Enabled = true // Evaluate the draft as if enabled, without changing the saved rule.
+	if def.SchemaVersion == 2 {
+		h.simulateAlertFrames(w, r, def, body.From, body.To, body.Limit)
+		return
+	}
 	rows, err := h.st.ListRuleSimulationDetections(r.Context(), def.Scope.StreamIDs, body.From, body.To, body.Limit+1)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "could not read historical observations"})

@@ -181,10 +181,22 @@ onUnmounted(() => { active = false; pageRead.abort() })
 <style scoped src="../styles/management.css"></style>
 <style scoped src="../styles/admin-dashboard.css"></style>
 <style scoped>
-.redis-dashboard { --admin-accent: #fb7185; }
+.redis-dashboard { --admin-accent: var(--danger); }
 .redis-filters { margin: 12px 0; }
 .redis-filters input { width: min(340px, 100%); }
 .redis-category-list { display: grid; gap: 10px; margin: 12px 0 0; padding: 0; list-style: none; font-size: 13px; }
 .redis-category-list li > div:first-child { display: flex; justify-content: space-between; gap: 8px; }
 .redis-value { margin: 6px 0 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container management-panel (max-width: 640px) {
+  .redis-dashboard .table-scroll .key-cell { min-width: 0; }
+  .redis-dashboard .table-scroll :is(th, td) { padding-inline: 7px; }
+  .redis-dashboard .table-scroll table { table-layout: fixed; min-width: 0; width: 100%; }
+  .redis-dashboard .table-scroll :is(th, td):last-child { width: 70px; }
+  .redis-dashboard .table-scroll :is(th, td):nth-child(3) { width: 72px; white-space: normal; }
+  .redis-dashboard .table-scroll :is(th, td):is(:nth-child(2), :nth-child(4), :nth-child(5)) { display: none; }
+
+  .redis-dashboard .table-scroll .btn { padding-inline: 8px; }
+  .redis-dashboard .key-cell code { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+}
+
 </style>

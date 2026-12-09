@@ -69,6 +69,7 @@ function mount(apiOverrides = {}, streams = cameras()) {
       if (id === '../components/XiaomiPresetManager.vue') return { default: load('components/XiaomiPresetManager.vue'), __esModule: true }
       if (id === '../api/xiaomiPresets') return { xiaomiPresetsAPI: apiOverrides.xiaomiPresetsAPI }
       if (id === 'vue-router') return {
+        useRoute: () => ({ query: {} }),
         useRouter: () => ({ push: path => routes.push(path) }),
         RouterLink: vue.defineComponent({ props: ['to'], setup: (props, { slots }) => () => vue.h('a', { to: props.to }, slots.default?.()) }),
       }
@@ -122,16 +123,16 @@ test('camera settings render collapsed and mount analysis only for the expanded 
 test('rendered camera controls select the correct camera for live view and relay settings', async () => {
   const page = mount()
   await flush()
-  const cards = all(page.tree, node => node.type === 'article' && node.props.class === 'cam-card')
+  const cards = all(page.tree, node => node.type === 'article' && node.props.class?.includes('cam-card'))
   button(cards[1], '看护画面').props.onClick()
-  assert.equal(page.store.activeStreamId, 'entry')
-  assert.deepEqual(page.routes, ['/'])
+  assert.equal(page.store.activeStreamId, '')
+  assert.equal(page.routes[0].name, 'live')
+  assert.equal(page.routes[0].query.stream_id, 'entry')
   const details = ofType(cards[0], 'details')[0]
   details.props.onToggle({ currentTarget: { open: true } })
   await flush()
-  const relay = all(cards[0], node => node.type === 'a' && node.props.to === '/settings/stream-relay')[0]
-  relay.props.onClick()
-  assert.equal(page.store.activeStreamId, 'living')
+  const relay = all(cards[0], node => node.type === 'a' && node.props.to?.name === 'stream-relay')[0]
+  assert.equal(relay.props.to.query.stream_id, 'living')
   const mode = ofType(cards[0], 'select')[0]
   await mode.props.onChange({ target: { value: 'away' } })
   assert.deepEqual(page.changes, [['living', 'away']])

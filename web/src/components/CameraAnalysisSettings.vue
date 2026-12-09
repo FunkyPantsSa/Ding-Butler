@@ -142,7 +142,7 @@ onBeforeUnmount(() => { alive = false; ++runtimeSequence; runtimeController?.abo
 .input { min-width:0; min-height:40px; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); font-size:13px; }
 .field > .input { width:100%; }.fps-input { display:flex; align-items:center; gap:8px; }.fps-input .input { width:90px; }
 .analysis-actions { justify-content:flex-start; margin-top:18px; gap:10px; }.analysis-actions > .state { margin-left:auto; }
-.state { color:var(--muted); }.state.ok,.success { color:#86efac; }.error { color:#fca5a5; font-size:12px; }
+.state { color:var(--muted); }.state.ok,.success { color:var(--ok); }.error { color:var(--danger); font-size:12px; }
 .runtime-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr)); gap:10px; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
 .runtime-grid>div { display:flex; flex-direction:column; gap:5px; min-width:0; padding:10px 12px; border-radius:8px; background:var(--panel-alt); }.runtime-grid span { color:var(--muted); font-size:12px; }.runtime-grid strong { font-size:13px; overflow-wrap:anywhere; }
 @container camera-analysis (max-width:560px) {
