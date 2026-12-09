@@ -31,8 +31,8 @@
 | 数据库管理（4） | `GET /database`；`GET /database/tables/{table}`；`POST /database/cleanup/preview`；`POST /database/cleanup` | 数据与存储 → 数据库 → 概览、表记录与详情、清理预览及确认 |
 | 对象存储（4） | `GET /storage`；`GET /storage/objects`；`POST /storage/cleanup/preview`；`POST /storage/cleanup` | 数据与存储 → 对象存储 → 用量、文件夹浏览、清理预览及确认 |
 | 统一清理（7） | `GET/POST /storage/retention/policy`；`POST /storage/retention/preview`；`GET/POST /storage/retention/jobs`；`GET /storage/retention/jobs/{job_id}`；`POST /storage/retention/jobs/{job_id}/resume` | 清理中心 → 保留策略、预览、后台清理、继续原任务 |
-| 录像管理（5） | `GET /recordings/storage`；`POST /recordings/archive`；`POST /recordings/exports`；`POST /recordings/cleanup/preview`；`POST /recordings/cleanup` | 对象存储/录像回放 → 录像管理与上传、历史录像预览；录像回放 → 选择时间段导出。旧同步 cleanup 仅保留兼容封装，当前页面不调用 |
-| 录像后台清理（4） | `GET/POST /recordings/cleanup/jobs`；`GET /recordings/cleanup/jobs/{job_id}`；`POST /recordings/cleanup/jobs/{job_id}/cancel` | 清理中心/对象存储/录像回放 → 创建任务、列表恢复与进度结果、停止；单任务详情仅有 API 封装，作为备用重复读取能力，当前页面使用列表 |
+| 录像管理（5） | `GET /recordings/storage`；`POST /recordings/archive`；`POST /recordings/exports`；`POST /recordings/cleanup/preview`；`POST /recordings/cleanup` | 清理中心或对象存储 → 录像管理与上传、历史录像清理预览；录像回放 → 选择时间段导出。旧同步 cleanup 仅保留兼容封装，当前页面不调用 |
+| 录像后台清理（4） | `GET/POST /recordings/cleanup/jobs`；`GET /recordings/cleanup/jobs/{job_id}`；`POST /recordings/cleanup/jobs/{job_id}/cancel` | 清理中心/对象存储 → 创建任务、列表恢复与进度结果、停止；单任务详情仅有 API 封装，作为备用重复读取能力，当前页面使用列表 |
 | 录像处理设置（3） | `GET/POST /recordings/processing`；`POST /recordings/storage/cache` | 媒体处理 → 编码、分段、运行指标；录像管理与上传 → 本地缓存时长 |
 | Redis 管理（5） | `GET /redis`；`GET /redis/keys`；`GET /redis/key`；`POST /redis/cleanup/preview`；`POST /redis/cleanup` | 数据与存储 → Redis → 概览、键列表/详情、缓存清理预览及确认 |
 | 中转与档位检测（5） | `GET /streams/{id}/diagnostics`；`POST /streams/{id}/quality`；`POST /streams/{id}/quality-probes`；`GET/DELETE /streams/{id}/quality-probes/{probe_id}` | 设置与状态 → 摄像头中转 → 实际流参数、拉流设置、检测可用档位、进度/结果、取消检测、应用此档；摄像头设置提供跳转 |

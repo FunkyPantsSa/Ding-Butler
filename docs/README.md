@@ -5,7 +5,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | [架构](architecture/) | [系统边界、实时链路、告警和存储](architecture/overview.md) |
-| [开发](development/) | [本地开发与贡献指南](development/contributing.md) · [测试与现场验收](development/testing.md) |
+| [开发](development/) | [本地开发与贡献指南](development/contributing.md) · [测试与现场验收](development/testing.md) · [前端响应式改造开发任务书](development/frontend-redesign.md) |
 | [运维](operations/) | [运行与排障手册](operations/runbook.md) · [备份、恢复与回滚](operations/backup-and-restore.md) |
 | [参考](reference/) | [配置参考](reference/configuration.md) · [接口契约](reference/contracts.md) · [前端接口索引](reference/frontend-api-coverage.md) · [推理模型](reference/models.md) |
 | [功能专题](features/) | 巡视、告警、摄像头、录像与数据保留 |
