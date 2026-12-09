@@ -2,7 +2,6 @@
   <div class="card events-view">
     <header class="page-header">
       <h1 class="page-title">事件时间线</h1>
-
     </header>
 
     <section class="event-filters" aria-label="事件筛选">
@@ -61,51 +60,60 @@
       <span>有新的事件</span>
       <button type="button" class="btn" :disabled="loading" @click="reload">查看最新事件</button>
     </div>
-    <p v-if="actionError" class="event-error" role="alert">{{ actionError }}</p>
-    <p v-if="detailLoading || mediaLoading" class="action-status muted" role="status">{{ detailLoading ? '正在加载事件详情…' : '正在加载事件媒体…' }}</p>
+    <section class="event-results" aria-label="告警记录" :aria-busy="loading">
+      <p v-if="loadError" class="empty-state event-error" role="alert">{{ loadError }}</p>
+      <p v-else-if="loading && !events.length" class="empty-state muted" role="status">正在加载事件…</p>
+      <p v-else-if="!events.length" class="empty-state muted">{{ highRiskOnly ? '当前筛选条件下暂无高风险事件' : '当前筛选条件下暂无告警事件' }}</p>
 
-    <section class="event-results" aria-label="告警记录">
-      <div class="timeline" :aria-busy="loading">
-        <p v-if="loadError" class="empty-state event-error" role="alert">{{ loadError }}</p>
-        <p v-else-if="loading && !events.length" class="empty-state muted" role="status">正在加载事件…</p>
-        <p v-else-if="!events.length" class="empty-state muted">{{ highRiskOnly ? '当前筛选条件下暂无高风险事件' : '当前筛选条件下暂无告警事件' }}</p>
+      <div v-if="selectedEvent" class="event-layout">
+        <ol class="timeline" aria-label="事件列表">
+          <li v-for="ev in events" :key="ev.id">
+            <button type="button" class="event-item" :aria-pressed="ev.id === selectedEvent.id" aria-controls="event-preview" @click="selectEvent(ev.id)">
+              <span class="ev-heading">
+                <strong>{{ ev.rule_name || eventTypeName(ev.event_type) }}</strong>
+                <span :class="['badge', `badge-${ev.severity}`]">{{ severityLabels[ev.severity] }}</span>
+                <span v-if="ev.status === 'acked' || ev.status === 'confirmed'" class="badge badge-ok">已确认</span>
+                <span v-else-if="ev.status === 'false_positive'" class="badge badge-low">已标误报</span>
+              </span>
+              <span v-if="ev.summary" class="ev-summary">{{ ev.summary }}</span>
+              <span class="ev-meta muted">
+                <span>{{ cameraNames.get(ev.stream_id) || ev.stream_id }}</span>
+                <time :datetime="new Date(ev.occurred_at).toISOString()">{{ formatTime(ev.occurred_at) }}</time>
+              </span>
+            </button>
+          </li>
+        </ol>
 
-        <article v-for="ev in events" :key="ev.id" :class="['ev-row', { 'has-snapshot': ev.snapshot_url && !failedSnapshots.has(ev.snapshot_url) }]">
-          <button v-if="ev.snapshot_url && !failedSnapshots.has(ev.snapshot_url)" type="button" class="snapshot-button" aria-label="查看事件快照" :disabled="mediaLoading" @click="openMedia(ev, false)">
-            <span class="snap-wrap">
-              <img :key="ev.snapshot_url" :src="alertSnapshotURL(ev.id)" alt="" class="thumb" loading="lazy" decoding="async" @error="failedSnapshots.add(ev.snapshot_url)" />
-            </span>
-          </button>
-
-          <div class="ev-content">
-            <div class="ev-heading">
-              <h2>{{ ev.rule_name || eventTypeName(ev.event_type) }}</h2>
-              <span :class="['badge', `badge-${ev.severity}`]">{{ severityLabels[ev.severity] }}</span>
-              <span v-if="ev.status === 'acked' || ev.status === 'confirmed'" class="badge badge-ok">已确认</span>
-              <span v-else-if="ev.status === 'false_positive'" class="badge badge-low">已标误报</span>
-            </div>
-            <p v-if="ev.summary" class="ev-summary">{{ ev.summary }}</p>
-            <p class="ev-meta muted">
-              <span>{{ cameraNames.get(ev.stream_id) || ev.stream_id }}</span>
-              <time>{{ formatTime(ev.occurred_at) }}</time>
-              <span v-if="ev.snapshot_url ? failedSnapshots.has(ev.snapshot_url) : ev.event_type !== 'test_alert'" class="clip-status">{{ ev.snapshot_url ? '快照加载失败' : '暂无快照' }}</span>
-              <span v-if="ev.clip_status === 'pending' || ev.clip_status === 'processing'" class="clip-status">片段生成中</span>
-              <span v-else-if="ev.clip_status === 'failed'" class="clip-status">片段不可用</span>
-            </p>
+        <section id="event-preview" ref="previewPanel" class="event-preview" tabindex="-1" aria-labelledby="event-preview-title">
+          <header class="preview-header">
+            <h2 id="event-preview-title">事件快照</h2>
+            <button v-if="snapshotKey" type="button" class="btn" :disabled="snapshotState !== 'ready' || mediaLoading" @click="openMedia(selectedEvent, false)">放大</button>
+          </header>
+          <div class="snapshot-frame">
+            <img v-if="snapshotKey" v-show="snapshotState === 'ready'" :key="snapshotKey" ref="snapshotImage"
+              :src="alertSnapshotURL(selectedEvent.id)" :alt="`${selectedEvent.rule_name || eventTypeName(selectedEvent.event_type)}的快照`"
+              decoding="async" @load="updateSnapshotState($event, 'ready')" @error="updateSnapshotState($event, 'error')" />
+            <p v-if="!snapshotKey" class="empty-state muted">暂无快照</p>
+            <p v-else-if="snapshotState === 'loading'" class="empty-state muted" role="status">正在加载快照…</p>
+            <p v-else-if="snapshotState === 'error'" class="empty-state event-error" role="status">快照加载失败，请刷新重试。</p>
           </div>
 
           <div class="ev-actions">
             <div class="ev-action-group">
-              <RouterLink class="btn ev-play" :to="{ path: '/playback', query: { stream_id: ev.stream_id, event_id: ev.id, time: String(ev.occurred_at) } }">定位录像</RouterLink>
-              <button v-if="ev.clip_url" type="button" class="btn" aria-label="播放事件前后录像" :disabled="mediaLoading" @click="openMedia(ev, true)">片段</button>
-              <button type="button" class="btn" @click="inspectEvent(ev)">详情</button>
+              <RouterLink class="btn ev-play" :to="{ path: '/playback', query: { stream_id: selectedEvent.stream_id, event_id: selectedEvent.id, time: String(selectedEvent.occurred_at) } }">定位录像</RouterLink>
+              <button v-if="selectedEvent.clip_url" type="button" class="btn" aria-label="播放事件前后录像" :disabled="mediaLoading" @click="openMedia(selectedEvent, true)">片段</button>
+              <button type="button" class="btn" @click="inspectEvent(selectedEvent)">详情</button>
+              <span v-if="selectedEvent.clip_status === 'pending' || selectedEvent.clip_status === 'processing'" class="clip-status">片段生成中</span>
+              <span v-else-if="selectedEvent.clip_status === 'failed'" class="clip-status">片段不可用</span>
             </div>
-            <div v-if="!['acked', 'confirmed', 'false_positive'].includes(ev.status)" class="ev-action-group ev-review">
-              <button type="button" class="btn" :disabled="Boolean(markingId)" @click="mark(ev.id, 'acked')">确认</button>
-              <button type="button" class="btn" :disabled="Boolean(markingId)" @click="mark(ev.id, 'false_positive')">误报</button>
+            <div v-if="!['acked', 'confirmed', 'false_positive'].includes(selectedEvent.status)" class="ev-action-group ev-review">
+              <button type="button" class="btn" :disabled="Boolean(markingId)" @click="mark(selectedEvent.id, 'acked')">确认</button>
+              <button type="button" class="btn" :disabled="Boolean(markingId)" @click="mark(selectedEvent.id, 'false_positive')">误报</button>
             </div>
           </div>
-        </article>
+          <p v-if="actionError" class="action-status event-error" role="alert">{{ actionError }}</p>
+          <p v-if="detailLoading || mediaLoading" class="action-status muted" role="status">{{ detailLoading ? '正在加载事件详情…' : '正在加载事件媒体…' }}</p>
+        </section>
       </div>
 
       <nav class="event-pagination" aria-label="事件分页">
@@ -171,7 +179,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, type BusinessEvent, type EventStats } from '../api/client'
 import MediaPreview from '../components/MediaPreview.vue'
@@ -197,7 +205,16 @@ const timeRangeLabel = computed(() => {
   return from ? `${from} 起` : `截至 ${to}`
 })
 const events = ref<BusinessEvent[]>([])
-const failedSnapshots = ref(new Set<string>())
+const selectedEventId = ref('')
+const selectedEvent = computed(() => events.value.find(ev => ev.id === selectedEventId.value))
+const previewPanel = ref<HTMLElement | null>(null)
+const snapshotImage = ref<HTMLImageElement | null>(null)
+const snapshotKey = computed(() => {
+  const ev = selectedEvent.value
+  return ev?.snapshot_url ? JSON.stringify([ev.id, ev.snapshot_url]) : ''
+})
+const snapshotState = ref<'loading' | 'ready' | 'error'>('loading')
+watch(snapshotKey, () => { snapshotState.value = 'loading' })
 const stats = ref<EventStats | null>(null)
 const page = ref(1)
 const pageSize = ref(10)
@@ -226,6 +243,21 @@ let mediaSequence = 0
 let disposed = false
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
 let observedEvents = new Map(store.events.map((ev) => [ev.id, ev]))
+
+async function selectEvent(id: string) {
+  if (id !== selectedEventId.value) {
+    selectedEventId.value = id
+    actionError.value = ''
+    closeDetail()
+    closeMedia()
+  }
+  await nextTick()
+  if (selectedEventId.value === id && window.matchMedia('(max-width: 760px)').matches) previewPanel.value?.focus()
+}
+
+function updateSnapshotState(event: Event, state: 'ready' | 'error') {
+  if (event.currentTarget === snapshotImage.value) snapshotState.value = state
+}
 
 function parseTimeRange(start: string, end: string) {
   const from = start ? new Date(start).getTime() : undefined
@@ -280,7 +312,9 @@ async function loadPage(target: number, refreshStats: boolean, background = fals
     .then(result => {
       if (!current()) return
       const concurrentUpdates = new Map(store.events.filter((ev) => ev !== cachedAtRequest.get(ev.id)).map((ev) => [ev.id, ev]))
-      events.value = (result.events || []).map((ev) => mergeEventUpdate(ev, concurrentUpdates.get(ev.id)))
+      const nextEvents = (result.events || []).map((ev) => mergeEventUpdate(ev, concurrentUpdates.get(ev.id)))
+      if (!nextEvents.some(ev => ev.id === selectedEventId.value)) selectedEventId.value = nextEvents[0]?.id ?? ''
+      events.value = nextEvents
       hasMore.value = Boolean(result.has_more)
     }).catch((error: any) => {
       if (current() && !signal.aborted) loadError.value = error?.message || '事件加载失败，请重试。'
@@ -300,7 +334,6 @@ async function loadPage(target: number, refreshStats: boolean, background = fals
 }
 
 function reload() {
-  failedSnapshots.value.clear()
   actionError.value = ''
   return loadPage(1, true)
 }
@@ -474,7 +507,7 @@ async function mark(id: string, status: string) {
       // A clip SSE update may contain the old status; update the shared cache too.
       store.events = store.events.map(ev => ev.id === id ? { ...ev, status } : ev)
       if (detailEv.value?.id === id) detailEv.value = { ...detailEv.value, status }
-      if (sequence === requestSequence) await loadPage(page.value, true)
+      if (sequence === requestSequence) await loadPage(page.value, true, true)
     }
   } catch (error: any) {
     if (!disposed && sequence === requestSequence) actionError.value = eventActionError(error, '事件状态更新失败，请重试。')
@@ -504,7 +537,6 @@ function alertSnapshotURL(id: string) {
 .events-view { container: events / inline-size; }
 .page-header, .modal-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .page-header { margin-bottom: 12px; }
-.page-header .btn { padding-inline: 10px; color: var(--muted); background: transparent; font-size: 12px; }
 .modal-header { margin-bottom: 12px; }
 .modal-header strong { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .event-filters, .event-results { --control-height: 40px; }
@@ -536,32 +568,37 @@ function alertSnapshotURL(id: string) {
 .event-stats .risk-filter-active { box-shadow: inset 0 0 0 1px #fca5a5; }
 .risk-filter-active .risk-filter { color: #fca5a5; }
 .event-error { color: #fca5a5; font-size: 13px; }
-.action-status { margin: 8px 0; font-size: 13px; }
+.action-status { margin: 0; font-size: 13px; }
 .event-update { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-block: 8px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; background: #13263b; font-size: 13px; }
 .event-update .btn { padding: 4px 9px; min-height: 30px; font-size: 12px; }
 .event-results { border: 1px solid var(--border); border-radius: 10px; background: #0e192c; }
 .empty-state { margin: 0; padding: 18px 12px; text-align: center; font-size: 13px; }
-.ev-row { --thumb-width: 120px; --thumb-height: 68px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px 12px; padding: 9px 10px; min-width: 0; }
-.ev-row + .ev-row { border-top: 1px solid var(--border); }
-.ev-row:focus-within, .ev-row:hover { background: #132139; }
-.ev-row.has-snapshot { grid-template-columns: var(--thumb-width) minmax(0, 1fr) auto; }
-.ev-content { min-width: 0; }
-.ev-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; }
-.ev-heading h2 { margin: 0; font-size: 15px; line-height: 1.3; }
+.event-layout { display: grid; grid-template-columns: clamp(210px, 29%, 320px) minmax(0, 1fr); gap: 12px; align-items: start; padding: 12px; }
+.timeline { display: grid; gap: 6px; min-width: 0; max-height: 540px; overflow: auto; list-style: none; margin: 0; padding: 0 4px 0 0; }
+.event-item {
+  display: grid; gap: 4px; width: 100%; min-width: 0; padding: 10px 12px; text-align: left;
+  border: 1px solid var(--border); border-radius: 8px; background: #132131; color: inherit; cursor: pointer; touch-action: manipulation;
+}
+.event-item:hover { border-color: #5793b3; }
+.event-item[aria-pressed="true"] { border-color: #53b6e4; background: #192f43; box-shadow: inset 3px 0 #53b6e4; }
+.event-item:focus-visible { outline-offset: -3px; }
+.ev-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; overflow-wrap: anywhere; }
+.ev-heading strong { font-size: 15px; line-height: 1.3; }
 .ev-heading .badge { padding: 1px 6px; font-size: 11px; white-space: nowrap; }
-.ev-summary { margin: 4px 0 0; font-size: 13px; overflow-wrap: anywhere; }
-.ev-meta { display: flex; flex-wrap: wrap; gap: 1px 9px; margin: 4px 0 0; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.clip-status { color: #cbd5e1; }
-.ev-actions, .ev-action-group { display: flex; align-items: center; gap: 4px; }
-.ev-actions { flex-direction: column; align-items: flex-end; }
-.ev-action-group .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; border-radius: 7px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }
+.ev-summary { font-size: 13px; overflow-wrap: anywhere; }
+.ev-meta { display: flex; flex-wrap: wrap; gap: 1px 9px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.event-preview { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: #132131; scroll-margin-top: 12px; }
+.event-preview:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.preview-header, .ev-actions, .ev-action-group { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.preview-header, .ev-actions { justify-content: space-between; }
+.preview-header { min-height: 34px; }
+.preview-header h2 { margin: 0; font-size: 16px; }
+.snapshot-frame { display: grid; place-items: center; aspect-ratio: 16 / 9; max-height: 480px; overflow: hidden; border-radius: 6px; background: #070e1c; }
+.snapshot-frame img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+.clip-status { color: var(--muted); font-size: 12px; }
+.event-preview .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 34px; border-radius: 7px; padding: 3px 9px; font-size: 12px; white-space: nowrap; }
 .ev-play { border-color: #2b5470; background: #132c44; color: #bae6fd; }
 .ev-review .btn { background: transparent; color: var(--muted); }
-.snapshot-button { display: grid; place-items: center; width: 100%; height: var(--thumb-height); padding: 0; border: 0; border-radius: 6px; background: #070e1c; cursor: pointer; }
-.snapshot-button:hover { box-shadow: 0 0 0 1px var(--accent); }
-.snapshot-button:disabled { cursor: wait; }
-.snap-wrap { position: relative; display: inline-block; max-width: 100%; }
-.thumb { display: block; width: auto; height: auto; max-width: var(--thumb-width); max-height: var(--thumb-height); border-radius: 5px; }
 .event-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 8px; padding: 8px 10px; border-top: 1px solid var(--border); font-size: 12px; }
 .page-size, .page-actions { display: flex; align-items: center; gap: 5px; }
 .page-size { color: var(--muted); }
@@ -574,7 +611,6 @@ function alertSnapshotURL(id: string) {
   padding: var(--modal-pad-top) max(12px, env(safe-area-inset-right, 0px)) var(--modal-pad-bottom) max(12px, env(safe-area-inset-left, 0px));
 }
 .modal-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; width: min(720px, 100%); min-width: 0; max-height: calc(100vh - var(--modal-pad-top) - var(--modal-pad-bottom)); max-height: calc(100dvh - var(--modal-pad-top) - var(--modal-pad-bottom)); overflow-y: auto; overscroll-behavior: contain; }
-.modal-card .snap-wrap img { display: block; }
 .detail-pre { background: #020617; padding: 12px; border-radius: 8px; font-size: 12px; overflow: auto; max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; }
 .rule-evidence { margin: 16px 0; padding: 14px; background: var(--panel-alt); border-radius: 8px; font-size: 13px; }
 .rule-evidence h2 { margin: 0 0 10px; font-size: 15px; }
@@ -583,9 +619,6 @@ function alertSnapshotURL(id: string) {
 .rule-evidence dd { margin: 0; overflow-wrap: anywhere; }
 @container events (max-width: 640px) {
   .event-stats > div { display: grid; align-content: start; gap: 1px; padding: 6px 8px; }
-  .ev-row.has-snapshot { --thumb-width: 100px; --thumb-height: 57px; grid-template-columns: var(--thumb-width) minmax(0, 1fr); }
-  .ev-row { grid-template-columns: minmax(0, 1fr); }
-  .ev-actions { grid-column: 1 / -1; flex-direction: row; justify-content: space-between; align-items: center; flex-wrap: wrap; }
 }
 @container events (max-width: 500px) {
   .event-filters, .event-results { --control-height: 44px; }
@@ -599,25 +632,27 @@ function alertSnapshotURL(id: string) {
   .event-stats { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .event-stats > div { grid-column: span 2; }
   .event-stats > div:nth-last-child(-n + 2) { grid-column: span 3; }
-  .ev-row.has-snapshot { --thumb-width: 82px; --thumb-height: 51px; }
-  .ev-row { padding: 8px; gap: 6px 8px; }
-  .ev-actions, .ev-action-group { gap: 3px; }
-  .ev-action-group .btn, .page-size .select, .page-actions .btn { min-height: var(--control-height); }
-  .ev-action-group .btn { min-width: 44px; }
+  .event-layout { padding: 8px; gap: 8px; }
+  .event-preview { padding: 8px; }
+  .event-preview .btn, .page-size .select, .page-actions .btn { min-height: var(--control-height); }
+  .event-preview .btn { min-width: 44px; }
 }
 @container events (max-width: 305px) {
   .custom-label-suffix { display: none; }
   .event-stats dd { font-size: 18px; line-height: 1.15; }
-  .ev-row.has-snapshot { --thumb-width: 68px; --thumb-height: 44px; }
-  .ev-heading h2 { font-size: 14px; }
+  .ev-heading strong { font-size: 14px; }
   .ev-meta { column-gap: 6px; font-size: 11px; }
   .page-count { order: -1; flex-basis: 100%; }
+}
+@media (max-width: 760px) {
+  .event-layout { grid-template-columns: minmax(0, 1fr); }
+  .timeline { max-height: 220px; }
 }
 @media (max-width: 640px) { .modal-card { padding: 12px; } }
 @media (pointer: coarse) {
   .event-filters, .event-results { --control-height: 44px; }
-  .ev-action-group .btn, .event-update .btn, .page-size .select, .page-actions .btn { min-height: var(--control-height, 44px); }
-  .ev-action-group .btn { min-width: 44px; }
+  .event-preview .btn, .event-update .btn, .page-size .select, .page-actions .btn { min-height: var(--control-height, 44px); }
+  .event-preview .btn { min-width: 44px; }
   .text-button { min-height: 34px; }
 }
 .maintenance-link { display: flex; justify-content: flex-end; margin-top: 12px; font-size: 13px; }

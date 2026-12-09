@@ -15,7 +15,7 @@
 ## 功能专题
 
 - **智能巡视** · [一期设计](features/patrol/smart-patrol-design.md) · [当前配置和操作](operations/runbook.md#智能巡视)
-- **告警规则** · [自定义规则设计](features/alerts/custom-alert-rules-design.md) · [一期实施记录](features/alerts/custom-alert-rules-implementation.md)
+- **告警规则** · [自定义规则设计](features/alerts/custom-alert-rules-design.md) · [一期实施记录](features/alerts/custom-alert-rules-implementation.md) · [宠物停留与告警设计](features/alerts/pet-alerts-design.md)
 - **摄像头接入** · [米家预置位能力](features/cameras/preset-probe.md) · [档位检测设计](features/cameras/xiaomi-stream-probe-design.md) · [实现与验收](features/cameras/xiaomi-stream-probe-implementation.md)
 - **录像与保留** · [统一保留策略](features/storage/cleanup-retention-plan.md) · [连续录像清理任务](features/storage/cleanup-redesign.md) · [历史录像合并评估](features/storage/recording-consolidation.md)
 

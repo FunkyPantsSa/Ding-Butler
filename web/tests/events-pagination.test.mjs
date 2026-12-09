@@ -42,7 +42,7 @@ function mount(overrides = {}, initialStore = {}) {
     setTimeout(fn) { timers.set(++timerID, fn); return timerID },
     clearTimeout(id) { timers.delete(id) },
   }
-  vm.runInNewContext(code, { module, exports: module.exports, console, AbortController, window: timerApi, ...timerApi,
+  vm.runInNewContext(code, { module, exports: module.exports, console, AbortController, window: { ...timerApi, matchMedia: () => ({ matches: false }) }, ...timerApi,
     require(id) {
       if (id === 'vue') return { ...vue, onMounted(fn) { mounted.push(fn) }, onUnmounted(fn) { unmounted.push(fn) } }
       if (id === '../api/client') return { api: instrumented }
@@ -84,6 +84,22 @@ test('event timeline loads bounded pages and gets full-filter statistics only on
   assert.equal(view.state.page.value, 2)
   await view.state.changePage(0)
   assert.equal(view.calls.pages.length, 4)
+  view.dispose()
+})
+
+test('the preview follows the selected event and updates when that event leaves the page', async () => {
+  const first = event('first', { snapshot_url: '/first.jpg' })
+  const second = event('second', { snapshot_url: '/second.jpg' })
+  const noSnapshot = event('missing')
+  const view = mount({ getEvents: async ({ page }) => ({ events: page === '1' ? [first, second, noSnapshot] : [noSnapshot], has_more: page === '1' }) })
+  await view.state.reload()
+  assert.equal(view.state.selectedEvent.value.id, 'first')
+  await view.state.selectEvent('second')
+  assert.equal(view.state.selectedEvent.value.id, 'second')
+  assert.match(view.state.snapshotKey.value, /second\.jpg/)
+  await view.state.changePage(2)
+  assert.equal(view.state.selectedEvent.value.id, 'missing')
+  assert.equal(view.state.snapshotKey.value, '')
   view.dispose()
 })
 
@@ -271,6 +287,7 @@ test('SSE batches new events on page one and refreshes rows and totals without c
   refreshStats.resolve(counts({ total: 3 }))
   await new Promise(setImmediate)
   assert.deepEqual(plain(view.state.events.value).map(ev => ev.id), ['new-second', 'new-first', 'old'])
+  assert.equal(view.state.selectedEvent.value.id, 'old', 'live refresh preserves the current selection')
   assert.equal(view.state.stats.value.total, 3)
   assert.equal(view.timers.size, 0)
   view.dispose()
