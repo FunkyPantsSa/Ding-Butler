@@ -27,31 +27,6 @@
         </div>
       </div>
 
-      <div v-if="report?.routine_insights?.length" class="insights-box">
-        <h2>检测记录趋势</h2>
-        <ul>
-          <li v-for="(item, idx) in report.routine_insights" :key="idx">{{ item }}</li>
-        </ul>
-      </div>
-
-      <section v-if="recentEvents" class="recent-events" aria-labelledby="report-recent-events">
-        <h2 id="report-recent-events">最近事件（最多 10 条）</h2>
-        <p v-if="!recentEvents.length" class="muted">当日暂无告警事件</p>
-        <ul v-else class="event-list">
-          <li v-for="event in recentEvents" :key="event.id">
-            <RouterLink :to="eventLink(event.id)" class="event-link">
-              <time :datetime="new Date(event.occurred_at).toISOString()">{{ formatEventTime(event.occurred_at) }}</time>
-              <span class="event-detail">
-                <strong>{{ event.rule_name || eventTypeName(event.event_type) }}</strong>
-                <span v-if="event.summary && event.summary.trim() !== (event.rule_name || eventTypeName(event.event_type)).trim()" class="muted">{{ event.summary }}</span>
-              </span>
-              <span class="muted">{{ severityName(event.severity) }}</span>
-              <span class="play-label">查看详情</span>
-            </RouterLink>
-          </li>
-        </ul>
-      </section>
-
       <div v-show="report" class="charts-grid">
         <div class="chart-card">
           <h2>按小时统计</h2>
@@ -93,7 +68,30 @@
       </section>
       <div v-else-if="report" class="md-box" v-html="renderedHtml"></div>
 
+      <div v-if="report?.routine_insights?.length" class="insights-box">
+        <h2>检测记录趋势</h2>
+        <ul>
+          <li v-for="(item, idx) in report.routine_insights" :key="idx">{{ item }}</li>
+        </ul>
+      </div>
 
+      <section v-if="recentEvents" class="recent-events" aria-labelledby="report-recent-events">
+        <h2 id="report-recent-events">最近事件（最多 10 条）</h2>
+        <p v-if="!recentEvents.length" class="muted">当日暂无告警事件</p>
+        <ul v-else class="event-list">
+          <li v-for="event in recentEvents" :key="event.id">
+            <RouterLink :to="eventLink(event.id)" class="event-link">
+              <time :datetime="new Date(event.occurred_at).toISOString()">{{ formatEventTime(event.occurred_at) }}</time>
+              <span class="event-detail">
+                <strong>{{ event.rule_name || eventTypeName(event.event_type) }}</strong>
+                <span v-if="event.summary && event.summary.trim() !== (event.rule_name || eventTypeName(event.event_type)).trim()" class="muted">{{ event.summary }}</span>
+              </span>
+              <span class="muted">{{ severityName(event.severity) }}</span>
+              <span class="play-label">查看详情</span>
+            </RouterLink>
+          </li>
+        </ul>
+      </section>
     </div>
   </div>
 </template>
@@ -246,7 +244,7 @@ onUnmounted(() => {
 .report-table th, .report-table td { padding: 8px 5px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .stat-box { background: var(--panel-alt); padding: 14px; border-radius: 10px; border: 1px solid var(--border); min-width: 0; }
 .stat-num { font-size: 26px; font-weight: 700; margin-top: 4px; color: var(--accent); overflow-wrap: anywhere; }
-.insights-box { background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
+.insights-box { background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-top: 16px; font-size: 13px; }
 .insights-box h2 { margin: 0; font-size: 15px; }
 .insights-box ul { margin: 6px 0 0 18px; padding: 0; }
 .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-top: 16px; align-items: start; }

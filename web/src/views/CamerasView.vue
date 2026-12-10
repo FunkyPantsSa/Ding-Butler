@@ -94,45 +94,95 @@
     </div>
 
     <!-- 添加 / 重命名 / 配置弹窗 -->
-    <div v-if="editModal" class="modal-mask" v-escape-dismiss="() => { editModal = false }" @click.self="editModal = false">
+    <div v-if="editModal" class="modal-mask" v-escape-dismiss="closeEdit" @click.self="closeEdit">
       <div class="modal-card" role="dialog" aria-modal="true" aria-label="摄像头配置">
         <div class="top-bar">
           <strong>{{ isEditing ? '重命名与配置摄像头' : '手动添加摄像头' }}</strong>
-          <button class="btn" @click="editModal = false">关闭</button>
+          <button class="btn" :disabled="savingCamera" @click="closeEdit">关闭</button>
         </div>
-        <div class="form-grid">
-          <label class="field">
-            <span class="muted">流 ID</span>
-            <input v-model="editForm.id" :disabled="isEditing" placeholder="如 cam_living" class="input" />
-          </label>
-          <label class="field">
-            <span class="muted">摄像头名称</span>
-            <input v-model="editForm.name" placeholder="如 客厅摄像头" class="input" />
-          </label>
-          <label class="field" style="grid-column:1 / -1">
-            <span class="muted">视频源地址（rtsp:// / xiaomi:// / 本地视频路径 / mock://）</span>
-            <input v-model="editForm.internal_rtsp_url" class="input" />
-          </label>
-          <label class="field">
-            <span class="muted">米家设备 DID（可选）</span>
-            <input v-model="editForm.mi_device_id" placeholder="填写设备 DID" class="input" />
-          </label>
-          <label class="field">
-            <span class="muted">值守模式</span>
-            <select v-model="editForm.mode" class="input">
-              <option value="home">在家照护</option>
-              <option value="away">无人值守</option>
-              <option value="pet">宠物模式</option>
-              <option value="night">夜间加强</option>
-            </select>
-          </label>
-        </div>
-        <div class="row" style="margin-top:14px;justify-content:space-between">
-          <label class="muted" style="font-size:13px">
-            <input type="checkbox" v-model="editForm.enabled" /> 启用分析流
-          </label>
-          <button class="btn btn-primary" @click="saveEdit">保存配置</button>
-        </div>
+        <form novalidate @submit.prevent="saveEdit">
+          <fieldset class="camera-form-fields" :disabled="savingCamera">
+            <div class="form-grid">
+              <label v-if="!isEditing" class="field">
+                <span class="muted">接入方式</span>
+                <select v-model="sourceMode" class="input">
+                  <option value="hikvision">海康威视（IP、账号、密码）</option>
+                  <option value="url">自定义视频源</option>
+                </select>
+              </label>
+              <label class="field" :class="{ 'full-field': isEditing }">
+                <span class="muted">摄像头名称{{ sourceMode === 'hikvision' && !isEditing ? '（可选）' : '' }}</span>
+                <input v-model.trim="editForm.name" placeholder="如 客厅摄像头" class="input" :required="sourceMode === 'url' || isEditing" />
+              </label>
+              <template v-if="sourceMode === 'hikvision'">
+                <label class="field full-field">
+                  <span class="muted">相机 IP</span>
+                  <input v-model.trim="hikvisionForm.ip" placeholder="填写相机的 IP 地址" class="input" spellcheck="false" required />
+                </label>
+                <label class="field">
+                  <span class="muted">相机用户名</span>
+                  <input v-model.trim="hikvisionForm.username" placeholder="如 admin" class="input" autocomplete="off" required />
+                </label>
+                <label class="field">
+                  <span class="muted">相机密码</span>
+                  <input v-model="hikvisionForm.password" type="password" class="input" autocomplete="new-password" required />
+                </label>
+              </template>
+              <template v-else>
+                <label class="field full-field">
+                  <span class="muted">视频源地址（rtsp:// / xiaomi:// / 本地视频路径 / mock://）</span>
+                  <input v-model="editForm.internal_rtsp_url" class="input" :required="!isEditing" />
+                </label>
+                <label class="field">
+                  <span class="muted">米家设备 DID（可选）</span>
+                  <input v-model="editForm.mi_device_id" placeholder="填写设备 DID" class="input" />
+                </label>
+              </template>
+            </div>
+            <details class="camera-form-advanced">
+              <summary>高级设置</summary>
+              <div class="form-grid">
+                <template v-if="sourceMode === 'hikvision'">
+                  <label class="field">
+                    <span class="muted">RTSP 端口</span>
+                    <input v-model.number="hikvisionForm.port" type="number" min="1" max="65535" step="1" class="input" />
+                  </label>
+                  <label class="field">
+                    <span class="muted">通道</span>
+                    <input v-model.number="hikvisionForm.channel" type="number" min="1" max="999" step="1" class="input" />
+                  </label>
+                  <label class="field">
+                    <span class="muted">码流</span>
+                    <select v-model="hikvisionForm.stream" class="input">
+                      <option value="01">主码流</option>
+                      <option value="02">子码流</option>
+                    </select>
+                  </label>
+                </template>
+                <label v-if="isEditing || sourceMode === 'url'" class="field">
+                  <span class="muted">流 ID</span>
+                  <input v-model.trim="editForm.id" :disabled="isEditing" class="input" required />
+                </label>
+                <label class="field">
+                  <span class="muted">值守模式</span>
+                  <select v-model="editForm.mode" class="input">
+                    <option value="home">在家照护</option>
+                    <option value="away">无人值守</option>
+                    <option value="pet">宠物模式</option>
+                    <option value="night">夜间加强</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+            <p v-if="editError" class="err-banner" role="alert">{{ editError }}</p>
+            <div class="row camera-form-actions">
+              <label class="muted" style="font-size:13px">
+                <input type="checkbox" v-model="editForm.enabled" /> 启用摄像头
+              </label>
+              <button class="btn btn-primary" type="submit">{{ savingCamera ? '处理中…' : isEditing ? '保存配置' : '添加摄像头' }}</button>
+            </div>
+          </fieldset>
+        </form>
       </div>
     </div>
 
@@ -288,6 +338,7 @@ const route = useRoute()
 const selectedId = computed(() => store.streams.find(cam => cam.id === route.query.stream_id)?.id || store.streams[0]?.id)
 const cameraBusy = ref('')
 const cameraError = ref('')
+let camerasMounted = true
 let thumbnailSequence = 0
 const store = useButlerStore()
 const banner = ref('')
@@ -297,7 +348,12 @@ const cameraSettingsOpen = ref<Record<string, boolean>>({})
 // Add/Edit modal
 const editModal = ref(false)
 const isEditing = ref(false)
+const savingCamera = ref(false)
+const editError = ref('')
+const sourceMode = ref<'hikvision' | 'url'>('hikvision')
 const editForm = ref({ id: '', name: '', internal_rtsp_url: '', mi_device_id: '', mode: 'home', enabled: true })
+const defaultHikvision = { ip: '', username: '', password: '', port: 554, channel: 1, stream: '01' }
+const hikvisionForm = ref({ ...defaultHikvision })
 
 // Import modal
 const importModal = ref(false)
@@ -395,12 +451,20 @@ async function refreshAll() {
 
 function openAdd() {
   isEditing.value = false
-  editForm.value = { id: '', name: '', internal_rtsp_url: '', mi_device_id: '', mode: 'home', enabled: true }
+  sourceMode.value = 'hikvision'
+  hikvisionForm.value = { ...defaultHikvision }
+  editError.value = ''
+  const id = `cam_${crypto.getRandomValues(new Uint32Array(2)).join('_')}`
+  editForm.value = { id, name: '', internal_rtsp_url: '', mi_device_id: '', mode: 'home', enabled: true }
   editModal.value = true
 }
 
 function openEdit(cam: StreamItem) {
+  const hikvision = cam.mi_device_id ? undefined : parseHikvisionSource(cam.internal_rtsp_url)
   isEditing.value = true
+  sourceMode.value = hikvision ? 'hikvision' : 'url'
+  hikvisionForm.value = hikvision || { ...defaultHikvision }
+  editError.value = ''
   editForm.value = {
     id: cam.id,
     name: cam.name,
@@ -412,17 +476,119 @@ function openEdit(cam: StreamItem) {
   editModal.value = true
 }
 
-async function saveEdit() {
-  if (!editForm.value.id || !editForm.value.name) return
-  if (isEditing.value) {
-    await api.updateStream(editForm.value.id, editForm.value)
-    banner.value = `已更新摄像头「${editForm.value.name}」`
-  } else {
-    await api.createStream(editForm.value)
-    banner.value = `已添加摄像头「${editForm.value.name}」`
-  }
+function closeEdit() {
+  if (savingCamera.value) return
   editModal.value = false
+  hikvisionForm.value = { ...defaultHikvision }
+  editForm.value.internal_rtsp_url = ''
+}
+
+function cameraIP(input: string) {
+  if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(input)) {
+    return input.split('.').every(part => Number(part) <= 255) ? input : ''
+  }
+  if (!input.includes(':') || !/^(?:\[[\da-f:.]+\]|[\da-f:.]+)$/i.test(input)) return ''
+  try {
+    return new URL(`http://${input.startsWith('[') ? input : `[${input}]`}`).hostname
+  } catch { return '' }
+}
+
+function parseHikvisionSource(source: string) {
+  try {
+    const url = new URL(source)
+    const channel = url.pathname.match(/^\/Streaming\/channels\/([1-9]\d{0,2})(01|02)$/i)
+    const ip = cameraIP(url.hostname)
+    if (url.protocol !== 'rtsp:' || !channel || !ip || !url.username || !url.password || url.search || url.hash) return
+    return {
+      ip,
+      username: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      port: url.port ? Number(url.port) : defaultHikvision.port,
+      channel: Number(channel[1]),
+      stream: channel[2],
+    }
+  } catch { return undefined }
+}
+
+function hikvisionSource() {
+  const { ip, username, password, port, channel, stream } = hikvisionForm.value
+  const host = cameraIP(ip)
+  if (!host) throw new Error('请输入有效的相机 IP 地址。')
+  if (!username.trim() || !password) throw new Error('请输入相机用户名和密码。')
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('RTSP 端口必须是 1–65535 的整数。')
+  if (!Number.isInteger(channel) || channel < 1 || channel > 999) throw new Error('通道必须是 1–999 的整数。')
+  const credentials = `${encodeURIComponent(username)}:${encodeURIComponent(password)}`
+  return `rtsp://${credentials}@${host}:${port}/Streaming/channels/${channel}${stream}`
+}
+
+async function cameraFrameAvailable(id: string) {
+  try {
+    const signal = AbortSignal.timeout(8000)
+    const { frame_url } = await api.getLiveToken(id, signal)
+    if (!frame_url) return false
+    const response = await fetch(frame_url, { cache: 'no-store', signal })
+    await response.body?.cancel()
+    return response.ok && (response.headers.get('Content-Type') || '').startsWith('image/jpeg')
+  } catch { return false }
+}
+
+async function saveEdit() {
+  if (savingCamera.value) return
+  editError.value = ''
+  const editing = isEditing.value
+  const hikvision = sourceMode.value === 'hikvision'
+  const form = { ...editForm.value }
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(form.id)) {
+    editError.value = '流 ID 必须为 1–128 位字母、数字、下划线或连字符。'
+    return
+  }
+  if (!editing && isImported(form.id)) {
+    editError.value = '该流 ID 已存在，请修改流 ID。'
+    return
+  }
+  if (hikvision) {
+    try {
+      const previous = parseHikvisionSource(form.internal_rtsp_url)
+      if (JSON.stringify(previous) !== JSON.stringify(hikvisionForm.value)) {
+        form.internal_rtsp_url = hikvisionSource()
+      }
+    } catch (error) {
+      editError.value = error instanceof Error ? error.message : '相机接入参数无效。'
+      return
+    }
+    if (!editing && !form.name) form.name = `海康摄像头 ${hikvisionForm.value.ip}`
+  }
+  if (!form.name) {
+    editError.value = '请填写摄像头名称。'
+    return
+  }
+  if (!editing && !form.internal_rtsp_url.trim()) {
+    editError.value = '请填写视频源地址。'
+    return
+  }
+  savingCamera.value = true
+  banner.value = ''
+  try {
+    if (editing) await api.updateStream(form.id, form)
+    else await api.createStream(form)
+    if (!editing && hikvision && form.enabled) {
+      const available = await cameraFrameAvailable(form.id)
+      banner.value = available
+        ? `已添加摄像头「${form.name}」，已获取画面。`
+        : `已保存摄像头「${form.name}」，暂未收到画面。请核对相机 IP、账号密码和 RTSP 端口，然后重连流。`
+    } else {
+      banner.value = `已${editing ? '更新' : '添加'}摄像头「${form.name}」`
+    }
+  } catch {
+    editError.value = '保存摄像头失败，请重试。'
+    return
+  } finally {
+    savingCamera.value = false
+  }
+  if (!camerasMounted) return
+  closeEdit()
   await refreshAll()
+  if (camerasMounted && !editing) void router.push({ name: 'cameras', query: { stream_id: form.id } })
 }
 
 async function changeMode(id: string, mode: string) {
@@ -658,7 +824,10 @@ async function delPreset(pid: number) {
 }
 
 onMounted(refreshAll)
-onUnmounted(() => { thumbnailSequence++ })
+onUnmounted(() => {
+  camerasMounted = false
+  thumbnailSequence++
+})
 </script>
 
 <style scoped>
@@ -727,6 +896,12 @@ onUnmounted(() => { thumbnailSequence++ })
 .mini-btn { font-size: 12px; padding: 5px 10px; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .field { min-width: 0; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.full-field { grid-column: 1 / -1; }
+.camera-form-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+.camera-form-advanced { margin-top: 14px; }
+.camera-form-advanced > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.camera-form-advanced > .form-grid { margin-top: 10px; }
+.camera-form-actions { margin-top: 14px; justify-content: space-between; }
 .sub-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
 .sub-item > div { min-width: 0; }
 .sub-item { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; background: var(--panel-alt); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); }

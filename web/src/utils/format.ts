@@ -25,3 +25,8 @@ export function toLocalInput(date: Date) {
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
+
+export function recentTimeRange(minutes: number) {
+  const end = Math.floor(Date.now() / 1000) * 1000
+  return { from: toLocalInput(new Date(end - minutes * 60_000)), to: toLocalInput(new Date(end)) }
+}

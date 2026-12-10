@@ -61,7 +61,8 @@ function mount(apiOverrides = {}, streams = cameras()) {
     const script = compileScript(parse(source).descriptor, { id: 'camera-settings-render', inlineTemplate: true, templateOptions: { compilerOptions: { hoistStatic: false } } }).content
     const code = transformSync(script, { loader: 'ts', format: 'cjs' }).code
     const module = { exports: {} }
-    vm.runInNewContext(code, { module, exports: module.exports, console, URL, AbortController, require(id) {
+    vm.runInNewContext(code, { module, exports: module.exports, console, URL, AbortController, AbortSignal,
+      crypto: globalThis.crypto, fetch: apiOverrides.fetch, require(id) {
       if (id === 'vue') return vue
       if (id === '../api/client') return { api }
       if (id === '../stores/butler') return { useButlerStore: () => store }
@@ -141,6 +142,127 @@ test('rendered camera controls select the correct camera for live view and relay
   assert.match(textOf(page.tree), /重命名与配置摄像头/)
   assert.ok(all(page.tree, node => node.type === 'input' && node.props.disabled === true && node.value === 'living').length)
   page.dispose()
+})
+
+function cameraField(page, label, type = 'input') {
+  const field = ofType(page.tree, 'label').find(node => textOf(node.children[0]) === label)
+  return field.children.find(node => node.tagName === type.toUpperCase())
+}
+
+function fillCameraField(page, label, value) {
+  const field = cameraField(page, label)
+  field.value = value
+  field.listeners.input({ target: field })
+}
+
+function selectCameraOption(page, label, value) {
+  const select = cameraField(page, label, 'select')
+  for (const option of select.options) option.selected = option.value === value
+  select.listeners.change()
+}
+
+const submitCamera = page => ofType(page.tree, 'form')[0].props.onSubmit({ preventDefault() {} })
+
+test('manual Hikvision add builds the default RTSP source and requests a live frame', async () => {
+  const requests = []
+  const page = mount({
+    createStream: async body => requests.push(body),
+    getLiveToken: async id => { requests.push(id); return { frame_url: '/api/live/frame?token=preview' } },
+    fetch: async (url, options) => {
+      requests.push([url, options.signal.aborted])
+      return new Response(null, { headers: { 'Content-Type': 'image/jpeg' } })
+    },
+  })
+  try {
+    button(page.tree, '+ 手动添加').props.onClick()
+    await flush()
+    assert.equal(cameraField(page, '相机密码').props.type, 'password')
+    assert.doesNotMatch(textOf(page.tree), /视频源地址/)
+    fillCameraField(page, '相机 IP', '192.0.2.10')
+    fillCameraField(page, '相机用户名', 'test-viewer')
+    fillCameraField(page, '相机密码', 'test-p@ss:/')
+    await submitCamera(page)
+    await flush()
+
+    const [created, tokenStreamID, frame] = requests
+    assert.match(created.id, /^cam_\d+_\d+$/)
+    assert.equal(created.name, '海康摄像头 192.0.2.10')
+    assert.equal(created.internal_rtsp_url, 'rtsp://test-viewer:test-p%40ss%3A%2F@192.0.2.10:554/Streaming/channels/101')
+    assert.equal(tokenStreamID, created.id)
+    assert.deepEqual(Array.from(frame), ['/api/live/frame?token=preview', false])
+    assert.equal(page.routes[0].query.stream_id, created.id)
+    assert.match(textOf(page.tree), /已获取画面/)
+    assert.doesNotMatch(textOf(page.tree), /test-p@ss|手动添加摄像头/)
+  } finally { page.dispose() }
+})
+
+test('manual Hikvision add validates the IP and keeps saved settings when a frame is unavailable', async () => {
+  const requests = []
+  const page = mount({
+    createStream: async body => requests.push(body),
+    getLiveToken: async () => ({ frame_url: '/api/live/frame' }),
+    fetch: async () => new Response(null, { status: 503 }),
+  })
+  try {
+    button(page.tree, '+ 手动添加').props.onClick()
+    await flush()
+    fillCameraField(page, '相机 IP', '192.0.2.10:8000')
+    fillCameraField(page, '相机用户名', 'test-viewer')
+    fillCameraField(page, '相机密码', 'test-camera-password')
+    await submitCamera(page)
+    await flush()
+    assert.equal(requests.length, 0)
+    assert.match(textOf(page.tree), /请输入有效的相机 IP/)
+
+    fillCameraField(page, '相机 IP', '2001:db8::1')
+    fillCameraField(page, 'RTSP 端口', '10554')
+    fillCameraField(page, '通道', '17')
+    selectCameraOption(page, '码流', '02')
+    await submitCamera(page)
+    await flush()
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].internal_rtsp_url, 'rtsp://test-viewer:test-camera-password@[2001:db8::1]:10554/Streaming/channels/1702')
+    assert.match(textOf(page.tree), /已保存摄像头.*暂未收到画面/)
+    assert.doesNotMatch(textOf(page.tree), /已获取画面|test-camera-password/)
+  } finally { page.dispose() }
+})
+
+test('manual add still accepts a custom video source', async () => {
+  const requests = []
+  const page = mount({ createStream: async body => requests.push(body) })
+  try {
+    button(page.tree, '+ 手动添加').props.onClick()
+    await flush()
+    selectCameraOption(page, '接入方式', 'url')
+    await flush()
+    fillCameraField(page, '摄像头名称', '测试摄像头')
+    fillCameraField(page, '视频源地址（rtsp:// / xiaomi:// / 本地视频路径 / mock://）', 'mock://test')
+    await submitCamera(page)
+    await flush()
+    assert.equal(requests[0].internal_rtsp_url, 'mock://test')
+    assert.match(textOf(page.tree), /已添加摄像头「测试摄像头」/)
+  } finally { page.dispose() }
+})
+
+test('Hikvision connection settings decode credentials and preserve the existing source on rename', async () => {
+  const source = 'rtsp://test-admin:test-a%3Ab%40c@192.0.2.10:10554/Streaming/Channels/102'
+  const camera = { ...cameras()[1], internal_rtsp_url: source }
+  const updates = []
+  const page = mount({ updateStream: async (id, body) => updates.push([id, body]) }, [camera])
+  try {
+    await flush()
+    ofType(page.tree, 'details')[0].props.onToggle({ currentTarget: { open: true } })
+    await flush()
+    button(page.tree, '重命名 / 接入配置').props.onClick()
+    await flush()
+    assert.equal(cameraField(page, '相机 IP').value, '192.0.2.10')
+    assert.equal(cameraField(page, '相机密码').value, 'test-a:b@c')
+    fillCameraField(page, '摄像头名称', '后门')
+    await submitCamera(page)
+    assert.equal(updates[0][0], camera.id)
+    assert.equal(updates[0][1].name, '后门')
+    assert.equal(updates[0][1].internal_rtsp_url, source)
+  } finally { page.dispose() }
 })
 
 test('collapsing a camera cancels runtime reads and late results cannot repopulate hidden settings', async () => {

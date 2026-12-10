@@ -57,7 +57,8 @@
             :aria-pressed="marker.events.length === 1 ? marker.events[0].id === selectedEventId : undefined"
             :disabled="loading"
             @click.stop="activateMarker(marker, $event)"
-            @keydown.stop
+            @keydown.left.stop
+            @keydown.right.stop
           >
             <span v-if="marker.events.length > 1" class="event-count">{{ marker.events.length > 99 ? '99+' : marker.events.length }}</span>
             <span v-else class="event-dot" aria-hidden="true" />
@@ -311,7 +312,9 @@ function closeMarker(restoreFocus = false) {
   markerTrigger = undefined
 }
 function onOutsidePointer(event: PointerEvent) {
-  if (openMarkerId.value !== null && lane.value && !lane.value.contains(event.target as Node)) closeMarker()
+  if (openMarkerId.value === null) return
+  const path = event.composedPath()
+  if (!(markerTrigger && path.includes(markerTrigger)) && !(markerPicker.value && path.includes(markerPicker.value))) closeMarker()
 }
 
 function formatTime(time: number) { return new Date(time).toLocaleTimeString('zh-CN', { hour12: false }) }
@@ -503,8 +506,8 @@ onUnmounted(() => {
 watch(lane, (element, _, onCleanup) => {
   if (!element) return
   const doc = element.ownerDocument
-  doc.addEventListener('pointerdown', onOutsidePointer)
-  onCleanup(() => doc.removeEventListener('pointerdown', onOutsidePointer))
+  doc.addEventListener('pointerdown', onOutsidePointer, true)
+  onCleanup(() => doc.removeEventListener('pointerdown', onOutsidePointer, true))
 })
 </script>
 

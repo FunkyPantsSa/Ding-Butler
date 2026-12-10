@@ -36,7 +36,7 @@
         <div class="actions">
           <button class="btn" :disabled="busy || loading || saving" @click="openEdit(rule)">编辑</button>
           <button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button>
-          <details><summary>更多操作</summary><div class="actions">
+          <details v-dismiss-action-menu><summary>更多操作</summary><div class="actions">
             <button class="btn" :disabled="busy || loading || saving" @click="openSimulation(rule)">历史试运行</button>
             <button class="btn" :disabled="busy || loading || saving" @click="copyRule(rule)">复制</button>
             <button class="btn" :disabled="busy || loading || saving" @click="archiveTarget = rule">归档</button>
@@ -53,7 +53,7 @@
       </form>
       <p v-if="quietMessage" role="status">{{ quietMessage }}</p>
     </details>
-    <details class="card capability-panel"><summary>识别能力状态</summary><div class="capabilities"><div v-for="item in capabilities" :key="item.id"><strong>{{ item.label }}</strong><span>{{ statusLabel(item.status) }}</span><small v-if="item.reason">{{ item.reason }}</small></div></div></details>
+    <details class="card capability-panel"><summary>识别能力状态</summary><div class="capabilities"><div v-for="item in capabilities" :key="item.id"><strong>{{ item.label }}</strong><span>{{ statusLabel(item.status, '可用') }}</span><small v-if="item.reason">{{ item.reason }}</small></div></div></details>
     <details class="card builtin-list"><summary>内置规则与默认模板（{{ builtinRules.length }}）</summary><RouterLink class="btn" to="/alerts">管理内置告警参数</RouterLink><div v-for="rule in builtinRules" :key="rule.id" class="builtin-row"><div><strong>{{ rule.definition.name }}</strong><p class="muted">{{ rule.summary }}</p><small v-if="rule.reason" class="warning">{{ rule.reason }}</small></div><span class="badge badge-neutral">{{ rule.definition.enabled ? statusLabel(rule.runtime_status) : '已停用' }}</span><button class="btn" :disabled="busy || loading || saving" @click="toggleRule(rule)">{{ rule.definition.enabled ? '停用' : '启用' }}</button></div></details>
 
     </div>
@@ -382,7 +382,13 @@ watch([draft, narrowedCameraScope], () => {
   saveError.value = ''
   if (simulatingDraft.value) clearSimulationResult()
 }, { deep: true, flush: 'sync' })
-function statusLabel(status: string) { return ({ available: '可运行', partial: '部分摄像头可运行', active: '可运行', disabled: '已停用', model_missing: '模型未加载', source_unavailable: '数据源不可用', state_unavailable: '运行状态暂不可用', unsupported: '暂不支持', calibration_stale: '标定已过期', zone_missing: '区域不可用', unavailable: '暂停运行' } as Record<string, string>)[status] || '等待运行状态' }
+function statusLabel(status: string, readyLabel = '条件就绪') {
+  return ({
+    available: readyLabel, active: readyLabel, partial: '部分摄像头就绪', disabled: '已停用',
+    model_missing: '模型未加载', source_unavailable: '数据源不可用', state_unavailable: '运行状态暂不可用',
+    unsupported: '暂不支持', calibration_stale: '标定已过期', zone_missing: '区域不可用', unavailable: '暂停运行',
+  } as Record<string, string>)[status] || '等待运行状态'
+}
 function simulationReason(reason: string) {
   const waiting = /^waiting_for_(entry|exit)_(\d+)_of_(\d+)$/.exec(reason || '')
   if (waiting) return `确认${waiting[1] === 'entry' ? '进入' : '离开'}中 · ${waiting[2]} / ${waiting[3]} 帧`

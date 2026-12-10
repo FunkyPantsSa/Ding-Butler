@@ -92,7 +92,7 @@
           :selected-id="store.activeStreamId" label="切换摄像头" @select="selectStream" />
         <button class="btn" :disabled="snapshotBusy" @click="takeSnapshot">{{ snapshotBusy ? '抓拍中…' : '抓拍' }}</button>
         <button v-if="canFullscreen" class="btn" @click="fullscreen">全屏</button>
-        <details class="camera-tools">
+        <details v-dismiss-action-menu class="camera-tools">
           <summary>设备操作</summary>
           <div class="row-gap">
             <button class="btn" @click="openEdit">编辑摄像头</button>
@@ -1788,4 +1788,9 @@ summary { cursor: pointer; }
 .camera-tools[open] > div { position: absolute; top: calc(100% + 4px); right: 0; min-width: 140px; z-index: 5; padding: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; display: grid; }
 .camera-tools .btn { text-align: left; }
 @media (max-width: 640px) { .camera-tools summary { min-height: 44px; } }
+@media (max-width: 430px) {
+  .camera-tools { flex-basis: 100%; }
+  .camera-tools summary { width: max-content; }
+  .camera-tools[open] > div { left: 0; right: auto; }
+}
 </style>

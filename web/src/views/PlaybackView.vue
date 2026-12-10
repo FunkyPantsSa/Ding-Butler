@@ -9,19 +9,25 @@
         <span>摄像头</span>
         <CameraPicker :cameras="store.streams" :selected-id="streamId" label="切换回放摄像头" @select="changeCamera" />
       </div>
-      <TimeRangePreset label="回放时间" @select-range="applyPlaybackTimeRange" />
+      <TimeRangePreset label="回放时间" :default-minutes="defaultRangeMinutes"
+        :selected-minutes="typeof rangeChoice === 'number' ? rangeChoice : null"
+        :placeholder="rangeChoice === 'event' ? '事件前后各 2 分钟' : rangeChoice === 'custom' ? '自定义范围' : undefined"
+        @select-range="applyPlaybackTimeRange" />
       <div class="filter-actions">
         <button type="button" class="btn" :aria-expanded="showCustomRange" aria-controls="playback-custom-range" @click="showCustomRange = !showCustomRange">自定义时间</button>
-        <button type="button" class="btn" :disabled="loading" @click="load()">{{ loading ? '加载中…' : '刷新' }}</button>
+        <button type="button" class="btn" :disabled="loading" @click="refreshRange">{{ loading ? '加载中…' : '刷新' }}</button>
       </div>
       <div v-show="showCustomRange" id="playback-custom-range" class="custom-range">
         <label class="filter-field">开始时间
-          <input v-model="fromTime" type="datetime-local" step="1" class="select" aria-label="开始时间" @change="load()" />
+          <input v-model="fromTime" type="datetime-local" step="1" class="select" aria-label="开始时间" @change="applyCustomTimeRange" />
         </label>
         <label class="filter-field">结束时间
-          <input v-model="toTime" type="datetime-local" step="1" class="select" aria-label="结束时间" @change="load()" />
+          <input v-model="toTime" type="datetime-local" step="1" class="select" aria-label="结束时间" @change="applyCustomTimeRange" />
         </label>
       </div>
+      <p v-if="fromTime || toTime" class="applied-range muted" role="status">
+        当前范围：{{ fromTime ? formatDateTime(timelineRange.start) : '不限开始时间' }} 至 {{ toTime ? formatDateTime(timelineRange.end) : '不限结束时间' }}
+      </p>
     </div>
     <div v-if="loadError" class="playback-feedback">
       <p class="notice error" role="alert">{{ loadError }}</p>
@@ -159,7 +165,7 @@ import MediaPreview from '../components/MediaPreview.vue'
 import PlaybackTimeline from '../components/PlaybackTimeline.vue'
 import TimeRangePreset from '../components/TimeRangePreset.vue'
 import { useButlerStore } from '../stores/butler'
-import { formatLocalDateTime as formatDateTime, formatRecordingBytes as formatBytes, toLocalInput } from '../utils/format'
+import { formatLocalDateTime as formatDateTime, formatRecordingBytes as formatBytes, recentTimeRange, toLocalInput } from '../utils/format'
 
 const store = useButlerStore()
 const route = useRoute()
@@ -167,6 +173,8 @@ const streamId = ref(store.activeStreamId)
 const cameraName = computed(() => store.streams?.find(camera => camera.id === streamId.value)?.name || '当前摄像头')
 const fromTime = ref('')
 const toTime = ref('')
+const defaultRangeMinutes = 60
+const rangeChoice = ref<number | 'event' | 'custom'>(defaultRangeMinutes)
 const showCustomRange = ref(false)
 const segments = ref<RecordingSegment[]>([])
 const streamEvents = ref<BusinessEvent[]>([])
@@ -319,9 +327,25 @@ function formatAlertTime(ms: number) {
   const time = date.toLocaleTimeString('zh-CN', { hour12: false })
   return date.toDateString() === new Date(timelineRange.value.end).toDateString() ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`
 }
-function applyPlaybackTimeRange(range: { from: string; to: string }) {
+function setTimeRange(range: { from: string; to: string }) {
   fromTime.value = range.from
   toTime.value = range.to
+}
+
+function applyPlaybackTimeRange(range: { from: string; to: string; minutes: number }) {
+  rangeChoice.value = range.minutes
+  showCustomRange.value = false
+  setTimeRange(range)
+  void load()
+}
+
+function applyCustomTimeRange() {
+  rangeChoice.value = 'custom'
+  void load()
+}
+
+function refreshRange() {
+  if (typeof rangeChoice.value === 'number') setTimeRange(recentTimeRange(rangeChoice.value))
   void load()
 }
 
@@ -701,9 +725,12 @@ async function playSelectedVideo() {
 }
 
 function setInitialTimeRange(time?: number) {
-  const now = Date.now()
-  fromTime.value = toLocalInput(new Date(time ? time - 2 * 60_000 : now - 60 * 60_000))
-  toTime.value = toLocalInput(new Date(time ? time + 2 * 60_000 : now))
+  rangeChoice.value = time ? 'event' : defaultRangeMinutes
+  showCustomRange.value = false
+  setTimeRange(time ? {
+    from: toLocalInput(new Date(time - 2 * 60_000)),
+    to: toLocalInput(new Date(time + 2 * 60_000)),
+  } : recentTimeRange(defaultRangeMinutes))
 }
 
 async function initializeFromRoute() {
@@ -782,6 +809,7 @@ onUnmounted(() => { mounted = false; routeSequence++; routeController?.abort(); 
 .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .playback-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-bottom: 14px; }
 .playback-filters > .filter-field, .playback-filters > .time-range-preset { flex: 0 1 184px; }
+.applied-range { flex-basis: 100%; margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
 .filter-actions { display: flex; gap: 6px; }
 .custom-range { display: flex; flex-wrap: wrap; gap: 10px; flex-basis: 100%; }
 .filter-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: 12px; color: var(--muted); }

@@ -119,16 +119,20 @@ test('a playback preset reloads both sources using a second-precision local rang
   try {
     await flush()
     const select = all(page.tree, node => node.kind === 'select' && node.props['aria-label'] === '回放时间')[0]
-    select.value = '60'
+    assert.equal(String(select.value), '60')
+    assert.match(textOf(select.options.find(option => Number(option.props.value) === 60)), /最近 1 小时（默认）/)
+    const [, defaultFrom, defaultTo] = page.requests.playback[0]
+    assert.equal(defaultTo - defaultFrom, 60 * 60_000)
+    select.value = '15'
     select.props.onChange({ type: 'change', target: select, currentTarget: select })
     await flush()
     const [, from, to] = page.requests.playback.at(-1)
-    assert.equal(to - from, 60 * 60_000)
+    assert.equal(to - from, 15 * 60_000)
     assert.ok(Math.abs(Date.now() - to) < 2_000)
     assert.equal(to % 1000, 0)
     assert.equal(new Date(input(page.tree, '开始时间').value).getTime(), from)
     assert.equal(new Date(input(page.tree, '结束时间').value).getTime(), to)
-    assert.equal(select.value, '')
+    assert.equal(String(select.value), '15')
     assert.equal(page.requests.playback.length, 2)
   } finally { page.dispose() }
 })

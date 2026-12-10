@@ -128,7 +128,8 @@
             <div v-else-if="snapshotKey" class="snapshot-frame" :class="{ 'snapshot-unavailable': snapshotState === 'error' }">
               <img v-show="snapshotState === 'ready'" :key="snapshotKey" ref="snapshotImage"
                 :src="alertSnapshotURL(selectedEvent.id)" :alt="`${eventTitle(selectedEvent)}的快照`"
-                decoding="async" @load="updateSnapshotState($event, 'ready')" @error="updateSnapshotState($event, 'error')" />
+                title="双击放大" decoding="async" @dblclick="openSnapshot(selectedEvent)"
+                @load="updateSnapshotState($event, 'ready')" @error="updateSnapshotState($event, 'error')" />
               <p v-if="snapshotState === 'loading'" class="empty-state muted" role="status">正在加载快照…</p>
               <p v-else-if="snapshotState === 'error'" class="empty-state event-error" role="status">快照加载失败，请刷新重试。</p>
             </div>
@@ -796,7 +797,7 @@ function alertSnapshotURL(id: string) {
 .snapshot-frame.snapshot-unavailable { aspect-ratio: auto; min-height: 80px; background: var(--panel-alt); }
 .snapshot-frame.snapshot-unavailable .muted { color: var(--muted); }
 .snapshot-frame.snapshot-unavailable .event-error { color: var(--danger); }
-.snapshot-frame img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+.snapshot-frame img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; cursor: zoom-in; }
 .clip-status { margin: 0; color: var(--muted); font-size: 12px; }
 .event-preview .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 34px; border-radius: 7px; padding: 3px 9px; font-size: 12px; white-space: nowrap; }
 .ev-play { border-color: var(--border); background: var(--selected); color: var(--accent); }
