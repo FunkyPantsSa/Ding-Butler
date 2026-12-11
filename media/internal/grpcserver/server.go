@@ -144,23 +144,30 @@ func (s *Server) GetSnapshot(ctx context.Context, req *mediav1.GetSnapshotReques
 		purpose = recorder.SnapshotDefault
 	case mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_CALIBRATION:
 		purpose = recorder.SnapshotCalibration
-	case mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT:
+	case mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_EVENT, mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_RECORDED_PREVIEW:
 		purpose = recorder.SnapshotEvent
 	default:
 		return nil, status.Error(codes.InvalidArgument, "unknown snapshot purpose")
 	}
-	if wallMS := req.GetRecordedWallTimeMs(); wallMS != 0 {
-		if purpose != recorder.SnapshotEvent || wallMS < 0 || req.GetIncludeDetectionBoxes() || req.GetAnalysisEventId() != "" {
+	preview := req.Purpose == mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_RECORDED_PREVIEW
+	if wallMS := req.GetRecordedWallTimeMs(); wallMS != 0 || preview {
+		if purpose != recorder.SnapshotEvent || wallMS <= 0 || req.GetIncludeDetectionBoxes() || req.GetAnalysisEventId() != "" {
 			return nil, status.Error(codes.InvalidArgument, "invalid recorded event snapshot request")
 		}
-		path, err := s.rec.CaptureRecordedEventSnapshot(ctx, req.GetStreamId(), wallMS)
+		ack := &mediav1.SnapshotAck{WallTimeMs: wallMS}
+		var err error
+		if preview {
+			ack.PreviewJpeg, err = s.rec.RecordedSnapshotPreview(ctx, req.GetStreamId(), wallMS)
+		} else {
+			ack.Path, err = s.rec.CaptureRecordedEventSnapshot(ctx, req.GetStreamId(), wallMS)
+		}
 		if errors.Is(err, recorder.ErrClipRecordingUnavailable) {
 			return nil, status.Error(codes.NotFound, "no recording at the event time")
 		}
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, "could not extract recorded snapshot")
 		}
-		return &mediav1.SnapshotAck{Path: path, WallTimeMs: wallMS}, nil
+		return ack, nil
 	}
 	if eventID := req.GetAnalysisEventId(); eventID != "" {
 		if purpose != recorder.SnapshotEvent || req.GetIncludeDetectionBoxes() {

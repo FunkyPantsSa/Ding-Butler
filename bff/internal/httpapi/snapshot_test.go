@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -15,9 +16,13 @@ import (
 	"github.com/ding-butler/mi-butler/bff/internal/store"
 	"github.com/ding-butler/mi-butler/bff/internal/stream"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type snapshotSpyClient struct {
+	preview    []byte
+	previewErr error
 	mediav1.MediaServiceClient
 	requests []*mediav1.GetSnapshotRequest
 	path     string
@@ -25,6 +30,9 @@ type snapshotSpyClient struct {
 
 func (s *snapshotSpyClient) GetSnapshot(_ context.Context, req *mediav1.GetSnapshotRequest, _ ...grpc.CallOption) (*mediav1.SnapshotAck, error) {
 	s.requests = append(s.requests, req)
+	if req.GetPurpose() == mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_RECORDED_PREVIEW {
+		return &mediav1.SnapshotAck{WallTimeMs: req.GetRecordedWallTimeMs(), PreviewJpeg: s.preview}, s.previewErr
+	}
 	return &mediav1.SnapshotAck{Path: s.path, WallTimeMs: 42, Pts: req.Pts}, nil
 }
 
@@ -138,5 +146,36 @@ func TestCalibrationSaveRequestsBasemap(t *testing.T) {
 	}
 	if body.SnapshotURL != "/api/media/"+calibration.SnapshotRef {
 		t.Fatalf("calibration response does not reference saved basemap: %+v", body)
+	}
+}
+
+func TestVisitPreviewUsesFirstObservationWithoutCreatingMediaReference(t *testing.T) {
+	media := &snapshotSpyClient{preview: []byte{0xff, 0xd8, 0xff, 0xdb}}
+	h, st := setupSnapshotRouter(t, media)
+	ctx := context.Background()
+	_, err := st.DB().ExecContext(ctx, `INSERT INTO rule_visits
+		(id,rule_id,revision,stream_id,zone_id,rule_name,zone_name,scope_key,session_id,start_ms,last_ms,end_ms,confirmed_ms,expires_at,end_reason,visit_json)
+		VALUES ('rv_first','rule',1,'cam1','','pet','','scope','session',1000,1300,1500,1200,0,'confirmed_empty','{}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/events/rv_first/snapshot", nil))
+	if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/jpeg" || !bytes.Equal(res.Body.Bytes(), media.preview) {
+		t.Fatalf("preview response: %d %s", res.Code, res.Body.String())
+	}
+	if len(media.requests) != 1 || media.requests[0].GetPurpose() != mediav1.SnapshotPurpose_SNAPSHOT_PURPOSE_RECORDED_PREVIEW || media.requests[0].GetRecordedWallTimeMs() != 1000 ||
+		media.requests[0].StreamId != "cam1" {
+		t.Fatalf("preview request: %+v", media.requests)
+	}
+	var refs int
+	if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM media_refs`).Scan(&refs); err != nil || refs != 0 {
+		t.Fatalf("preview created archive reference: %d %v", refs, err)
+	}
+	media.previewErr = status.Error(codes.NotFound, "no recording")
+	res = httptest.NewRecorder()
+	h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/events/rv_first/snapshot", nil))
+	if res.Code != http.StatusNotFound {
+		t.Fatalf("missing recording response: %d", res.Code)
 	}
 }

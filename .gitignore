@@ -80,6 +80,7 @@ build/
 # Model weights: obtain separately; keep model documentation in Git
 /models/.local/
 /models/.downloads/
+/models/.inference-devices.json
 *.part
 /models/yamnet_class_map.csv
 *.onnx

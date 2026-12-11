@@ -21,7 +21,7 @@ logger = logging.getLogger("analyzer.http")
 
 def _diagnostic_route(path: str) -> str:
     path = path.split("?", 1)[0].split("#", 1)[0]
-    if path in {"/healthz", "/metrics", "/models", "/models/downloads", "/patrol/compare", "/patrol/review"}:
+    if path in {"/healthz", "/metrics", "/models", "/models/downloads", "/models/devices", "/patrol/compare", "/patrol/review"}:
         return path
     for prefix in ("/snapshot/", "/snapshot-with-boxes/", "/live-detections/", "/event-frame/"):
         if path.startswith(prefix):
@@ -206,7 +206,7 @@ def start_health_server(
                 status, result = patrol.handle(body, route == "/patrol/review")
                 self.json_response(status, result)
                 return
-            if urlsplit(self.path).path != "/models/downloads" or model_manager is None:
+            if route not in {"/models/downloads", "/models/devices"} or model_manager is None:
                 self.json_response(404, {"error": "not found"})
                 return
             if not self.authorize_models():
@@ -214,16 +214,19 @@ def start_health_server(
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > 16384:
-                    self.json_response(413 if length > 16384 else 400, {"error": "下载请求必须是小于 16 KiB 的 JSON 对象"})
+                    self.json_response(413 if length > 16384 else 400, {"error": "模型配置请求必须是小于 16 KiB 的 JSON 对象"})
                     return
                 data = json.loads(self.rfile.read(length))
-                result = model_manager.submit(data)
+                result = model_manager.save_devices(data) if route == "/models/devices" else model_manager.submit(data)
             except DownloadConflict as exc:
                 self.json_response(409, {"error": str(exc)})
             except (ValueError, UnicodeDecodeError) as exc:
                 self.json_response(400, {"error": str(exc)})
+            except OSError:
+                logger.exception("Could not save model device settings")
+                self.json_response(500, {"error": "保存推理设备设置失败，请检查模型目录权限"})
             else:
-                self.json_response(202, result)
+                self.json_response(200 if route == "/models/devices" else 202, result)
 
         def log_message(self, format, *args):
             return

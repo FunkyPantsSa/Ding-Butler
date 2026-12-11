@@ -102,9 +102,10 @@ def _logged_session_operation(method):
 
 
 class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
-    def __init__(self, cfg: AnalyzerConfig, publisher: EventPublisher) -> None:
+    def __init__(self, cfg: AnalyzerConfig, publisher: EventPublisher, model_manager: ModelManager | None = None) -> None:
         self.cfg = cfg
         self.publisher = publisher
+        self.model_manager = model_manager
         self.started_at = time.time()
         self.lock = threading.Lock()
         self.sessions: Dict[str, StreamSession] = {}
@@ -115,7 +116,7 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
     @_logged_session_operation
     def OpenSession(self, request, context):
         with self.lock:
-            old = self.sessions.pop(request.stream_id, None)
+            old = self.sessions.get(request.stream_id)
             calibration_version = max(
                 1, request.calibration_version,
                 self._calibration_versions.get(request.stream_id, 0),
@@ -124,24 +125,33 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
             # Remember before replacing the session so failed opens also retain
             # the version floor for subsequent delayed requests.
             self._calibration_versions[request.stream_id] = calibration_version
-            if old is not None:
-                logger.info("operation=session_replace stream_id=%r old_session_id=%r session_id=%r",
-                            request.stream_id, old.session_id, request.session_id)
+            enabled = enabled_detectors_from_request(request)
+            if old is not None and (old.calibration_version != calibration_version or old.pipeline.enabled != set(enabled)):
+                del self.sessions[request.stream_id]
                 old.stop()
+                old = None
             sess = StreamSession(
                 session_id=request.session_id,
                 stream_id=request.stream_id,
                 source_url=request.internal_rtsp_url,
                 calibration_version=calibration_version,
                 target_fps=request.target_fps or self.cfg.target_fps,
-                enabled_detectors=enabled_detectors_from_request(request),
+                enabled_detectors=enabled,
                 model_dir=self.cfg.model_dir,
                 ort_threads=self.cfg.ort_threads,
                 publisher=self.publisher,
                 mock_fallback=self.cfg.mock_fallback,
                 confidence_threshold=threshold_from_config(request.detector_config_json),
                 analysis_resolution=resolution_from_config(request.detector_config_json),
+                model_devices=self.model_manager.session_devices() if self.model_manager is not None else None,
             )
+            # Model compilation can fail on the newly selected device. Keep
+            # the current workers until the replacement models are ready.
+            if old is not None:
+                logger.info("operation=session_replace stream_id=%r old_session_id=%r session_id=%r",
+                            request.stream_id, old.session_id, request.session_id)
+                del self.sessions[request.stream_id]
+                old.stop()
             sess.start()
             self.sessions[request.stream_id] = sess
             logger.info("operation=session_open stream_id=%r session_id=%r loaded_detectors=%r model_version=%r degraded=%s",
@@ -289,6 +299,7 @@ class AnalyzerServicer(analyzer_pb2_grpc.AnalyzerServiceServicer):
                     "analysis_frame_version": 1 if s.publish_rule_frames else 0,
                     "enabled_detectors": sorted(s.pipeline.enabled),
                     "loaded_detectors": list(s.pipeline.loaded_detectors),
+                    "model_backends": s.pipeline.model_backends,
                     "model_version": s.pipeline.model_version,
                     "audio_listener_active": s.audio_listener is not None,
                     "audio_source_available": s.audio_listener.source_available if s.audio_listener is not None else False,
@@ -347,19 +358,23 @@ def serve(cfg: AnalyzerConfig | None = None) -> None:
         cfg = load_startup_config(logger)
         if cfg is None:
             raise SystemExit(1)
-    from analyzer.models.onnx_provider import intel_gpu_enabled
+    model_manager = ModelManager(cfg.model_dir)
+    if model_manager.gpu_enabled:
+        import cv2
 
-    if intel_gpu_enabled():
-        from analyzer.models.openvino_gpu import gpu_core
-
-        core = gpu_core()
-        logger.info("[analyzer] OpenVINO GPU: %s", core.get_property("GPU", "FULL_DEVICE_NAME"))
+        # Intel streams already run in parallel. Avoid waking a second worker
+        # pool when converting or resizing every sampled frame.
+        cv2.setNumThreads(1)
+        gpu = model_manager.gpu_name()
+        if gpu:
+            logger.info("[analyzer] OpenVINO GPU: %s", gpu)
+        else:
+            logger.warning("[analyzer] Intel GPU unavailable; select CPU for inference")
     logger.info("[analyzer] Python dependency check OK")
     publisher = EventPublisher(cfg.redis_host, cfg.redis_port, cfg.instance_id, password=cfg.redis_password, db=cfg.redis_db)
     if not check_redis(cfg, logger, publisher.client):
         logger.warning("[analyzer] continuing with Redis unavailable; detection delivery requires Redis to recover")
-    servicer = AnalyzerServicer(cfg, publisher)
-    model_manager = ModelManager(cfg.model_dir)
+    servicer = AnalyzerServicer(cfg, publisher, model_manager)
     health_srv = start_health_server(cfg.http_addr, servicer.status_dict, servicer.get_snapshot,
                                      model_manager, model_token=cfg.model_token, service_token=cfg.service_token,
                                      live_detections_fn=servicer.get_live_detections,

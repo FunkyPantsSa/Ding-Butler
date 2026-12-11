@@ -3,7 +3,7 @@
     <header class="page-header">
       <div>
         <h2>模型管理</h2>
-        <p class="muted">为 Analyzer 下载兼容的模型权重，下载任务在服务器后台运行。</p>
+        <p class="muted">选择模型的推理设备，并管理服务器上的模型权重。</p>
       </div>
       <button class="btn" :disabled="loading" @click="load()">{{ loading ? '刷新中…' : '刷新状态' }}</button>
     </header>
@@ -17,6 +17,25 @@
     </div>
 
     <template v-if="catalog">
+      <section v-if="deviceDraft" class="card device-panel" aria-labelledby="device-title">
+        <div class="section-heading">
+          <h3 id="device-title">推理设备</h3>
+          <button class="btn btn-primary" :disabled="!devicesChanged || savingDevices || reloading || submitting || hasActiveJobs" @click="saveDevices">
+            {{ savingDevices ? '正在保存…' : reloading ? '正在应用…' : '保存并应用' }}
+          </button>
+        </div>
+        <div class="device-row">
+          <label for="default-inference-device">默认设备</label>
+          <select id="default-inference-device" v-model="deviceDraft.default_device" class="input" :disabled="savingDevices || reloading">
+            <option value="auto">{{ catalog.environment.auto_device === 'gpu' ? '部署默认（Intel 核显）' : '部署默认（自动选择）' }}</option>
+            <option value="cpu">CPU</option>
+            <option value="gpu" :disabled="!catalog.environment.gpu_name">Intel 核显 GPU</option>
+          </select>
+        </div>
+        <p class="muted hint">{{ catalog.environment.gpu_name || '当前 Analyzer 未检测到可用的 Intel 核显。' }} 每个模型可覆盖默认设备。解码后端单独配置，实际推理后端可在分析服务页查看。</p>
+        <RouterLink :to="{ name: 'analysis-service', hash: '#analysis-runtime' }" class="device-link">查看实际后端和检测器开关 →</RouterLink>
+      </section>
+
       <section class="card environment" aria-labelledby="environment-title">
         <div class="section-heading">
           <h3 id="environment-title">运行环境</h3>
@@ -57,6 +76,14 @@
             <span :class="['badge', model.installed ? 'badge-ok' : model.downloadable ? 'badge-medium' : 'badge-low']">{{ model.installed ? '已安装' : model.downloadable ? '未安装' : '手动准备' }}</span>
           </div>
           <p class="description">{{ model.description }}</p>
+          <div v-if="deviceDraft" class="device-row">
+            <label :for="'inference-device-' + model.id">推理设备</label>
+            <select :id="'inference-device-' + model.id" v-model="deviceDraft.model_devices[model.id]" class="input" :disabled="savingDevices || reloading">
+              <option value="auto">跟随默认设备</option>
+              <option value="cpu">CPU</option>
+              <option value="gpu" :disabled="!catalog.environment.gpu_name">Intel 核显 GPU</option>
+            </select>
+          </div>
           <dl class="model-details">
             <div><dt>文件</dt><dd><code>{{ model.filename }}</code></dd></div>
             <div v-if="model.variant"><dt>目标版本</dt><dd>{{ model.variant }}</dd></div>
@@ -92,7 +119,7 @@
           <h3 id="reload-title">应用已安装权重</h3>
           <p class="muted hint">重载会短暂中断正在运行的分析会话，直播与录像继续运行。手动关闭分析的摄像头不会被开启。</p>
         </div>
-        <button class="btn" :disabled="loading || reloading || submitting || hasActiveJobs || !installedCount" @click="reloadModels">{{ reloading ? '正在重载…' : '重载分析会话' }}</button>
+        <button class="btn" :disabled="loading || savingDevices || reloading || submitting || hasActiveJobs || !installedCount" @click="reloadModels()">{{ reloading ? '正在重载…' : '重载分析会话' }}</button>
       </section>
       <p class="muted hint">权重下载到 Analyzer 服务器，不会保存到浏览器。模型已安装仅表示文件存在；实际识别能力还取决于模型加载、检测器开关与摄像头输入。</p>
     </template>
@@ -101,13 +128,15 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { api, type AnalyzerModel, type AnalyzerModelsResponse, type ModelDownloadJob, type ModelProfile } from '../api/client'
+import { api, type AnalyzerModel, type AnalyzerModelDevices, type AnalyzerModelsResponse, type ModelDownloadJob, type ModelProfile } from '../api/client'
 
 const catalog = ref<AnalyzerModelsResponse | null>(null)
 const profile = ref<ModelProfile>('auto')
 const loading = ref(false)
 const submitting = ref(false)
 const reloading = ref(false)
+const savingDevices = ref(false)
+const deviceDraft = ref<AnalyzerModelDevices | null>(null)
 const error = ref('')
 const feedback = ref('')
 const pendingModels = ref<string[]>([])
@@ -121,6 +150,21 @@ const installedCount = computed(() => catalog.value?.models.filter(model => mode
 const hasActiveJobs = computed(() => !!catalog.value?.jobs.some(isActive))
 const missingModels = computed(() => catalog.value?.models.filter(model => model.downloadable && !model.installed && !modelBusy(model.id)) || [])
 const selectedDescription = computed(() => catalog.value?.profiles.find(item => item.id === catalog.value?.selected_profile)?.description || '')
+const devicesChanged = computed(() => {
+  const saved = catalog.value?.devices
+  const draft = deviceDraft.value
+  if (!saved || !draft) return false
+  return saved.default_device !== draft.default_device || catalog.value!.models.some(
+    model => (saved.model_devices[model.id] || 'auto') !== (draft.model_devices[model.id] || 'auto'),
+  )
+})
+
+function updateDeviceDraft(response: AnalyzerModelsResponse) {
+  deviceDraft.value = response.devices ? {
+    default_device: response.devices.default_device,
+    model_devices: Object.fromEntries(response.models.map(model => [model.id, response.devices!.model_devices[model.id] || 'auto'])),
+  } : null
+}
 
 function isActive(job: ModelDownloadJob) {
   return ['queued', 'downloading', 'verifying'].includes(job.status)
@@ -161,6 +205,7 @@ async function load(silent = false) {
   try {
     const response = await api.getAnalyzerModels(profile.value, controller.signal)
     if (disposed || requestGeneration !== generation) return
+    if (!devicesChanged.value && !savingDevices.value) updateDeviceDraft(response)
     catalog.value = response
     error.value = ''
   } catch (cause) {
@@ -221,7 +266,28 @@ function downloadModel(model: AnalyzerModel) {
   return startDownload([model], model.installed)
 }
 
-async function reloadModels() {
+async function saveDevices() {
+  if (!deviceDraft.value || savingDevices.value || reloading.value || hasActiveJobs.value) return
+  const controller = new AbortController()
+  actionControllers.add(controller)
+  savingDevices.value = true
+  error.value = ''
+  feedback.value = ''
+  try {
+    const saved = await api.saveAnalyzerModelDevices(deviceDraft.value, controller.signal)
+    if (disposed || !catalog.value) return
+    catalog.value.devices = saved
+    updateDeviceDraft(catalog.value)
+    await reloadModels(true)
+  } catch (cause) {
+    if (!disposed && !controller.signal.aborted) error.value = messageOf(cause, '保存推理设备失败，请重试。')
+  } finally {
+    actionControllers.delete(controller)
+    if (!disposed) savingDevices.value = false
+  }
+}
+
+async function reloadModels(devicesSaved = false) {
   if (disposed || reloading.value || submitting.value || hasActiveJobs.value) return
   const controller = new AbortController()
   actionControllers.add(controller)
@@ -232,12 +298,12 @@ async function reloadModels() {
     const response = await api.reloadAnalyzerModels(controller.signal)
     if (disposed) return
     if (!response.ok || response.failed.length) {
-      error.value = `部分分析会话重载失败：${response.failed.map(item => `${item.stream_id}：${item.error}`).join('；') || '请检查 Analyzer 服务状态。'}`
+      error.value = `${devicesSaved ? '推理设备已保存。' : ''}部分分析会话重载失败：${response.failed.map(item => `${item.stream_id}：${item.error}`).join('；') || '请检查 Analyzer 服务状态。'}`
     } else {
-      feedback.value = response.reloaded ? `已重载 ${response.reloaded} 个分析会话。` : '当前没有正在运行的分析会话；下次开启分析时会加载已安装权重。'
+      feedback.value = (devicesSaved ? '推理设备已保存。' : '') + (response.reloaded ? `已重载 ${response.reloaded} 个分析会话。` : '当前没有正在运行的分析会话，下次开启分析时生效。')
     }
   } catch (cause) {
-    if (!disposed && !controller.signal.aborted) error.value = messageOf(cause, '重载失败，请检查服务状态后重试。')
+    if (!disposed && !controller.signal.aborted) error.value = (devicesSaved ? '推理设备已保存。' : '') + messageOf(cause, '重载失败，请检查服务状态后重试。')
   } finally {
     actionControllers.delete(controller)
     if (!disposed) reloading.value = false
@@ -293,6 +359,9 @@ h3 { font-size: 17px; }
 dd { margin: 0; overflow-wrap: anywhere; }
 .directory { grid-column: 1 / -1; }
 .profile-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 8px; font-size: 13px; }
+.device-panel { display: flex; flex-direction: column; gap: 12px; }
+.device-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 13px; }
+.device-link { align-self: flex-start; color: var(--accent); font-size: 13px; }
 .input { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 0; max-width: 100%; }
 .download-toolbar h3 { margin-bottom: 4px; }
 .model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }

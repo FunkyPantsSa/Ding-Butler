@@ -73,6 +73,7 @@ type DetectionEventRow struct {
 }
 
 type BusinessEvent struct {
+	VisitGroup           *TimelineVisitGroup    `json:"visit_group,omitempty"`
 	RecordType           string                 `json:"record_type,omitempty"`
 	Visit                map[string]any         `json:"visit,omitempty"`
 	SuppressedVisits     []TimelineVisitLink    `json:"suppressed_visits,omitempty"`

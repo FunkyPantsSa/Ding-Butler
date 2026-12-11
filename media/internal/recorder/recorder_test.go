@@ -369,6 +369,16 @@ func TestRecordedEventSnapshotUsesCoveringRealSegment(t *testing.T) {
 	if err != nil || !strings.Contains(string(args), "-ss\n1.250\n-i\n") || !strings.Contains(string(args), filename) {
 		t.Fatalf("wrong recording or event offset: %s; %v", args, err)
 	}
+	preview, err := r.RecordedSnapshotPreview(context.Background(), "cam1", wallTime.UnixMilli())
+	if err != nil || !bytes.Equal(preview, frame) {
+		t.Fatalf("inline preview did not use the recorded JPEG: %v", err)
+	}
+	st.mu.Lock()
+	numArchived := len(st.objects)
+	st.mu.Unlock()
+	if numArchived != 1 {
+		t.Fatalf("inline preview wrote an extra archive object: %d", numArchived)
+	}
 	for _, ms := range []int64{start - 1, start + 5000} {
 		if _, err := r.CaptureRecordedEventSnapshot(context.Background(), "cam1", ms); !errors.Is(err, ErrClipRecordingUnavailable) {
 			t.Fatalf("expected no snapshot for time outside the recording: %v", err)

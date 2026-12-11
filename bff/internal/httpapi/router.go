@@ -238,6 +238,7 @@ func NewRouter(
 			h.registerRedisAdminRoutes(priv)
 			priv.Get("/analyzer/models", h.handleAnalyzerModels)
 			priv.Post("/analyzer/models/downloads", h.handleAnalyzerModelDownloads)
+			priv.Post("/analyzer/models/devices", h.handleAnalyzerModelDevices)
 			priv.Post("/analyzer/models/reload", h.handleReloadAnalyzerModels)
 		})
 	})
@@ -1538,7 +1539,12 @@ func (h *Handler) handleListEvents(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGetEvent(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	ev, err := h.st.GetTimelineEvent(r.Context(), id)
+	from, to, err := eventTimeRange(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ev, err := h.st.GetFilteredTimelineEvent(r.Context(), id, from, to)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
 		return

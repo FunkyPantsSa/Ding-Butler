@@ -119,6 +119,11 @@
 
               <div class="model-block">
                 <div class="model-heading"><span>模型版本</span><code>{{ session(stream.id)!.model_version || '未知' }}</code></div>
+                <div v-if="session(stream.id)!.model_backends" class="tag-row">
+                  <span class="tag-label">推理后端</span>
+                  <span v-for="(backend, model) in session(stream.id)!.model_backends" :key="model" class="detector-tag">{{ detectorLabel(String(model)) }} · {{ backendLabel(backend) }}</span>
+                  <span v-if="!Object.keys(session(stream.id)!.model_backends!).length" class="muted">没有运行中的模型</span>
+                </div>
                 <div class="tag-row">
                   <span class="tag-label">已加载</span>
                   <span v-for="detector in session(stream.id)!.loaded_detectors || []" :key="'loaded-' + detector" class="detector-tag loaded">{{ detectorLabel(detector) }}</span>
@@ -253,6 +258,10 @@ function streamStatus(id: string) {
   const current = session(id)
   if (!stream?.enabled) return { tone: 'muted-dot', badge: 'badge-low', label: '已停用' }
   if (!current) return { tone: 'muted-dot', badge: 'badge-medium', label: '未运行' }
+  if (current.enabled_detectors?.length === 0) return { tone: 'muted-dot', badge: 'badge-low', label: '检测器已停用' }
+  if (current.enabled_detectors?.every(detector => detector === 'audio') && current.audio_source_available) {
+    return { tone: 'ok-dot', badge: 'badge-ok', label: '音频分析中' }
+  }
   if (current.status === 'stalled' || !current.has_frame) return { tone: 'warn-dot', badge: 'badge-high', label: current.status === 'stalled' ? '解码卡顿' : '等待首帧' }
   if (current.degraded || current.synthetic_fallback) return { tone: 'warn-dot', badge: 'badge-medium', label: '降级运行' }
   return { tone: 'ok-dot', badge: 'badge-ok', label: '运行中' }
@@ -284,8 +293,13 @@ function sourceLabel(item: AnalyzerSessionStatus) {
   return item.source_kind || '未知'
 }
 function detectorLabel(value: string) {
-  const names: Record<string, string> = { person: '人员', pet: '宠物', pose: '姿态', fire: '明火', smoke: '烟雾', audio: '音频', stgcn: '摔倒模型', fire_smoke: '火焰/烟雾模型', synthetic_mock: '模拟检测' }
+  const names: Record<string, string> = { person: '人员', pet: '宠物', person_pet: '人员与宠物', pose: '姿态', fire: '明火', smoke: '烟雾', audio: '音频', stgcn: '摔倒模型', fire_smoke: '火焰/烟雾模型', synthetic_mock: '模拟检测' }
   return names[value] || value
+}
+function backendLabel(value: string) {
+  if (value.startsWith('OpenVINO GPU')) return 'Intel 核显 GPU'
+  if (value === 'CPUExecutionProvider') return 'CPU'
+  return value.replace(/ExecutionProvider/g, '')
 }
 function messageOf(cause: unknown, fallback: string) {
   const message = cause instanceof Error ? cause.message : String(cause || '')

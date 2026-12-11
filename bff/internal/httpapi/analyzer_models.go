@@ -28,6 +28,10 @@ func (h *Handler) handleAnalyzerModelDownloads(w http.ResponseWriter, r *http.Re
 	h.proxyAnalyzerModels(w, r, "/models/downloads")
 }
 
+func (h *Handler) handleAnalyzerModelDevices(w http.ResponseWriter, r *http.Request) {
+	h.proxyAnalyzerModels(w, r, "/models/devices")
+}
+
 // The destination and paths come from server configuration, never browser input.
 // Session cookies and other browser credentials are deliberately not forwarded.
 func (h *Handler) proxyAnalyzerModels(w http.ResponseWriter, r *http.Request, path string) {

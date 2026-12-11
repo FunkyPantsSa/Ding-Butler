@@ -33,6 +33,7 @@ func TestAnalyzerModelRoutesRequireAuthentication(t *testing.T) {
 	for _, endpoint := range []struct{ method, path string }{
 		{http.MethodGet, "/api/analyzer/models"},
 		{http.MethodPost, "/api/analyzer/models/downloads"},
+		{http.MethodPost, "/api/analyzer/models/devices"},
 		{http.MethodPost, "/api/analyzer/models/reload"},
 	} {
 		rec := httptest.NewRecorder()

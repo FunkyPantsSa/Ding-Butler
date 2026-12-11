@@ -55,6 +55,8 @@ enum SnapshotPurpose {
   SNAPSHOT_PURPOSE_UNSPECIFIED = 0;
   SNAPSHOT_PURPOSE_CALIBRATION = 1;
   SNAPSHOT_PURPOSE_EVENT = 2;
+  // Return a small recorded preview in memory without archiving a snapshot.
+  SNAPSHOT_PURPOSE_RECORDED_PREVIEW = 3;
 }
 
 message GetSnapshotRequest {
@@ -75,6 +77,7 @@ message SnapshotAck {
   int64 pts = 3;
   string annotated_path = 4;
   bool analysis_frame = 5;
+  bytes preview_jpeg = 6;
 }
 
 message ExportClipRequest {

@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 ANALYZER_PKG_PARENT = str(Path(__file__).resolve().parent.parent)
 if ANALYZER_PKG_PARENT not in sys.path:
@@ -76,3 +77,21 @@ def test_open_session_passes_per_camera_analysis_resolution(monkeypatch):
 
     assert created["analysis_resolution"] == "720p"
     assert created["target_fps"] == 5
+
+
+def test_device_load_failure_keeps_existing_analysis_session(monkeypatch):
+    from analyzer import server as server_module
+
+    def incompatible_model(**kwargs):
+        assert kwargs["model_devices"] == {"person_pet": "cpu", "audio": "gpu"}
+        raise RuntimeError("model could not compile")
+
+    monkeypatch.setattr(server_module, "StreamSession", incompatible_model)
+    cfg = SimpleNamespace(target_fps=5, model_dir="/models", ort_threads=1, mock_fallback=False)
+    manager = SimpleNamespace(session_devices=lambda: {"person_pet": "cpu", "audio": "gpu"})
+    servicer = AnalyzerServicer(cfg, SimpleNamespace(), manager)
+    existing = SimpleNamespace(calibration_version=2, pipeline=SimpleNamespace(enabled={"person"}))
+    servicer.sessions["cam-1"] = existing
+    with pytest.raises(RuntimeError, match="could not compile"):
+        servicer.OpenSession(analyzer_pb2.OpenSessionRequest(stream_id="cam-1", enabled_detectors=["person"]), None)
+    assert servicer.sessions["cam-1"] is existing

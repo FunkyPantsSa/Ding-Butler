@@ -80,7 +80,7 @@ func (s *Store) ruleVisitEvent(ctx context.Context, visit RuleVisit) (*BusinessE
 		ID: visit.ID, EventType: RuleVisitEventType, RecordType: "visit", StreamID: visit.StreamID,
 		OccurredAt: visit.StartMS, CreatedAt: visit.StartMS, Status: status, RuleName: visit.RuleName,
 		RuleID: visit.RuleID, RuleVersion: visit.Revision, TriggerEvidence: evidence,
-		DetectionEventIDs: []string{},
+		DetectionEventIDs: []string{}, SnapshotURL: visitSnapshotURL(visit.ID),
 	}, nil
 }
 
@@ -134,6 +134,8 @@ func (s *Store) GetTimelineEvent(ctx context.Context, id string) (*BusinessEvent
 }
 
 type TimelineVisitLink struct {
+	EndMS   int64  `json:"end_ms,omitempty"`
+	Active  bool   `json:"active,omitempty"`
 	ID      string `json:"id"`
 	StartMS int64  `json:"start_ms"`
 }

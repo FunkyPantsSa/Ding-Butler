@@ -275,8 +275,31 @@ def test_model_endpoints_fail_closed_without_internal_token(manager):
     try:
         assert request(base, "/models")[0] == 503
         assert request(base, "/models/downloads", {"model_ids": ["person_pet"]})[0] == 503
+        assert request(base, "/models/devices", {"default_device": "cpu", "model_devices": {}})[0] == 503
         assert request(base, "/healthz")[0] == 200
         assert manager.status()["jobs"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_device_preferences_are_authenticated_validated_and_restored(manager, monkeypatch):
+    monkeypatch.setattr(manager, "gpu_name", lambda: "Intel test GPU")
+    settings = {"default_device": "gpu", "model_devices": {"audio": "cpu"}}
+    server = start_health_server("127.0.0.1:0", lambda: {}, model_manager=manager, model_token="test-model-token")
+    base = "http://127.0.0.1:" + str(server.server_address[1])
+    try:
+        assert request(base, "/models/devices", settings, token="")[0] == 401
+        assert request(base, "/models/devices", settings) == (200, settings)
+        assert request(base, "/models")[1]["devices"] == settings
+        reloaded = mm.ModelManager(str(manager.root))
+        assert reloaded.session_devices() == {
+            "person_pet": "gpu", "pose": "gpu", "stgcn": "gpu", "fire_smoke": "gpu", "audio": "cpu",
+        }
+        monkeypatch.setattr(manager, "gpu_name", lambda: "")
+        assert request(base, "/models/devices", settings)[0] == 400
+        assert request(base, "/models/devices", {"default_device": "cpu", "model_devices": {"unknown": "gpu"}})[0] == 400
+        assert request(base, "/models")[1]["devices"] == settings
     finally:
         server.shutdown()
         server.server_close()

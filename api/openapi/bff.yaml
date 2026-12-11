@@ -1174,6 +1174,10 @@ paths:
           in: query
           description: 设为 true 且未指定类型或风险时，将停留记录和告警合并返回。type=rule_visit 时仅查询停留记录。
           schema: { type: boolean }
+        - name: compact_visits
+          in: query
+          description: 默认时间线设为 true 时，将参与可见告警的停留放入详情，同一统计范围和分组时间段内的其余停留合并显示。
+          schema: { type: boolean }
         - name: zone_id
           in: query
           description: 仅过滤停留记录的标定区域 ID，可与 stream_id 一起使用。
@@ -1214,6 +1218,15 @@ paths:
                       type: object
                       properties:
                         record_type: { type: string, enum: [visit], description: 停留记录标为 visit，告警省略此字段。 }
+                        visit_group:
+                          type: object
+                          description: 停留汇总的统计，片段明细从对应事件详情读取。
+                          properties:
+                            count: { type: integer }
+                            duration_ms: { type: integer }
+                            start_ms: { type: integer }
+                            end_ms: { type: integer }
+                        snapshot_url: { type: string, description: 停留预览或告警快照地址。 }
                         bbox:
                           type: object
                           nullable: true
@@ -1241,6 +1254,10 @@ paths:
           in: query
           description: 设为 true 且未指定类型或风险时，将停留记录和告警合并返回。type=rule_visit 时仅查询停留记录。
           schema: { type: boolean }
+        - name: compact_visits
+          in: query
+          description: 默认时间线设为 true 时，将参与可见告警的停留放入详情，同一统计范围和分组时间段内的其余停留合并显示。
+          schema: { type: boolean }
         - name: zone_id
           in: query
           description: 仅过滤停留记录的标定区域 ID，可与 stream_id 一起使用。
@@ -1265,6 +1282,7 @@ paths:
                 properties:
                   total: { type: integer, description: 告警与当前筛选下的停留记录合计。 }
                   visit_count: { type: integer, description: 匹配的停留记录数，0 时可省略。 }
+                  timeline_count: { type: integer, description: 合并后的时间线行数，仅在启用合并时返回。 }
                   pending: { type: integer, description: 未处理事件（除 acked、confirmed、false_positive 外的状态） }
                   acked: { type: integer, description: 已确认事件（acked 与 confirmed） }
                   false_positive: { type: integer, description: 已标误报事件 }
@@ -1278,8 +1296,16 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - name: from
+          in: query
+          description: 打开停留组时沿用列表的起点。
+          schema: { type: integer }
+        - name: to
+          in: query
+          description: 打开停留组时沿用列表的终点。
+          schema: { type: integer }
       responses:
-        '200': { description: 告警详情可含 trigger_evidence、visit、suppressed_visits、notification_delivery 和媒体时间。停留记录以 record_type=visit 区分，trigger_evidence 含访问起止与观测证据。 }
+        '200': { description: 告警详情可含 trigger_evidence、visit、suppressed_visits、notification_delivery 和媒体时间。停留记录以 record_type=visit 区分，trigger_evidence 含访问起止与观测证据。停留组含 visit_group 和对应的录像预览地址。 }
         '404': { description: 事件或停留记录不存在 }
     post:
       summary: 确认事件或反馈误报
@@ -1299,7 +1325,7 @@ paths:
         '200': { description: Updated }
   /events/{id}/snapshot:
     get:
-      summary: 告警详情和 QQ 投递共用的快照
+      summary: 获取告警快照或停留记录的录像预览
       parameters:
         - name: id
           in: path
@@ -1307,12 +1333,13 @@ paths:
           schema: { type: string }
       responses:
         '200':
-          description: 告警快照。有同帧检测坐标且开启标注时附带检测框
+          description: 告警快照在开启标注且有同帧坐标时附带检测框。停留预览使用首次有效观测时的录像帧。
           content:
             image/jpeg: { schema: { type: string, format: binary } }
             image/png: { schema: { type: string, format: binary } }
         '401': { description: 未登录 }
-        '404': { description: 告警快照不可用 }
+        '404': { description: 快照不可用，或记录时间缺少录像 }
+        '503': { description: 媒体服务暂时无法提取录像预览 }
   /events/stream:
     get:
       summary: SSE 实时事件流
@@ -1873,7 +1900,7 @@ paths:
           in: query
           schema: { type: string, enum: [auto, macos, linux, windows, fp32], default: auto }
       responses:
-        '200': { description: Model catalog, profiles, environment and jobs }
+        '200': { description: Model catalog, profiles, environment, inference devices and jobs }
         '400': { description: Unknown platform profile }
         '401': { description: Unauthorized }
         '502': { description: Analyzer unavailable or invalid upstream response }
@@ -1908,9 +1935,35 @@ paths:
         '413': { description: Request exceeds 16 KiB }
         '502': { description: Analyzer unavailable or invalid upstream response }
         '503': { description: Analyzer model management internal credentials not configured }
+  /analyzer/models/devices:
+    post:
+      summary: 保存默认及逐模型推理设备（需登录）
+      description: 保存后适用于下一次会话加载。调用模型重载接口可应用到当前分析会话。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [default_device, model_devices]
+              properties:
+                default_device: { type: string, enum: [auto, cpu, gpu] }
+                model_devices:
+                  type: object
+                  description: 键为 person_pet、pose、stgcn、fire_smoke 或 audio。省略或使用 auto 会跟随默认设备。
+                  additionalProperties: { type: string, enum: [auto, cpu, gpu] }
+      responses:
+        '200': { description: Saved inference devices }
+        '400': { description: Invalid device settings or Intel GPU unavailable }
+        '401': { description: Unauthorized }
+        '413': { description: Request exceeds 16 KiB }
+        '500': { description: Could not save the settings }
+        '502': { description: Analyzer unavailable or invalid upstream response }
+        '503': { description: Analyzer model management internal credentials not configured }
   /analyzer/models/reload:
     post:
-      summary: 同步重载当前已开启分析的流以应用已下载权重，保留关闭状态且不重启媒体
+      summary: 重载当前运行的分析会话以应用已安装权重和推理设备
       responses:
         '200':
           description: Reload result; ok is false when one or more streams failed

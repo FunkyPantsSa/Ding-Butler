@@ -29,17 +29,25 @@ def resolution_from_config(raw: Any) -> str:
     return value if isinstance(value, str) and value in RESOLUTION_LIMITS else "original"
 
 
-def resize_for_analysis(frame: np.ndarray, resolution: str) -> np.ndarray:
-    """Fit a frame within a named resolution, preserving aspect ratio and never upscaling."""
+def analysis_dimensions(width: int, height: int, resolution: str) -> tuple[int, int]:
     limit = RESOLUTION_LIMITS.get(resolution)
-    if limit is None or frame.ndim < 2 or frame.shape[0] <= 0 or frame.shape[1] <= 0:
-        return frame
+    if limit is None or width <= 0 or height <= 0:
+        return width, height
     max_width, max_height = limit
-    height, width = frame.shape[:2]
     if height > width:
         max_width, max_height = max_height, max_width
     scale = min(1.0, max_width / width, max_height / height)
     if scale >= 1.0:
+        return width, height
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def resize_for_analysis(frame: np.ndarray, resolution: str) -> np.ndarray:
+    """Fit a frame within a named resolution, preserving aspect ratio and never upscaling."""
+    if frame.ndim < 2:
         return frame
-    output_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    height, width = frame.shape[:2]
+    output_size = analysis_dimensions(width, height, resolution)
+    if output_size == (width, height):
+        return frame
     return cv2.resize(frame, output_size, interpolation=cv2.INTER_AREA)

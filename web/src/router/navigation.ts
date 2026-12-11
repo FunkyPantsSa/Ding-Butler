@@ -1,9 +1,9 @@
 export const navigation = [
   { id: 'nav-care', label: '日常看护', links: [
     { to: '/', label: '实时看护', short: '看护', icon: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z' },
-    { to: '/patrol', label: '智能巡视', short: '巡视', icon: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m5-3a3 3 0 1 0 6 0 3 3 0 1 0-6 0Z' },
     { to: '/events', label: '事件时间线', short: '事件', icon: 'M5 3v18 M9 6h10 M9 12h7 M9 18h10' },
     { to: '/playback', label: '录像回放', short: '回放', icon: 'M3 5h18v14H3Z M10 9l5 3-5 3Z' },
+    { to: '/patrol', label: '智能巡视', short: '巡视', icon: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m5-3a3 3 0 1 0 6 0 3 3 0 1 0-6 0Z' },
     { to: '/report', label: '看护日报', short: '日报', icon: 'M4 4v16h16 M8 16v-4 M13 16V8 M18 16V5' },
   ] },
   { id: 'nav-configuration', label: '设备与配置', links: [

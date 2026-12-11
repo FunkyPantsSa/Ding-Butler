@@ -23,13 +23,13 @@ def letterbox(img: np.ndarray, new: int = 640) -> Tuple[np.ndarray, float, int, 
 
 
 class YoloOnnx:
-    def __init__(self, path: str, threads: int = 2, providers: Optional[List[str]] = None) -> None:
+    def __init__(self, path: str, threads: int = 2, providers: Optional[List[str]] = None, *, device: str = "auto") -> None:
         import onnxruntime as ort
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = threads
         if providers is None:
-            self.sess = create_inference_session(path, so)
+            self.sess = create_inference_session(path, so, device=device)
         else:
             self.sess = ort.InferenceSession(path, so, providers=providers)
         self.input = self.sess.get_inputs()[0].name
@@ -37,15 +37,15 @@ class YoloOnnx:
         self.is_pose = len(out_shape) >= 2 and out_shape[1] == 56
 
     @classmethod
-    def try_load(cls, path: str, threads: int = 2) -> Optional["YoloOnnx"]:
+    def try_load(cls, path: str, threads: int = 2, *, device: str = "auto") -> Optional["YoloOnnx"]:
         if not path or not os.path.exists(path):
             return None
-        return cls(path, threads=threads)
+        return cls(path, threads=threads, device=device)
 
     def __call__(self, img: np.ndarray, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD) -> List[dict]:
         score_th = confidence_threshold(score_th)
         im, r, dx, dy = letterbox(img)
-        x = im[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+        x = cv2.dnn.blobFromImage(im, scalefactor=1.0 / 255.0, swapRB=True)
         pred = self.sess.run(None, {self.input: x})[0][0].T
         boxes_raw = pred[:, :4]
         cls_ids = None
@@ -55,11 +55,11 @@ class YoloOnnx:
             kpts = pred[:, 5:].reshape(-1, 17, 3)
         else:
             scores = pred[:, 4:].max(axis=1)
-            cls_ids = pred[:, 4:].argmax(axis=1)
 
         keep = np.isfinite(scores) & (scores >= score_th) & (scores <= 1.0)
         boxes_raw, scores = boxes_raw[keep], scores[keep]
-        cls_ids = cls_ids[keep] if cls_ids is not None else None
+        if not self.is_pose and len(scores):
+            cls_ids = pred[keep, 4:].argmax(axis=1)
         kpts = kpts[keep] if kpts is not None else None
         if not len(scores):
             return []

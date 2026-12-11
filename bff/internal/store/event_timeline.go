@@ -10,6 +10,7 @@ import (
 var ErrEventPagination = errors.New("page must be positive and page_size must be between 1 and 100")
 
 type BusinessEventFilter struct {
+	CompactVisits bool
 	IncludeVisits bool
 	ZoneID        string
 	StreamID      string
@@ -28,6 +29,7 @@ type BusinessEventPage struct {
 }
 
 type BusinessEventStats struct {
+	TimelineCount *int64 `json:"timeline_count,omitempty"`
 	VisitCount    int64  `json:"visit_count,omitempty"`
 	Total         int64  `json:"total"`
 	Pending       int64  `json:"pending"`
@@ -108,6 +110,13 @@ func (s *Store) BusinessEventStatistics(ctx context.Context, filter BusinessEven
 		}
 		stats.Total += stats.VisitCount
 	}
+	if compactVisits(filter) {
+		count, err := s.compactTimelineCount(ctx, filter)
+		if err != nil {
+			return nil, err
+		}
+		stats.TimelineCount = count
+	}
 	return &stats, nil
 }
 
@@ -115,21 +124,39 @@ func includesRuleVisits(f BusinessEventFilter) bool {
 	return f.Severity == "" && (f.EventType == RuleVisitEventType || f.IncludeVisits && f.EventType == "")
 }
 
+const timelineAlertColumns = `id, stream_id, event_type, severity, dedup_key, detection_event_ids_json,
+	COALESCE(summary,'') AS summary, status, occurred_at, created_at, COALESCE(rule_id,'') AS rule_id, COALESCE(rule_name,'') AS rule_name,
+	COALESCE(rule_version,0) AS rule_version, COALESCE(trigger_evidence_json,'{}') AS trigger_evidence_json, '' AS record_type`
+
+// The grouped path paginates the actual display rows, keeping a group on one
+// page and using the same query for its count in the pagination controls.
 func (s *Store) queryBusinessEvents(ctx context.Context, filter BusinessEventFilter, limit, offset int) ([]BusinessEvent, error) {
-	where, args := businessEventWhere(filter)
-	q := `SELECT id, stream_id, event_type, severity, dedup_key, detection_event_ids_json, COALESCE(summary,''), status, occurred_at, created_at, COALESCE(rule_id,''), COALESCE(rule_name,''), COALESCE(rule_version,0), COALESCE(trigger_evidence_json,'{}'), '' AS record_type FROM business_events` + where
-	if filter.ZoneID != "" {
-		q = "SELECT * FROM (" + q + ") AS alert_rows WHERE 1=0"
+	var prefix, q string
+	var args []any
+	if compactVisits(filter) {
+		prefix, args = s.compactVisitCTE(filter)
+		q = `SELECT ` + timelineAlertColumns + `,0,0,0,0,'' FROM visible_alerts
+			UNION ALL SELECT CASE WHEN visit_count>1 THEN 'vg_' || id ELSE id END,
+			stream_id,'rule_visit','','','[]',zone_name,CASE WHEN any_active=1 THEN 'observing' ELSE 'ended' END,
+			latest_start,start_ms,rule_id,rule_name,revision,'{}','visit',
+			visit_count,duration_ms,start_ms,latest_end,id FROM grouped_visits WHERE position=1`
+	} else {
+		var where string
+		where, args = businessEventWhere(filter)
+		q = `SELECT ` + timelineAlertColumns + `,0,0,0,0,'' FROM business_events` + where
+		if filter.ZoneID != "" {
+			q = "SELECT * FROM (" + q + ") AS alert_rows WHERE 1=0"
+		}
+		if includesRuleVisits(filter) {
+			cond, vars := visitWhere(filter)
+			q += ` UNION ALL SELECT v.id, v.stream_id, 'rule_visit', '', '', '[]', v.zone_name,
+				CASE WHEN v.end_reason='' THEN 'observing' ELSE 'ended' END, v.start_ms, v.start_ms,
+				v.rule_id, v.rule_name, v.revision, '{}', 'visit',0,0,0,0,v.id
+				FROM rule_visits v` + cond
+			args = append(args, vars...)
+		}
 	}
-	if includesRuleVisits(filter) {
-		cond, vars := visitWhere(filter)
-		q += ` UNION ALL SELECT v.id, v.stream_id, 'rule_visit', '', '', '[]', v.zone_name,
-			CASE WHEN v.end_reason='' THEN 'observing' ELSE 'ended' END, v.start_ms, v.start_ms,
-			v.rule_id, v.rule_name, v.revision, '{}', 'visit'
-			FROM rule_visits v` + cond
-		args = append(args, vars...)
-	}
-	q = "SELECT * FROM (" + q + ") AS timeline ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?"
+	q = prefix + "SELECT * FROM (" + q + ") AS timeline ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -139,12 +166,19 @@ func (s *Store) queryBusinessEvents(ctx context.Context, filter BusinessEventFil
 	list := []BusinessEvent{}
 	for rows.Next() {
 		var be BusinessEvent
-		var idsRaw, evidenceRaw string
-		if err := rows.Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt, &be.RuleID, &be.RuleName, &be.RuleVersion, &evidenceRaw, &be.RecordType); err != nil {
+		var idsRaw, evidenceRaw, previewID string
+		var group TimelineVisitGroup
+		if err := rows.Scan(&be.ID, &be.StreamID, &be.EventType, &be.Severity, &be.DedupKey, &idsRaw, &be.Summary, &be.Status, &be.OccurredAt, &be.CreatedAt, &be.RuleID, &be.RuleName, &be.RuleVersion, &evidenceRaw, &be.RecordType, &group.Count, &group.DurationMS, &group.StartMS, &group.EndMS, &previewID); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(idsRaw), &be.DetectionEventIDs)
 		_ = json.Unmarshal([]byte(evidenceRaw), &be.TriggerEvidence)
+		if previewID != "" {
+			be.SnapshotURL = visitSnapshotURL(previewID)
+			if group.Count > 0 {
+				be.VisitGroup = &group
+			}
+		}
 		list = append(list, be)
 	}
 	if err := rows.Err(); err != nil {

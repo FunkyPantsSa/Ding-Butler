@@ -71,6 +71,7 @@ web/dist
 **/*.onnx
 models/.local
 models/.downloads
+models/.inference-devices.json
 **/*.part
 models/yamnet_class_map.csv
 **/*.pt

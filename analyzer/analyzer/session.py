@@ -91,6 +91,7 @@ class StreamSession:
         mock_fallback: bool = True,
         confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
         analysis_resolution: str = "original",
+        model_devices: Optional[dict[str, str]] = None,
     ) -> None:
         self.session_id = session_id
         self.stream_id = stream_id
@@ -105,6 +106,7 @@ class StreamSession:
         self.pipeline = DetectorPipeline(
             model_dir, enabled_detectors, ort_threads=ort_threads,
             confidence_threshold=self.confidence_threshold,
+            model_devices=model_devices,
         )
         self.frame_queue: queue.Queue = queue.Queue(maxsize=FRAME_QUEUE_CAPACITY)
         self._stop = threading.Event()
@@ -480,12 +482,13 @@ class StreamSession:
 
                 frame = None
                 frame_is_synthetic = False
+                hardware = False
                 if not is_mock:
                     cap = self._cap_ref.get("cap")
                     if cap is None:
                         if use_intel and time.monotonic() >= retry_intel_at:
                             try:
-                                cap = IntelCapture(self.source_url, self.target_fps, self._stop)
+                                cap = IntelCapture(self.source_url, self.target_fps, self._stop, self.analysis_resolution)
                                 self._cap_ref["cap"] = cap
                                 self.input_fps, self.input_codec = cap.input_fps, cap.codec
                                 self.decoder_backend = "FFmpeg/VAAPI"
@@ -575,15 +578,19 @@ class StreamSession:
                                     self.stream_id, self.session_id)
                     self.using_synthetic_fallback = False
 
-                self.frame_height, self.frame_width = frame.shape[:2]
+                hardware = hardware and not frame_is_synthetic
+                if hardware:
+                    self.frame_width, self.frame_height = cap.width, cap.height
+                else:
+                    self.frame_height, self.frame_width = frame.shape[:2]
 
                 now = time.time()
                 if self._stop.is_set():
                     break
-                if isinstance(self._cap_ref.get("cap"), IntelCapture) or time.monotonic() >= next_sample:
+                if hardware or time.monotonic() >= next_sample:
                     next_sample = time.monotonic() + interval
                     pts_ms = int(now * 1000)
-                    analysis_frame = resize_for_analysis(frame, self.analysis_resolution)
+                    analysis_frame = frame if hardware else resize_for_analysis(frame, self.analysis_resolution)
                     self.analysis_height, self.analysis_width = analysis_frame.shape[:2]
                     self._update_latest_jpeg(analysis_frame, frame_is_synthetic)
                     if not self._stop.is_set():

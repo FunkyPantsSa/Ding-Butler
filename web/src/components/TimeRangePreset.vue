@@ -1,8 +1,10 @@
 <template>
   <label class="time-range-preset">
     <span>{{ label }}</span>
-    <select class="select" :aria-label="label" :disabled="disabled" :value="selectedMinutes ?? ''" @change="applyRange">
-      <option value="" disabled>{{ placeholder }}</option>
+    <select class="select" :aria-label="label" :disabled="disabled"
+      :value="selectedMinutes ?? (defaultLabel && !placeholder ? 'default' : '')" @change="applyRange">
+      <option v-if="!defaultLabel || placeholder" value="" disabled>{{ placeholder ?? '选择快捷范围' }}</option>
+      <option v-if="defaultLabel" value="default">{{ defaultLabel }}</option>
       <option v-for="[minutes, name] in ranges" :key="minutes" :value="minutes">
         {{ name }}{{ minutes === defaultMinutes ? '（默认）' : '' }}
       </option>
@@ -13,15 +15,17 @@
 <script setup lang="ts">
 import { recentTimeRange } from '../utils/format'
 
-const props = withDefaults(defineProps<{
+withDefaults(defineProps<{
   label: string
   disabled?: boolean
-  selectedMinutes?: number | null
+  selectedMinutes: number | null
   defaultMinutes?: number
+  defaultLabel?: string
   placeholder?: string
-}>(), { disabled: false, placeholder: '选择快捷范围' })
+}>(), { disabled: false })
 const emit = defineEmits<{
   'select-range': [range: { from: string; to: string; minutes: number }]
+  'reset-range': []
 }>()
 
 const ranges = [
@@ -31,8 +35,11 @@ const ranges = [
 
 function applyRange(event: Event) {
   const select = event.currentTarget as HTMLSelectElement
+  if (select.value === 'default') {
+    emit('reset-range')
+    return
+  }
   const minutes = Number(select.value)
-  if (props.selectedMinutes === undefined) select.value = ''
   if (!Number.isFinite(minutes) || minutes <= 0) return
   emit('select-range', { ...recentTimeRange(minutes), minutes })
 }

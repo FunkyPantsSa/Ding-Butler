@@ -71,8 +71,8 @@ function mount(overrides = {}, initialStore = {}) {
 test('event timeline loads bounded pages and gets full-filter statistics only once while paging', async () => {
   const view = mount()
   await view.mounted[0]()
-  assert.deepEqual(view.calls.pages[0].params, { include_visits: 'true', page: '1', page_size: '10' })
-  assert.deepEqual(view.calls.stats[0].params, { include_visits: 'true' })
+  assert.deepEqual(view.calls.pages[0].params, { include_visits: 'true', compact_visits: 'true', page: '1', page_size: '10' })
+  assert.deepEqual(view.calls.stats[0].params, { include_visits: 'true', compact_visits: 'true' })
   assert.equal(view.state.stats.value.total, 41)
   assert.equal(view.state.totalPages.value, 5)
   await view.state.changePage(2)
@@ -114,11 +114,13 @@ test('filters reset to page one, include the whole time range in statistics, and
   await view.state.changePage(2)
   view.state.streamFilter.value = 'cam2'
   view.state.typeFilter.value = 'fire'
-  await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-02T11:00' })
-  const filters = { include_visits: 'true', stream_id: 'cam2', type: 'fire', from: String(new Date('2026-12-01T10:00').getTime()), to: String(new Date('2026-12-02T11:00').getTime()) }
+  await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-01T11:00', minutes: 60 })
+  const filters = { include_visits: 'true', stream_id: 'cam2', type: 'fire', from: String(new Date('2026-12-01T10:00').getTime()), to: String(new Date('2026-12-01T11:00').getTime()) }
   assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '10' })
   assert.deepEqual(view.calls.stats.at(-1).params, filters)
   assert.equal(view.state.page.value, 1)
+  assert.equal(view.state.presetMinutes.value, 60)
+  assert.equal(view.store.eventListBrowsing.presetMinutes, 60)
   view.state.pageSize.value = 50
   await view.state.changePageSize()
   assert.deepEqual(view.calls.pages.at(-1).params, { ...filters, page: '1', page_size: '50' })
@@ -129,7 +131,7 @@ test('filters reset to page one, include the whole time range in statistics, and
 
 test('custom time edits apply together and an invalid draft keeps the current event results', async () => {
   const view = mount()
-  await view.state.reload()
+  await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-01T11:00', minutes: 60 })
   await view.state.changePage(2)
   view.state.toggleCustomRange()
   view.state.draftFromTime.value = '2026-12-04T10:00:14'
@@ -138,22 +140,42 @@ test('custom time edits apply together and an invalid draft keeps the current ev
   assert.match(view.state.rangeError.value, /开始时间不能晚于结束时间/)
   assert.equal(view.state.showCustomRange.value, true)
   assert.equal(view.state.page.value, 2)
+  assert.equal(view.state.presetMinutes.value, 60)
   assert.equal(view.calls.pages.length, 2)
 
   view.state.draftToTime.value = '2026-12-04T11:00:37'
   await view.state.submitCustomRange()
   const range = {
     include_visits: 'true',
+    compact_visits: 'true',
     from: String(new Date('2026-12-04T10:00:14').getTime()),
     to: String(new Date('2026-12-04T11:00:37').getTime()),
   }
   assert.deepEqual(view.calls.pages.at(-1).params, { ...range, page: '1', page_size: '10' })
   assert.deepEqual(view.calls.stats.at(-1).params, range)
   assert.equal(view.state.showCustomRange.value, false)
+  assert.equal(view.state.presetMinutes.value, null)
   view.state.toggleCustomRange()
   assert.equal(view.state.draftToTime.value, '2026-12-04T11:00:37')
   await view.state.applyTimeRange({ from: '', to: '' })
-  assert.deepEqual(view.calls.stats.at(-1).params, { include_visits: 'true' })
+  assert.deepEqual(view.calls.stats.at(-1).params, { include_visits: 'true', compact_visits: 'true' })
+  view.dispose()
+})
+
+test('time filtering publishes matching rows and counts together even if one reply arrives first', async () => {
+  const pageReply = deferred(), statsReply = deferred()
+  const view = mount({ getEvents: () => pageReply.promise, getEventStats: () => statsReply.promise })
+  const request = view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-01T11:00', minutes: 60 })
+  pageReply.resolve({ events: [event('matched')], has_more: false })
+  await new Promise(setImmediate)
+  assert.equal(view.state.events.value.length, 0)
+  assert.equal(view.state.loading.value, true)
+  assert.equal(view.state.statsLoading.value, true)
+  statsReply.resolve(counts({ total: 1 }))
+  await request
+  assert.equal(view.state.events.value[0].id, 'matched')
+  assert.equal(view.state.stats.value.total, 1)
+  assert.equal(view.state.loading.value, false)
   view.dispose()
 })
 
@@ -290,6 +312,9 @@ test('SSE batches new events on page one and refreshes rows and totals without c
   assert.equal(view.state.stats.value.total, 1)
 
   refresh.resolve({ events: [second, first, old], has_more: false })
+  await new Promise(setImmediate)
+  assert.equal(view.state.events.value[0].id, 'old')
+  assert.equal(view.state.stats.value.total, 1)
   refreshStats.resolve(counts({ total: 3 }))
   await new Promise(setImmediate)
   assert.deepEqual(plain(view.state.events.value).map(ev => ev.id), ['new-second', 'new-first', 'old'])
@@ -511,4 +536,26 @@ test('resetting events rejects old SSE/list callbacks and clears toast timers be
   callbacks[1].onEvent(event('new'))
   assert.equal(store.events[0].id, 'new')
   store.stopSSE()
+})
+
+test('compact visit rows use the group count for pagination and their own preview URL', async () => {
+  const group = event('vg_rv_first', { record_type: 'visit', event_type: 'rule_visit', rule_name: '宠物在床上',
+    summary: '床上', snapshot_url: '/api/events/rv_first/snapshot',
+    visit_group: { count: 4, duration_ms: 4536, start_ms: 100, end_ms: 400 } })
+  const view = mount({
+    getEvents: async () => ({ events: [group], has_more: false }),
+    getEventStats: async () => counts({ total: 41, visit_count: 38, timeline_count: 7 }),
+    getEventDetail: async () => group,
+  })
+  await view.state.applyTimeRange({ from: '2026-12-01T10:00', to: '2026-12-01T11:00' })
+  assert.equal(view.state.totalPages.value, 1)
+  assert.equal(view.state.selectedEvent.value.id, group.id)
+  assert.equal(view.state.eventSnapshotURL(group), group.snapshot_url)
+  assert.equal(view.state.eventSummary(group), '床上 · 4 段 · 合计 4.5 秒')
+  assert.equal(view.state.shownVisitCount.value, 4)
+  assert.equal(view.state.timelineEventLink(group).query.from, view.calls.pages[0].params.from)
+  view.state.typeFilter.value = 'rule_visit'
+  await view.state.reload()
+  assert.equal(view.calls.pages.at(-1).params.compact_visits, undefined)
+  view.dispose()
 })

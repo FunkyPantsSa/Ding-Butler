@@ -84,7 +84,7 @@ def artifact_for(model_id: str, profile: str) -> Artifact | None:
     return None
 
 
-def validate_model(path: Path, model_id: str) -> None:
+def validate_model(path: Path, model_id: str, *, device: str = "auto") -> None:
     """Check the exact interface consumed by YoloOnnx before installing a file."""
     import numpy as np
     import onnxruntime as ort
@@ -92,8 +92,8 @@ def validate_model(path: Path, model_id: str) -> None:
 
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
-    if intel_gpu_enabled():
-        session = create_inference_session(str(path), options)
+    if device == "gpu" or (device == "auto" and intel_gpu_enabled()):
+        session = create_inference_session(str(path), options, device=device)
     else:
         session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
     inputs, outputs = session.get_inputs(), session.get_outputs()
@@ -109,11 +109,11 @@ def validate_model(path: Path, model_id: str) -> None:
 
 class ModelManager:
     def __init__(self, model_dir: str, *, system: str | None = None,
-                 machine: str | None = None, validator: Callable = validate_model) -> None:
+                 machine: str | None = None, validator: Callable | None = None) -> None:
         self.root = Path(model_dir).resolve()
         self.system = system or platform.system()
         self.machine = machine or platform.machine()
-        self.validator = validator
+        self.validator = validator or self._validate_for_device
         self.lock = threading.Lock()
         self.jobs: dict[str, dict] = {}
         self.work: queue.Queue = queue.Queue()
@@ -122,11 +122,68 @@ class ModelManager:
         from analyzer.models.onnx_provider import intel_gpu_enabled
 
         self.gpu_enabled = intel_gpu_enabled()
+        self.device_file = self.root / ".inference-devices.json"
+        self.devices = {"default_device": "auto", "model_devices": {}}
+        try:
+            self.devices = self._parse_devices(json.loads(self.device_file.read_text()))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            logger.exception("Could not read model inference device settings")
         try:
             import onnxruntime as ort
-            self.providers = ["OpenVINO GPU"] if self.gpu_enabled else ort.get_available_providers()
+            self.providers = ort.get_available_providers()
         except ImportError:
             self.providers = []
+
+    @staticmethod
+    def _parse_devices(payload: dict) -> dict:
+        choices = ("auto", "cpu", "gpu")
+        if not isinstance(payload, dict) or set(payload) != {"default_device", "model_devices"}:
+            raise ValueError("推理设备配置无效")
+        default, overrides = payload["default_device"], payload["model_devices"]
+        if default not in choices or not isinstance(overrides, dict):
+            raise ValueError("推理设备必须为 auto、cpu 或 gpu")
+        if any(mid not in MODEL_INFO or device not in choices for mid, device in overrides.items()):
+            raise ValueError("模型或推理设备无效")
+        return {"default_device": default, "model_devices": {mid: d for mid, d in overrides.items() if d != "auto"}}
+
+    @staticmethod
+    def gpu_name() -> str:
+        from analyzer.models.openvino_gpu import gpu_core
+
+        try:
+            return str(gpu_core().get_property("GPU", "FULL_DEVICE_NAME"))
+        except (ImportError, OSError, RuntimeError):
+            return ""
+
+    def save_devices(self, payload: dict) -> dict:
+        settings = self._parse_devices(payload)
+        if (settings["default_device"] == "gpu" or "gpu" in settings["model_devices"].values()) and not self.gpu_name():
+            raise ValueError("Analyzer 无法使用 Intel 核显，请检查 OpenVINO 和 GPU 设备映射")
+        with self.lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            temp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=self.root, delete=False) as output:
+                    temp = Path(output.name)
+                    json.dump(settings, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temp, self.device_file)
+                self.devices = settings
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+        return settings
+
+    def session_devices(self) -> dict[str, str]:
+        with self.lock:
+            settings = self.devices
+            return {mid: settings["model_devices"].get(mid, settings["default_device"]) for mid in MODEL_INFO}
+
+    def _validate_for_device(self, path: Path, model_id: str) -> None:
+        validate_model(path, model_id, device=self.session_devices()[model_id])
 
     def default_profile(self) -> str:
         return "fp32" if self.gpu_enabled else recommended_profile(self.system)
@@ -171,6 +228,7 @@ class ModelManager:
 
     def status(self, profile: str = "auto") -> dict:
         selected = self.resolve_profile(profile)
+        gpu = self.gpu_name()
         models = []
         for model_id, (name, description, filename) in MODEL_INFO.items():
             artifact = artifact_for(model_id, selected)
@@ -188,11 +246,14 @@ class ModelManager:
             })
         with self.lock:
             jobs = [dict(job) for job in self.jobs.values()]
+            devices = self.devices
         return {
             "environment": {"system": self.system, "architecture": self.machine,
-                            "providers": self.providers, "recommended_profile": self.default_profile(),
+                            "providers": (["OpenVINO GPU"] if gpu else []) + self.providers,
+                            "gpu_name": gpu, "auto_device": "gpu" if self.gpu_enabled else "auto",
+                            "recommended_profile": self.default_profile(),
                             "model_dir": str(self.root)},
-            "selected_profile": selected, "profiles": list(PROFILES), "models": models, "jobs": jobs,
+            "selected_profile": selected, "profiles": list(PROFILES), "models": models, "jobs": jobs, "devices": devices,
         }
 
     def submit(self, payload: dict) -> dict:

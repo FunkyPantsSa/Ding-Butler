@@ -39,13 +39,13 @@ def intel_gpu_enabled() -> bool:
     return os.getenv("ANALYZER_BACKEND") == "openvino-gpu"
 
 
-def create_inference_session(model_path: str, session_options=None, *, input_shape=None):
+def create_inference_session(model_path: str, session_options=None, *, input_shape=None, device="auto"):
     """Create an ONNX session using the preferred backend, falling back on init errors."""
-    if intel_gpu_enabled():
+    if device == "gpu" or (device == "auto" and intel_gpu_enabled()):
         from analyzer.models.openvino_gpu import OpenVINOSession
 
         return OpenVINOSession(model_path, input_shape)
-    providers = execution_providers()
+    providers = ["CPUExecutionProvider"] if device == "cpu" else execution_providers()
     try:
         session = ort.InferenceSession(model_path, session_options, providers=providers)
     except Exception as exc:

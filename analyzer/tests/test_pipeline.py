@@ -81,7 +81,7 @@ def test_disabled_optional_model_does_not_mark_pipeline_degraded(monkeypatch):
 def test_pipeline_with_all_detectors_disabled_is_not_degraded():
     pipe = DetectorPipeline(model_dir="/nonexistent/models", enabled=[])
     assert pipe.degraded is False
-    assert pipe.loaded_detectors == ["synthetic_mock"]
+    assert pipe.loaded_detectors == []
 
 
 def test_video_fixture_session_decoding(tmp_path):

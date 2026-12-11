@@ -73,23 +73,23 @@ def _softmax(z: np.ndarray) -> np.ndarray:
 class FallClassifier:
     """Optional ST-GCN ONNX fall classifier; degrades gracefully if model file is missing."""
 
-    def __init__(self, path: str, threads: int = 1, min_cover: float = 0.6) -> None:
+    def __init__(self, path: str, threads: int = 1, min_cover: float = 0.6, *, device: str = "auto") -> None:
         import onnxruntime as ort
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = threads
-        self.sess = create_inference_session(path, so)
+        self.sess = create_inference_session(path, so, device=device)
         self.input = self.sess.get_inputs()[0].name
         self.min_cover = min_cover
         self.buf: Dict[int, deque] = {}
 
     @classmethod
-    def try_load(cls, model_dir: str) -> Optional["FallClassifier"]:
+    def try_load(cls, model_dir: str, *, device: str = "auto") -> Optional["FallClassifier"]:
         path = os.getenv("FALL_GCN_MODEL", os.path.join(model_dir, "fall_stgcn.onnx"))
         if not path or not os.path.exists(path):
             return None
         try:
-            return cls(path)
+            return cls(path, device=device)
         except Exception:
             return None
 

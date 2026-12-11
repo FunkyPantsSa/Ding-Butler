@@ -17,8 +17,10 @@ class FireSmokeDetector:
         score_th: float = DEFAULT_CONFIDENCE_THRESHOLD,
         window_sec: float = 6.0,
         min_hits: int = 2,
+        *,
+        device: str = "auto",
     ) -> None:
-        self.model = YoloOnnx(model_path, threads=1)
+        self.model = YoloOnnx(model_path, threads=1, device=device)
         self.names = list(class_names)
         self.score_th = confidence_threshold(score_th)
         self.window_sec = window_sec
@@ -27,11 +29,11 @@ class FireSmokeDetector:
         self.latest_detections: list[dict] = []
 
     @classmethod
-    def try_load(cls, model_dir: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD) -> Optional["FireSmokeDetector"]:
+    def try_load(cls, model_dir: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD, *, device: str = "auto") -> Optional["FireSmokeDetector"]:
         path = os.getenv("FIRE_MODEL", os.path.join(model_dir, "fire-smoke-yolov8n.onnx"))
         if not path or not os.path.exists(path):
             return None
-        return cls(path, score_th=score_th)
+        return cls(path, score_th=score_th, device=device)
 
     def reset(self) -> None:
         self.hits.clear()

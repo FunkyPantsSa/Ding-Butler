@@ -2,7 +2,7 @@
   <div class="card events-view" :class="{ 'has-event-detail': eventId }">
     <header v-if="eventId" class="detail-header">
       <RouterLink class="btn" to="/events" @click="backToEvents">‹ 返回事件列表</RouterLink>
-      <h1 ref="detailHeading" class="page-title" tabindex="-1">{{ detailEv?.record_type === 'visit' ? '停留记录详情' : '事件详情' }}</h1>
+      <h1 ref="detailHeading" class="page-title" tabindex="-1">{{ detailEv?.visit_group ? '停留汇总' : detailEv?.record_type === 'visit' ? '停留记录详情' : '事件详情' }}</h1>
     </header>
     <header class="page-header">
       <h1 class="page-title">事件时间线</h1>
@@ -25,10 +25,12 @@
             <option v-for="[type, label] in eventTypes" :key="type" :value="type">{{ label }}</option>
           </select>
         </label>
-        <TimeRangePreset label="时间范围" @select-range="applyTimeRange" />
+        <TimeRangePreset label="时间范围" :selected-minutes="presetMinutes" default-label="不限时间（默认）"
+          :placeholder="presetMinutes === null && (fromTime || toTime) ? '自定义范围' : undefined"
+          @select-range="applyTimeRange" @reset-range="applyTimeRange({ from: '', to: '' })" />
         <div class="filter-actions">
           <button type="button" class="btn" aria-label="自定义时间" :aria-expanded="showCustomRange" aria-controls="event-custom-range" @click="toggleCustomRange">自定义<span class="custom-label-suffix">时间</span></button>
-          <button type="button" class="btn" :disabled="loading" @click="reload">刷新</button>
+          <button type="button" class="btn" :disabled="loading" @click="refreshRange">刷新</button>
         </div>
       </div>
       <div v-if="visitsOnly && streamFilter" class="visit-filter">
@@ -54,15 +56,12 @@
         <button type="submit" class="btn btn-primary">应用</button>
         <p v-if="rangeError" class="event-error" role="alert">{{ rangeError }}</p>
       </form>
-      <div v-if="fromTime || toTime" class="active-time">
-        <span>{{ timeRangeLabel }}</span>
-        <button type="button" class="text-button" @click="applyTimeRange({ from: '', to: '' })">清除时间</button>
-      </div>
+      <p v-if="fromTime || toTime" class="active-time" role="status">当前范围 {{ timeRangeLabel }}</p>
     </section>
 
-    <dl class="event-stats" :class="{ 'stats-with-visits': stats?.visit_count != null, 'visit-stats': visitsOnly }" aria-label="当前筛选事件统计" :aria-busy="statsLoading">
+    <dl class="event-stats" :class="{ 'stats-with-visits': showVisitCount, 'visit-stats': visitsOnly }" aria-label="当前筛选事件统计" :aria-busy="statsLoading">
       <div><dt>{{ visitsOnly ? '停留记录' : '告警数' }}</dt><dd>{{ stats ? visitsOnly ? (stats.visit_count ?? stats.total) : stats.total - (stats.visit_count || 0) : '—' }}</dd></div>
-      <div v-if="!visitsOnly && stats?.visit_count != null"><dt>停留记录</dt><dd>{{ stats.visit_count }}</dd></div>
+      <div v-if="showVisitCount"><dt>{{ stats?.timeline_count != null ? '停留组' : '停留记录' }}</dt><dd>{{ shownVisitCount ?? '—' }}</dd></div>
       <template v-if="!visitsOnly">
       <div class="pending-stat"><dt>待处理</dt><dd>{{ stats?.pending ?? '—' }}</dd></div>
       <div><dt>已确认</dt><dd>{{ stats?.acked ?? '—' }}</dd></div>
@@ -87,17 +86,16 @@
       <div v-if="events.length || eventId" class="event-layout">
         <ol v-if="events.length" class="timeline" aria-label="事件列表">
           <li v-for="ev in events" :key="ev.id">
-            <RouterLink class="event-item" :id="'timeline-event-' + ev.id" :to="eventLink(ev.id)" :data-selected="ev.id === selectedEvent?.id" aria-controls="event-preview">
+            <RouterLink class="event-item" :id="'timeline-event-' + ev.id" :to="timelineEventLink(ev)" :data-selected="ev.id === selectedEvent?.id" aria-controls="event-preview">
               <span class="ev-heading">
                 <strong>{{ eventTitle(ev) }}</strong>
-                <span v-if="ev.record_type === 'visit'" class="badge badge-ok">停留记录</span>
+                <span v-if="ev.record_type === 'visit'" class="badge badge-ok">{{ ev.visit_group && ev.visit_group.count > 1 ? `停留 · ${ev.visit_group.count} 段` : '停留记录' }}</span>
                 <span v-else :class="['badge', `badge-${ev.severity}`]">{{ severityLabels[ev.severity] }}</span>
                 <span v-if="ev.status === 'acked' || ev.status === 'confirmed'" class="badge badge-ok">已确认</span>
                 <span v-else-if="ev.status === 'false_positive'" class="badge badge-low">已标误报</span>
               </span>
-              <span v-if="eventSummary(ev)" class="ev-summary">{{ eventSummary(ev) }}</span>
               <span class="ev-meta muted">
-                <span>{{ cameraNames.get(ev.stream_id) || ev.stream_id }}</span>
+                <span :title="cameraNames.get(ev.stream_id) || ev.stream_id">{{ cameraNames.get(ev.stream_id) || ev.stream_id }}</span>
                 <time :datetime="new Date(ev.occurred_at).toISOString()">{{ formatTime(ev.occurred_at) }}</time>
               </span>
             </RouterLink>
@@ -108,7 +106,7 @@
           <div class="preview-main">
             <header class="preview-header">
               <h2 id="event-preview-title">{{ eventTitle(selectedEvent) }}</h2>
-              <span v-if="selectedEvent.record_type === 'visit'" class="badge badge-ok">停留记录</span>
+              <span v-if="selectedEvent.record_type === 'visit'" class="badge badge-ok">{{ selectedEvent.visit_group && selectedEvent.visit_group.count > 1 ? '停留汇总' : '停留记录' }}</span>
               <span v-else :class="['badge', `badge-${selectedEvent.severity}`]">{{ severityLabels[selectedEvent.severity] }}</span>
               <button v-if="eventId" type="button" class="btn" :disabled="detailLoading || Boolean(markingId)" @click="inspectEvent(eventId, true)">
                 {{ detailLoading ? '刷新中…' : '刷新详情' }}
@@ -127,19 +125,19 @@
               :end-wall-ms="selectedEvent.clip_end_wall_ms" />
             <div v-else-if="snapshotKey" class="snapshot-frame" :class="{ 'snapshot-unavailable': snapshotState === 'error' }">
               <img v-show="snapshotState === 'ready'" :key="snapshotKey" ref="snapshotImage"
-                :src="alertSnapshotURL(selectedEvent.id)" :alt="`${eventTitle(selectedEvent)}的快照`"
+                :src="eventSnapshotURL(selectedEvent)" :alt="`${eventTitle(selectedEvent)}的${selectedEvent.record_type === 'visit' ? '录像预览' : '快照'}`"
                 title="双击放大" decoding="async" @dblclick="openSnapshot(selectedEvent)"
                 @load="updateSnapshotState($event, 'ready')" @error="updateSnapshotState($event, 'error')" />
               <p v-if="snapshotState === 'loading'" class="empty-state muted" role="status">正在加载快照…</p>
-              <p v-else-if="snapshotState === 'error'" class="empty-state event-error" role="status">快照加载失败，请刷新重试。</p>
+              <p v-else-if="snapshotState === 'error'" class="empty-state muted" role="status">{{ selectedEvent.record_type === 'visit' ? '这段录像预览暂不可用，可打开完整回放查看。' : '快照加载失败，请刷新重试。' }}</p>
             </div>
             <p v-else-if="selectedEvent.record_type !== 'visit'" class="clip-status">暂无快照</p>
 
             <div class="ev-actions">
               <div class="ev-action-group">
                 <button v-if="eventId && selectedEvent.clip_url" type="button" class="btn btn-primary" @click="playingClip = !playingClip">{{ playingClip ? '返回触发快照' : '播放事件录像' }}</button>
-                <RouterLink class="btn ev-play" :to="{ path: '/playback', query: { stream_id: selectedEvent.stream_id, event_id: selectedEvent.record_type === 'visit' ? undefined : selectedEvent.id, time: String(selectedEvent.occurred_at), continuous: '1' } }">在完整回放中定位</RouterLink>
-                <RouterLink v-if="!eventId" class="btn" :to="eventLink(selectedEvent.id)">查看详情</RouterLink>
+                <RouterLink class="btn ev-play" :to="{ path: '/playback', query: { stream_id: selectedEvent.stream_id, event_id: selectedEvent.record_type === 'visit' ? undefined : selectedEvent.id, time: String(selectedEvent.visit_group?.start_ms ?? selectedEvent.occurred_at), continuous: '1' } }">在完整回放中定位</RouterLink>
+                <RouterLink v-if="!eventId" class="btn" :to="timelineEventLink(selectedEvent)">查看详情</RouterLink>
                 <span v-if="selectedEvent.clip_status === 'pending' || selectedEvent.clip_status === 'processing'" class="clip-status">片段生成中</span>
                 <span v-else-if="selectedEvent.clip_status === 'failed'" class="clip-status">片段不可用</span>
                 <span v-else-if="eventId && selectedEvent.record_type !== 'visit' && !selectedEvent.clip_url" class="clip-status">暂无事件片段</span>
@@ -153,7 +151,7 @@
           </div>
 
           <div v-if="eventId && detailEv" class="event-evidence">
-            <section class="rule-evidence" aria-label="告警触发解释">
+            <section v-if="!detailEv.visit_group?.visits" class="rule-evidence" aria-label="告警触发解释">
               <h2>{{ detailEv.record_type === 'visit' ? '停留规则与观测证据' : '触发规则与观测证据' }}</h2>
               <template v-if="detailEv.rule_id">
                 <p><strong>{{ detailEv.rule_name || detailEv.rule_id }}</strong> · 修订 {{ detailEv.rule_version }}</p>
@@ -193,12 +191,23 @@
                 <template v-for="decision in visitDetail.decisions?.filter(item => item.reason === 'cooldown_active' || item.reason === 'alerts_muted')" :key="decision.wall_time_ms"><dt>{{ decision.reason === 'cooldown_active' ? '冷却抑制' : '静默抑制' }}</dt><dd>{{ formatTime(decision.wall_time_ms) }}<template v-if="decision.cooldown_until_ms"> · 冷却至 {{ formatTime(decision.cooldown_until_ms) }}</template></dd></template>
               </dl>
             </section>
-            <section v-if="detailEv.trigger_evidence?.segments?.length || detailEv.suppressed_visits?.length" class="rule-evidence">
+            <details v-if="detailEv.visit_group?.visits?.length" class="rule-evidence visit-segments">
+              <summary>查看 {{ detailEv.visit_group.count }} 段停留</summary>
+              <dl>
+                <template v-for="visit in detailEv.visit_group.visits" :key="visit.id">
+                  <dt><RouterLink :to="eventLink(visit.id)">{{ formatTime(visit.start_ms) }}</RouterLink></dt>
+                  <dd>{{ visit.active ? '访问进行中' : formatVisitDuration(visit.end_ms - visit.start_ms) }}</dd>
+                </template>
+              </dl>
+              <p v-if="detailEv.visit_group.visits.length < detailEv.visit_group.count" class="muted">这里展示最早 100 段，可在「停留记录」筛选中逐条查看。</p>
+            </details>
+            <details v-if="detailEv.trigger_evidence?.segments?.length || detailEv.suppressed_visits?.length" class="rule-evidence visit-segments">
+              <summary>{{ detailEv.trigger_evidence?.segments?.length ? `查看 ${detailEv.trigger_evidence.segments.length} 段累计停留` : '查看冷却期间的访问' }}</summary>
               <dl>
                 <template v-for="segment in detailEv.trigger_evidence?.segments" :key="segment.visit_id"><dt>累计片段</dt><dd><RouterLink :to="eventLink(segment.visit_id)">{{ formatTime(segment.start_ms) }} 至 {{ formatTime(segment.end_ms) }}</RouterLink> · {{ formatDuration(segment.duration_ms) }}</dd></template>
                 <template v-for="visit in detailEv.suppressed_visits" :key="visit.id"><dt>冷却期间的访问</dt><dd><RouterLink :to="eventLink(visit.id)">{{ formatTime(visit.start_ms) }}</RouterLink></dd></template>
               </dl>
-            </section>
+            </details>
             <details><summary>完整事件记录</summary><pre class="detail-pre">{{ JSON.stringify(detailEv, null, 2) }}</pre></details>
           </div>
           <section v-else-if="previewEvidence" class="event-evidence rule-evidence" aria-labelledby="preview-evidence-title">
@@ -252,7 +261,7 @@
             <strong>{{ enlargedSnapshot.rule_name || eventTypeName(enlargedSnapshot.event_type) }} · 快照</strong>
             <button class="btn" @click="closeSnapshot">关闭</button>
           </div>
-          <MediaPreview :key="enlargedSnapshot.id" :src="alertSnapshotURL(enlargedSnapshot.id)" />
+          <MediaPreview :key="enlargedSnapshot.id" :src="eventSnapshotURL(enlargedSnapshot)" />
         </div>
       </div>
 
@@ -269,6 +278,7 @@ import MediaPreview from '../components/MediaPreview.vue'
 import TimeRangePreset from '../components/TimeRangePreset.vue'
 import { useButlerStore } from '../stores/butler'
 import { eventTypeName, eventTypes, severityLabels } from '../utils/eventLabels'
+import { recentTimeRange } from '../utils/format'
 
 const store = useButlerStore()
 const route = useRoute()
@@ -280,6 +290,10 @@ function eventTitle(event: BusinessEvent) {
 
 function eventSummary(event: BusinessEvent) {
   const summary = event.summary?.trim()
+  if (event.visit_group && event.visit_group.count > 1) {
+    const group = event.visit_group
+    return [summary, `${group.count} 段`, `合计 ${formatVisitDuration(group.duration_ms)}`].filter(Boolean).join(' · ')
+  }
   return summary === eventTitle(event) ? '' : summary
 }
 const eventId = computed(() => typeof route.params.eventId === 'string' ? route.params.eventId : '')
@@ -292,6 +306,7 @@ const streamFilter = ref(browsing?.stream || '')
 const typeFilter = ref(browsing?.type || '')
 const visitsOnly = computed(() => typeFilter.value === 'rule_visit')
 const highRiskOnly = ref(!visitsOnly.value && Boolean(browsing?.highRisk))
+const showVisitCount = computed(() => !typeFilter.value && !highRiskOnly.value)
 const zoneFilter = ref(browsing?.zone || '')
 const visitZones = ref<{ id: string; name: string }[]>([])
 const zonesLoading = ref(false)
@@ -300,6 +315,7 @@ let zonesController: AbortController | undefined
 const cameraNames = computed(() => new Map(store.streams.map(camera => [camera.id, camera.name])))
 const fromTime = ref(browsing?.from || '')
 const toTime = ref(browsing?.to || '')
+const presetMinutes = ref(browsing?.presetMinutes ?? null)
 const showCustomRange = ref(false)
 const draftFromTime = ref('')
 const draftToTime = ref('')
@@ -322,17 +338,24 @@ const previewEvidence = computed(() => {
 })
 const triggerCounts = computed(() => detailEv.value?.trigger_evidence?.observation_counts || detailEv.value?.trigger_evidence?.counts)
 const snapshotImage = ref<HTMLImageElement | null>(null)
+const snapshotAttempt = ref(0)
 const snapshotKey = computed(() => {
   const ev = selectedEvent.value
-  return ev?.snapshot_url && ev.record_type !== 'visit' ? JSON.stringify([ev.id, ev.snapshot_url]) : ''
+  return ev?.snapshot_url ? JSON.stringify([ev.id, ev.snapshot_url, snapshotAttempt.value]) : ''
 })
 const snapshotState = ref<'loading' | 'ready' | 'error'>('loading')
 watch([snapshotKey, playingClip], () => { snapshotState.value = 'loading' })
 const stats = ref<EventStats | null>(null)
+const shownVisitCount = computed(() => {
+  const current = stats.value
+  if (!current) return undefined
+  const rawVisits = current.visit_count ?? 0
+  return current.timeline_count == null ? rawVisits : Math.max(0, current.timeline_count - (current.total - rawVisits))
+})
 const page = ref(browsing?.page || 1)
 const pageSize = ref(browsing?.pageSize || 10)
 const hasMore = ref(false)
-const totalPages = computed(() => Math.max(1, page.value + (hasMore.value ? 1 : 0), Math.ceil((stats.value?.total || 0) / pageSize.value)))
+const totalPages = computed(() => Math.max(1, page.value + (hasMore.value ? 1 : 0), Math.ceil((stats.value?.timeline_count ?? stats.value?.total ?? 0) / pageSize.value)))
 const loading = ref(false)
 const statsLoading = ref(false)
 const loadError = ref('')
@@ -420,8 +443,16 @@ async function loadVisitZones() {
 }
 watch([visitsOnly, streamFilter], loadVisitZones, { immediate: true })
 
+function timelineEventLink(event: BusinessEvent) {
+  const link = eventLink(event.id)
+  if (!event.visit_group || event.visit_group.count < 2) return link
+  const { from, to } = filterParams()
+  return { ...link, query: { from, to } }
+}
+
 function filterParams() {
   const params: Record<string, string> = { include_visits: 'true' }
+  if (!typeFilter.value && !highRiskOnly.value) params.compact_visits = 'true'
   if (streamFilter.value) params.stream_id = streamFilter.value
   if (typeFilter.value) params.type = typeFilter.value
   if (visitsOnly.value && streamFilter.value && zoneFilter.value) params.zone_id = zoneFilter.value
@@ -455,7 +486,7 @@ async function loadPage(target: number, refreshStats: boolean, background = fals
   page.value = target
   store.eventListBrowsing = {
     stream: streamFilter.value, type: typeFilter.value, zone: zoneFilter.value, highRisk: highRiskOnly.value,
-    from: fromTime.value, to: toTime.value, page: target, pageSize: pageSize.value,
+    from: fromTime.value, to: toTime.value, presetMinutes: presetMinutes.value, page: target, pageSize: pageSize.value,
   }
   loading.value = true
   statsLoading.value = refreshStats
@@ -464,36 +495,42 @@ async function loadPage(target: number, refreshStats: boolean, background = fals
     if (target === 1) hasUpdates.value = false
     needsReconnectRefresh.value = false
   }
-  const current = () => !disposed && sequence === requestSequence
   const cachedAtRequest = new Map(store.events.map((ev) => [ev.id, ev]))
   const pageRequest = api.getEvents({ ...params, page: String(target), page_size: String(pageSize.value) }, signal)
-    .then(result => {
-      if (!current()) return
-      const concurrentUpdates = new Map(store.events.filter((ev) => ev !== cachedAtRequest.get(ev.id)).map((ev) => [ev.id, ev]))
-      const nextEvents = (result.events || []).map((ev) => mergeEventUpdate(ev, concurrentUpdates.get(ev.id)))
-      if (!nextEvents.some(ev => ev.id === selectedEventId.value)) selectedEventId.value = nextEvents[0]?.id ?? ''
-      events.value = nextEvents
-      hasMore.value = Boolean(result.has_more)
-    }).catch((error: any) => {
-      if (current() && !signal.aborted) loadError.value = error?.message || '事件加载失败，请重试。'
-    })
-  const statsRequest = refreshStats ? api.getEventStats(params, signal)
-    .then(result => { if (current()) stats.value = result })
-    .catch((error: any) => {
-      if (current() && !signal.aborted) statsError.value = error?.status === 404
-        ? '当前服务未提供事件统计，请更新并重启 BFF 服务后刷新。'
-        : error?.message || '事件统计加载失败，请刷新重试。'
-    }) : Promise.resolve()
-  await Promise.all([pageRequest, statsRequest])
-  if (!current()) return
+  const statsRequest = refreshStats ? api.getEventStats(params, signal) : Promise.resolve(stats.value)
+  const [pageResult, statsResult] = await Promise.allSettled([pageRequest, statsRequest])
+  if (disposed || sequence !== requestSequence) return
+
+  if (pageResult.status === 'fulfilled') {
+    const concurrentUpdates = new Map(store.events.filter((ev) => ev !== cachedAtRequest.get(ev.id)).map((ev) => [ev.id, ev]))
+    const nextEvents = (pageResult.value.events || []).map((ev) => mergeEventUpdate(ev, concurrentUpdates.get(ev.id)))
+    if (!nextEvents.some(ev => ev.id === selectedEventId.value)) selectedEventId.value = nextEvents[0]?.id ?? ''
+    events.value = nextEvents
+    hasMore.value = Boolean(pageResult.value.has_more)
+  } else {
+    loadError.value = pageResult.reason?.message || '事件加载失败，请重试。'
+  }
+  if (statsResult.status === 'fulfilled') {
+    stats.value = statsResult.value
+  } else {
+    statsError.value = statsResult.reason?.status === 404
+      ? '当前服务未提供事件统计，请更新并重启 BFF 服务后刷新。'
+      : statsResult.reason?.message || '事件统计加载失败，请刷新重试。'
+  }
   loading.value = statsLoading.value = false
-  const lastPage = Math.max(1, Math.ceil((stats.value?.total || 0) / pageSize.value))
+  const lastPage = Math.max(1, Math.ceil((stats.value?.timeline_count ?? stats.value?.total ?? 0) / pageSize.value))
   if (refreshStats && !loadError.value && !statsError.value && stats.value && target > lastPage) return loadPage(lastPage, false)
 }
 
 function reload() {
   if (!eventId.value) actionError.value = ''
   return loadPage(1, true)
+}
+
+function refreshRange() {
+  const minutes = presetMinutes.value
+  if (minutes === null) return reload()
+  return applyTimeRange({ ...recentTimeRange(minutes), minutes })
 }
 
 function toggleHighRisk() {
@@ -530,9 +567,10 @@ function submitCustomRange() {
   return applyTimeRange({ from: draftFromTime.value, to: draftToTime.value })
 }
 
-function applyTimeRange(range: { from: string; to: string }) {
+function applyTimeRange(range: { from: string; to: string; minutes?: number }) {
   showCustomRange.value = false
   rangeError.value = ''
+  presetMinutes.value = range.minutes ?? null
   fromTime.value = range.from
   toTime.value = range.to
   return reload()
@@ -542,7 +580,7 @@ onMounted(() => {
   void loadRoutedEvent()
   return loadPage(page.value, true)
 })
-watch(eventId, (id, previous) => {
+watch([eventId, () => route.query?.from, () => route.query?.to], ([id], [previous]) => {
   void loadRoutedEvent()
   if (!id && previous && window.matchMedia(mobileViewport).matches) {
     void nextTick(() => document.getElementById('timeline-event-' + previous)?.focus({ preventScroll: true }))
@@ -601,6 +639,7 @@ function mergeEventUpdate(previous: BusinessEvent, update?: BusinessEvent): Busi
 
 async function inspectEvent(id: string, keepCurrent = false) {
   if (keepCurrent) {
+    snapshotAttempt.value++
     detailSequence++
     detailController?.abort()
   } else {
@@ -614,7 +653,13 @@ async function inspectEvent(id: string, keepCurrent = false) {
   actionError.value = ''
   const cached = store.events.find(ev => ev.id === id)
   try {
-    const detail = await api.getEventDetail(id, signal)
+    const from = route.query?.from
+    const to = route.query?.to
+    const range = id.startsWith('vg_') ? {
+      from: typeof from === 'string' ? from : '',
+      to: typeof to === 'string' ? to : '',
+    } : undefined
+    const detail = await api.getEventDetail(id, signal, range)
     if (detail.id !== id) throw new Error('服务返回了其他事件，请重试。')
     if (!disposed && sequence === detailSequence) {
       const incoming = store.events.find(ev => ev.id === id)
@@ -716,6 +761,14 @@ function deliveryLabel(value: string) {
   return ({ sent: '已送达', pending: '待发送', failed: '发送失败' } as Record<string, string>)[value] || value
 }
 
+function formatVisitDuration(ms: number) {
+  return ms < 60000 ? `${Math.round(ms / 100) / 10} 秒` : formatDuration(ms)
+}
+
+function eventSnapshotURL(event: BusinessEvent) {
+  return event.record_type === 'visit' ? event.snapshot_url || '' : alertSnapshotURL(event.id)
+}
+
 function alertSnapshotURL(id: string) {
   return `/api/events/${encodeURIComponent(id)}/snapshot`
 }
@@ -742,9 +795,7 @@ function alertSnapshotURL(id: string) {
 .filter-actions { display: flex; align-items: center; gap: 6px; }
 .filter-actions .btn, .custom-range .btn { min-height: var(--control-height); padding: 5px 10px; white-space: nowrap; font-size: 13px; }
 .filter-actions [aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
-.active-time { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; margin-top: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.text-button { padding: 4px 5px; border: 0; background: transparent; color: var(--accent); font-size: inherit; cursor: pointer; }
-.text-button:hover { text-decoration: underline; }
+.active-time { margin: 6px 0 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .event-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; overflow: hidden; max-width: 1220px; margin: 12px 0; border: 1px solid var(--border); border-radius: 9px; background: var(--border); }
 .event-stats.stats-with-visits { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 .event-stats > div { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; min-width: 0; padding: 8px 10px; background: var(--panel); }
@@ -768,20 +819,23 @@ function alertSnapshotURL(id: string) {
 .event-update .btn { padding: 4px 9px; min-height: 30px; font-size: 12px; }
 .event-results { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
 .empty-state { margin: 0; padding: 18px 12px; text-align: center; font-size: 13px; }
-.event-layout { display: grid; grid-template-columns: clamp(210px, 26%, 390px) minmax(0, 1fr); gap: 12px; align-items: start; padding: 12px; }
-.timeline { display: grid; gap: 6px; min-width: 0; max-height: clamp(420px, 61svh, 760px); overflow: auto; list-style: none; margin: 0; padding: 0 4px 0 0; }
+.event-layout { display: grid; grid-template-columns: clamp(210px, 24%, 320px) minmax(0, 1fr); gap: 12px; align-items: start; padding: 12px; }
+.timeline { min-width: 0; max-height: clamp(420px, 61svh, 760px); overflow: auto; list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.timeline li + li { border-top: 1px solid var(--border); }
 .event-item {
-  display: grid; gap: 4px; width: 100%; min-width: 0; padding: 10px 12px; text-align: left;
-  border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: inherit; cursor: pointer; touch-action: manipulation;
+  display: grid; gap: 2px; min-width: 0; min-height: 44px; align-content: center; padding: 6px 10px;
+  color: inherit; touch-action: manipulation;
 }
-.event-item:hover { border-color: var(--accent); }
-.event-item[data-selected="true"] { border-color: var(--accent); background: var(--selected); box-shadow: inset 3px 0 var(--accent); }
+.visit-segments summary { cursor: pointer; }
+.visit-segments[open] summary { margin-bottom: 8px; }
+.event-item:hover, .event-item[data-selected="true"] { background: var(--selected); }
+.event-item[data-selected="true"] { box-shadow: inset 3px 0 var(--accent); }
 .event-item:focus-visible { outline-offset: -3px; }
 .ev-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; overflow-wrap: anywhere; }
-.ev-heading strong { font-size: 15px; line-height: 1.3; }
+.ev-heading strong { font-size: 14px; line-height: 1.3; }
 .ev-heading .badge { padding: 1px 6px; font-size: 11px; white-space: nowrap; }
-.ev-summary { font-size: 13px; overflow-wrap: anywhere; }
-.ev-meta { display: flex; flex-wrap: wrap; gap: 1px 9px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ev-meta { display: flex; gap: 4px; min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ev-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .event-preview { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); scroll-margin-top: 12px; }
 .preview-main, .event-evidence { display: grid; gap: 10px; min-width: 0; align-content: start; }
 .event-evidence { align-self: start; }
@@ -847,13 +901,11 @@ function alertSnapshotURL(id: string) {
 @container events (max-width: 305px) {
   .custom-label-suffix { display: none; }
   .event-stats dd { font-size: 18px; line-height: 1.15; }
-  .ev-heading strong { font-size: 14px; }
-  .ev-meta { column-gap: 6px; font-size: 12px; }
   .page-count { order: -1; flex-basis: 100%; }
 }
 @media (max-width: 760px), (orientation: landscape) and (max-height: 500px) and (pointer: coarse) {
   .event-layout { grid-template-columns: minmax(0, 1fr); }
-  .timeline { max-height: none; padding-right: 0; }
+  .timeline { max-height: none; }
   .events-view:not(.has-event-detail) .event-preview,
   .has-event-detail :is(.page-header, .event-filters, .event-stats, .event-update, .timeline, .event-pagination, .maintenance-link) { display: none; }
   .has-event-detail .event-results { border: 0; background: transparent; }
@@ -870,7 +922,6 @@ function alertSnapshotURL(id: string) {
   .event-filters, .event-results { --control-height: 44px; }
   .event-preview .btn, .event-update .btn, .page-size .select, .page-actions .btn { min-height: var(--control-height, 44px); }
   .event-preview .btn { min-width: 44px; }
-  .text-button { min-height: 34px; }
 }
 .maintenance-link { display: inline-flex; align-items: center; font-size: 13px; }
 </style>

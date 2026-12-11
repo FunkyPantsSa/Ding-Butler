@@ -26,12 +26,12 @@ GROUPS: Dict[str, List[str]] = {
     "PET_VOCAL": ["Hiss", "Caterwaul", "Howl", "Whimper (dog)", "Growling"],
 }
 class YamnetOnnx:
-    def __init__(self, model_path: str, class_map_path: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD) -> None:
+    def __init__(self, model_path: str, class_map_path: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD, *, device: str = "auto") -> None:
         import onnxruntime as ort
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1
-        self.sess = create_inference_session(model_path, so, input_shape=(int(AUDIO_WINDOW_SEC * SR),))
+        self.sess = create_inference_session(model_path, so, input_shape=(int(AUDIO_WINDOW_SEC * SR),), device=device)
         self.inp = self.sess.get_inputs()[0].name
         self.score_th = confidence_threshold(score_th)
         with open(class_map_path, encoding="utf-8") as f:
@@ -40,12 +40,12 @@ class YamnetOnnx:
         self.groups = {g: [idx[n] for n in ns if n in idx] for g, ns in GROUPS.items()}
 
     @classmethod
-    def try_load(cls, model_dir: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD) -> Optional["YamnetOnnx"]:
+    def try_load(cls, model_dir: str, score_th: float = DEFAULT_CONFIDENCE_THRESHOLD, *, device: str = "auto") -> Optional["YamnetOnnx"]:
         mp = os.getenv("AUDIO_MODEL", os.path.join(model_dir, "yamnet.onnx"))
         cp = os.getenv("AUDIO_CLASS_MAP", os.path.join(model_dir, "yamnet_class_map.csv"))
         if not (os.path.exists(mp) and os.path.exists(cp)):
             return None
-        return cls(mp, cp, score_th=score_th)
+        return cls(mp, cp, score_th=score_th, device=device)
 
     def infer(self, wav: np.ndarray) -> List[dict]:
         scores = self.sess.run(None, {self.inp: wav.astype(np.float32)})[0]

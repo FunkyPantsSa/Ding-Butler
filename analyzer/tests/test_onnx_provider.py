@@ -1,4 +1,5 @@
 import sys
+import weakref
 from pathlib import Path
 
 import pytest
@@ -87,3 +88,44 @@ def test_openvino_gpu_session_does_not_fall_back_to_onnx_runtime(monkeypatch):
     monkeypatch.setattr(openvino_gpu, "OpenVINOSession", fail_gpu)
     with pytest.raises(RuntimeError, match="GPU unavailable"):
         onnx_provider.create_inference_session("yamnet.onnx", input_shape=(16000,))
+
+
+def test_cpu_override_bypasses_intel_deployment_backend(monkeypatch):
+    class FakeSession:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    def load_cpu(path, options, providers):
+        assert path == "yamnet.onnx"
+        assert providers == ["CPUExecutionProvider"]
+        return FakeSession()
+
+    monkeypatch.setenv("ANALYZER_BACKEND", "openvino-gpu")
+    monkeypatch.setattr(onnx_provider.ort, "InferenceSession", load_cpu)
+    assert onnx_provider.create_inference_session("yamnet.onnx", device="cpu").get_providers() == ["CPUExecutionProvider"]
+
+
+def test_gpu_weights_are_shared_only_while_sessions_hold_them(tmp_path, monkeypatch):
+    from analyzer.models import openvino_gpu
+
+    class Compiled:
+        def create_infer_request(self):
+            return object()
+
+    calls = []
+
+    def compile_model(path, shape, precision):
+        calls.append(precision)
+        return Compiled()
+
+    path = tmp_path / "test.onnx"
+    path.touch()
+    monkeypatch.setenv("ANALYZER_GPU_INFERENCE_PRECISION", "f16")
+    monkeypatch.setattr(openvino_gpu, "compile_model", compile_model)
+    first = openvino_gpu.OpenVINOSession(str(path))
+    second = openvino_gpu.OpenVINOSession(str(path))
+    assert first.model is second.model
+    assert calls == ["f16"]
+    loaded = weakref.ref(first.model)
+    del first, second
+    assert loaded() is None

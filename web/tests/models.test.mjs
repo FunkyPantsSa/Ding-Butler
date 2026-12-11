@@ -188,6 +188,31 @@ test('partial reload failures are reported and active downloads block reload', a
   page.unmount()
 })
 
+test('saving mixed inference devices applies the persisted preferences to active sessions', async () => {
+  const actions = []
+  const modelCatalog = fixture({ devices: { default_device: 'auto', model_devices: {} } })
+  const page = mount({
+    getAnalyzerModels: async () => modelCatalog,
+    saveAnalyzerModelDevices: async settings => {
+      actions.push(clone(settings))
+      return { default_device: 'gpu', model_devices: { pose: 'cpu' } }
+    },
+    reloadAnalyzerModels: async () => {
+      actions.push('reload')
+      return { ok: true, reloaded: 3, failed: [] }
+    },
+  })
+  await page.state.load()
+  page.state.deviceDraft.value.default_device = 'gpu'
+  page.state.deviceDraft.value.model_devices.pose = 'cpu'
+  assert.equal(page.state.devicesChanged.value, true)
+  await page.state.saveDevices()
+  assert.deepEqual(actions, [{ default_device: 'gpu', model_devices: { person_pet: 'auto', pose: 'cpu', fire: 'auto' } }, 'reload'])
+  assert.equal(page.state.devicesChanged.value, false)
+  assert.match(page.state.feedback.value, /已重载 3 个分析会话/)
+  page.unmount()
+})
+
 test('model links reject unsafe protocols and progress handles overrun', () => {
   const page = mount({})
   assert.equal(page.state.safeSource('javascript:alert(1)'), undefined)

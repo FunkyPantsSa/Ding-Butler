@@ -43,16 +43,28 @@ class DetectorPipeline:
         enabled: Optional[List[str]] = None,
         ort_threads: int = 2,
         confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+        model_devices: Optional[dict[str, str]] = None,
     ) -> None:
         self.model_dir = model_dir
         self.confidence_threshold = normalize_threshold(confidence_threshold)
         self.enabled = set(enabled if enabled is not None else ["person", "pet", "pose", "fire", "smoke", "audio", "stgcn"])
+        devices = model_devices or {}
         use_stgcn = {"pose", "stgcn"} <= self.enabled
-        self.det = YoloOnnx.try_load(os.path.join(model_dir, "yolov8n.onnx"), threads=ort_threads) if self.enabled.intersection({"person", "pet", "pose"}) else None
-        self.pose = YoloOnnx.try_load(os.path.join(model_dir, "yolov8n-pose.onnx"), threads=ort_threads) if "pose" in self.enabled else None
-        self.stgcn = FallClassifier.try_load(model_dir) if use_stgcn and self.pose else None
-        self.fire = FireSmokeDetector.try_load(model_dir, self.confidence_threshold) if ("fire" in self.enabled or "smoke" in self.enabled) else None
-        self.audio = YamnetOnnx.try_load(model_dir, self.confidence_threshold) if "audio" in self.enabled else None
+        self.det = YoloOnnx.try_load(
+            os.path.join(model_dir, "yolov8n.onnx"), threads=ort_threads, device=devices.get("person_pet", "auto"),
+        ) if self.enabled.intersection({"person", "pet", "pose"}) else None
+        self.pose = YoloOnnx.try_load(
+            os.path.join(model_dir, "yolov8n-pose.onnx"), threads=ort_threads, device=devices.get("pose", "auto"),
+        ) if "pose" in self.enabled else None
+        self.stgcn = FallClassifier.try_load(
+            model_dir, device=devices.get("stgcn", "auto"),
+        ) if use_stgcn and self.pose else None
+        self.fire = FireSmokeDetector.try_load(
+            model_dir, self.confidence_threshold, device=devices.get("fire_smoke", "auto"),
+        ) if self.enabled.intersection({"fire", "smoke"}) else None
+        self.audio = YamnetOnnx.try_load(
+            model_dir, self.confidence_threshold, device=devices.get("audio", "auto"),
+        ) if "audio" in self.enabled else None
 
         self.tracker = SimpleTracker(min_hits=2)
         self.pet_tracker = SimpleTracker(min_hits=2, max_misses=5.0, conservative=True)
@@ -87,8 +99,16 @@ class DetectorPipeline:
             self.loaded_detectors.append("fire_smoke")
         if self.audio:
             self.loaded_detectors.append("audio")
-        if not self.loaded_detectors:
+        if self.enabled and not self.loaded_detectors:
             self.loaded_detectors.append("synthetic_mock")
+
+    @property
+    def model_backends(self) -> dict[str, str]:
+        models = {
+            "person_pet": self.det, "pose": self.pose, "stgcn": self.stgcn,
+            "fire_smoke": self.fire.model if self.fire else None, "audio": self.audio,
+        }
+        return {name: ", ".join(model.sess.get_providers()) for name, model in models.items() if model is not None}
 
     @property
     def model_version(self) -> str:

@@ -23,6 +23,7 @@ interface EventListBrowsing {
   highRisk: boolean
   from: string
   to: string
+  presetMinutes?: number | null
   page: number
   pageSize: number
 }

@@ -110,6 +110,10 @@ export interface VisitEvidence {
 
 export interface BusinessEvent {
   record_type?: 'visit'
+  visit_group?: {
+    count: number; duration_ms: number; start_ms: number; end_ms: number
+    visits?: { id: string; start_ms: number; end_ms: number; active?: boolean }[]
+  }
   visit?: VisitEvidence
   suppressed_visits?: { id: string; start_ms: number }[]
   notification_delivery?: { channel: string; status: string }[]
@@ -171,6 +175,7 @@ export interface DailyReport {
 }
 
 export interface EventStats {
+  timeline_count?: number
   visit_count?: number
   total: number
   pending: number
@@ -640,6 +645,13 @@ export interface AnalyzerModel {
   installed_variant?: string
 }
 
+export type InferenceDevice = 'auto' | 'cpu' | 'gpu'
+
+export interface AnalyzerModelDevices {
+  default_device: InferenceDevice
+  model_devices: Partial<Record<string, InferenceDevice>>
+}
+
 export interface AnalyzerModelsResponse {
   environment: {
     system: string
@@ -647,11 +659,14 @@ export interface AnalyzerModelsResponse {
     providers: string[]
     recommended_profile: string
     model_dir: string
+    gpu_name?: string
+    auto_device?: InferenceDevice
   }
   selected_profile: string
   profiles: Array<{ id: string; label: string; description: string }>
   models: AnalyzerModel[]
   jobs: ModelDownloadJob[]
+  devices?: AnalyzerModelDevices
 }
 
 export interface AnalyzerSessionStatus {
@@ -680,9 +695,11 @@ export interface AnalyzerSessionStatus {
   source_kind: string
   synthetic_fallback: boolean
   enabled_detectors: string[]
+  model_backends?: Record<string, string>
   loaded_detectors: string[]
   model_version: string
   audio_listener_active: boolean
+  audio_source_available?: boolean
   degraded: boolean
 }
 
@@ -897,7 +914,13 @@ export const api = {
       throw error
     }
   },
-  getEventDetail: (id: string, signal?: AbortSignal) => req<BusinessEvent>(`/events/${encodeURIComponent(id)}`, { signal }),
+  getEventDetail: (id: string, signal?: AbortSignal, range?: { from: string; to: string }) => {
+    const query = new URLSearchParams()
+    if (range?.from) query.set('from', range.from)
+    if (range?.to) query.set('to', range.to)
+    const suffix = query.size ? `?${query.toString()}` : ''
+    return req<BusinessEvent>(`/events/${encodeURIComponent(id)}${suffix}`, { signal })
+  },
   updateEventStatus: (id: string, status: string) =>
     req(`/events/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ status }) }),
 
@@ -979,6 +1002,10 @@ export const api = {
   downloadAnalyzerModels: (profile: ModelProfile, model_ids: string[], force = false, signal?: AbortSignal) =>
     req<{ jobs: ModelDownloadJob[]; skipped: string[] }>('/analyzer/models/downloads', {
       method: 'POST', body: JSON.stringify({ profile, model_ids, force }), signal,
+    }),
+  saveAnalyzerModelDevices: (settings: AnalyzerModelDevices, signal?: AbortSignal) =>
+    req<AnalyzerModelDevices>('/analyzer/models/devices', {
+      method: 'POST', body: JSON.stringify(settings), signal,
     }),
   reloadAnalyzerModels: (signal?: AbortSignal) =>
     req<{ ok: boolean; reloaded: number; failed: Array<{ stream_id: string; error: string }> }>('/analyzer/models/reload', {
