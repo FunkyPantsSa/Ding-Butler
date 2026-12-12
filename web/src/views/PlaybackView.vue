@@ -806,7 +806,7 @@ onUnmounted(() => { mounted = false; routeSequence++; routeController?.abort(); 
 
 <style scoped>
 .playback-page { container: playback / inline-size; }
-.top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
 .playback-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-bottom: 14px; }
 .playback-filters > .filter-field, .playback-filters > .time-range-preset { flex: 0 1 184px; }
 .applied-range { flex-basis: 100%; margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -817,17 +817,17 @@ onUnmounted(() => { mounted = false; routeSequence++; routeController?.abort(); 
 .playback-filters > .playback-cameras { flex: 0 1 auto; max-width: 100%; }
 .playback-setting { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .playback-setting input { margin: 0; accent-color: var(--accent); }
-.select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
-.playback-workspace { overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); }
+.select { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-control); padding: 6px 10px; }
+.playback-workspace { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--panel); }
 .playback-main { display: grid; grid-template-columns: minmax(0, 1fr) clamp(210px, 27%, 400px); border-bottom: 1px solid var(--border); }
-.player { min-width: 0; padding: 10px 12px; background: var(--bg); }
+.player { min-width: 0; padding: 10px 12px; background: var(--panel); }
 .preview-box { min-width: 0; }
-.preview-box :deep(.media-stage) { --preview-media-height: clamp(170px, 39vh, 520px); border-radius: 8px; }
+.preview-box :deep(.media-stage) { --preview-media-height: clamp(170px, 39vh, 520px); border-radius: var(--radius-inner); }
 .preview-box :deep(.media-preview:fullscreen .media-stage) { --preview-media-height: calc(100vh - 100px); }
 .preview-box :deep(.player-controls .btn) { min-height: 34px; padding-block: 5px; }
 .empty-player {
   display: grid; min-height: clamp(98px, 15svh, 160px); place-items: center; padding: 12px;
-  text-align: center; font-size: 13px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+  text-align: center; font-size: 13px; border-radius: var(--radius-inner); background: var(--panel-alt);
 }
 .playback-feedback { display: grid; justify-items: start; gap: 4px; margin-bottom: 12px; }
 .playback-feedback .notice { margin: 0; }
@@ -838,9 +838,9 @@ onUnmounted(() => { mounted = false; routeSequence++; routeController?.abort(); 
 .alert-header, .alert-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 11px 12px; }
 .alert-header { justify-content: space-between; border-bottom: 1px solid var(--border); }
 .alert-header h2, .export-form-heading h2 { margin: 0; font-size: 14px; }
-.alert-count { min-width: 23px; padding: 2px 6px; border-radius: 6px; background: var(--panel-alt); color: var(--muted); font-size: 11px; text-align: center; }
+.alert-count { min-width: 23px; padding: 2px 8px; border-radius: 999px; background: var(--selected); color: var(--muted); font-size: 11px; text-align: center; }
 .alert-list { flex: 1 1 0; min-height: 100px; padding: 6px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
-.alert-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto 8px; align-items: center; gap: 7px; width: 100%; min-height: 39px; padding: 6px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; font-size: 12px; cursor: pointer; }
+.alert-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto 8px; align-items: center; gap: 7px; width: 100%; min-height: 39px; padding: 6px; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; text-align: left; font-size: 12px; cursor: pointer; }
 .alert-row:disabled { cursor: wait; opacity: .6; }
 .alert-row:hover:not(:disabled), .alert-row[aria-pressed="true"] { background: var(--selected); }
 .alert-row[aria-pressed="true"] { border-color: var(--border); }

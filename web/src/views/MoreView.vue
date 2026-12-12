@@ -27,11 +27,12 @@ defineEmits<{ logout: [] }>()
 
 <style scoped>
 .more-view { display: grid; gap: 16px; max-width: 720px; }
-.more-groups { display: grid; gap: 12px; }
-.more-groups .card { padding: 6px 14px; }
+.more-groups { display: grid; gap: 16px; }
+.more-groups .card { padding: 8px 16px; }
 .more-groups h2 { margin: 8px 0 4px; font-size: 14px; color: var(--muted); }
 .more-groups a { display: flex; align-items: center; gap: 12px; min-height: 48px; }
 .more-groups a + a { border-top: 1px solid var(--border); }
+.more-groups a svg { color: var(--accent); }
 .more-groups a span { margin-left: auto; color: var(--muted); }
 .session { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 </style>

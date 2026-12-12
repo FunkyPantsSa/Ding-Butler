@@ -112,10 +112,10 @@ watch(() => route.fullPath, () => {
 .directory-group ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .directory-group a {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px;
-  padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; line-height: 1.4;
+  padding: 9px 11px; border: 1px solid transparent; border-radius: var(--radius-control); background: var(--panel-alt); line-height: 1.4;
 }
-.directory-group a:hover { background: var(--panel-alt); }
-.directory-group a[aria-current] { color: var(--accent); background: var(--selected); border-color: color-mix(in srgb, var(--accent) 28%, var(--border)); }
+.directory-group a:hover { border-color: var(--accent); }
+.directory-group a[aria-current] { color: var(--accent); background: var(--selected); border-color: transparent; }
 .directory-group strong { font-size: 15px; font-weight: 650; }
 .directory-group small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .directory-group svg { width: 16px; height: 16px; color: var(--muted); }

@@ -7,7 +7,7 @@
 .admin-refresh .btn { border-color: var(--border-strong); }
 .admin-refresh time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .admin-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 0; }
-.admin-metrics > div { display: grid; gap: 3px; min-width: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.admin-metrics > div { display: grid; gap: 3px; min-width: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-inner); background: var(--panel); }
 .admin-metrics dt, .admin-facts dt { color: var(--muted); font-size: 13px; }
 .admin-metrics dd, .admin-facts dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .admin-metrics dd { line-height: 1.35; font-size: clamp(18px, 2vw, 25px); font-weight: 650; }
@@ -20,7 +20,7 @@
 .admin-facts dd { font-size: 14px; font-weight: 600; }
 .admin-data-bar { height: 4px; margin-top: 5px; background: var(--panel-alt); border-radius: 6px; overflow: hidden; }
 .admin-data-bar span { display: block; height: 100%; background: var(--admin-accent, var(--accent)); }
-.admin-detail { margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.admin-detail { margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--panel-alt); }
 .admin-detail code { overflow-wrap: anywhere; }
 summary.admin-summary-trigger { color: var(--text); font-size: 16px; font-weight: 650; cursor: pointer; }
 .admin-summary-trigger::marker { color: var(--admin-accent, var(--accent)); }

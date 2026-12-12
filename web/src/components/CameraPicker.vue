@@ -103,21 +103,22 @@ function chooseOnlyResult(event: KeyboardEvent) {
 <style scoped>
 .camera-picker { min-width: 0; max-width: 100%; }
 .camera-shortcuts { display: flex; gap: 6px; }
-.camera-choice, .camera-trigger, .camera-result { min-width: 0; background: var(--bg); }
+.camera-choice, .camera-trigger, .camera-result { min-width: 0; background: var(--panel-alt); }
+.camera-choice, .camera-trigger { border-radius: 999px; }
 .camera-choice { flex: 0 1 auto; padding-inline: clamp(6px, 1.5vw, 14px); }
 .camera-choice > span, .current-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .camera-choice[aria-pressed="true"], .camera-result[aria-pressed="true"] {
-  color: var(--accent); border-color: var(--accent); background: var(--panel-alt);
+  color: var(--accent); border-color: transparent; background: var(--selected); font-weight: 700;
 }
 .camera-trigger { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 280px; text-align: left; }
 .camera-trigger .muted { margin-inline-start: auto; }
 .camera-trigger :is(.muted, svg) { flex: none; }
 .camera-dialog {
   width: min(calc(100% - 24px), 420px); max-width: none; max-height: none; padding: 0; overflow: hidden;
-  color: var(--text); background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px;
-  box-shadow: 0 12px 44px #0008;
+  color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-card);
+  box-shadow: var(--shadow-popover);
 }
-.camera-dialog::backdrop { background: #050b16a8; }
+.camera-dialog::backdrop { background: var(--modal-overlay); }
 .dialog-content {
   display: flex; flex-direction: column; gap: 12px; padding: 16px;
   max-height: min(520px, calc(100dvh - 24px));
@@ -125,7 +126,7 @@ function chooseOnlyResult(event: KeyboardEvent) {
 .dialog-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .dialog-heading h2 { margin: 0; font-size: 17px; }
 .camera-search {
-  flex: none; width: 100%; padding: 8px 12px; min-height: 42px; border-radius: 8px;
+  flex: none; width: 100%; padding: 8px 12px; min-height: 42px; border-radius: var(--radius-control);
   border: 1px solid var(--border); background: var(--bg); font-size: 16px;
 }
 .camera-list { display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
@@ -134,7 +135,7 @@ function chooseOnlyResult(event: KeyboardEvent) {
 .result-label small { color: var(--muted); }
 .selection-mark { flex: none; }
 @media (max-width: 640px) {
-  .camera-dialog { width: 100%; margin: auto 0 0; border-radius: 14px 14px 0 0; }
+  .camera-dialog { width: 100%; margin: auto 0 0; border-radius: var(--radius-card) var(--radius-card) 0 0; }
   .dialog-content { padding-bottom: max(16px, env(safe-area-inset-bottom)); max-height: min(520px, 80dvh); }
 }
 </style>
